@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aimp_kernel": {
+      "command": "${PLUGIN_ROOT}/bin/aimp.exe",
+      "args": ["mcp", "serve", "--kernel", "http://127.0.0.1:7070"]
+    }
+  }
+}

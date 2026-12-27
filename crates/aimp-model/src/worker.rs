@@ -1,0 +1,834 @@
+use crate::provider::{ChatMessage, ModelError};
+use crate::router::ModelRouter;
+use aimp_proto::{ActionKind, ModelTier, ProcessId, SupervisionRequest, SupervisionVerdict};
+use async_trait::async_trait;
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use regex::Regex;
+use std::io::{Read, Write};
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tracing::warn;
+use uuid::Uuid;
+
+pub const DEFAULT_APPROVAL_PATTERNS: &[&str] = &[
+    r"(?i)\[y/n\]",
+    r"(?i)\(y/n\)",
+    r"(?i)approve\b.*\?",
+    r"(?i)allow\b.*\?",
+    r"(?i)proceed\b.*\?",
+    r"(?i)confirm\b.*\?",
+];
+
+/// Strips ANSI CSI/OSC terminal escape codes so colored TUI prompts match cleanly.
+pub fn strip_ansi_codes(input: &str) -> String {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ANSI_RE.get_or_init(|| {
+        Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+            .expect("valid ANSI regex")
+    });
+    re.replace_all(input, "").into_owned()
+}
+
+#[async_trait]
+pub trait ApprovalHandler: Send + Sync {
+    async fn evaluate(&self, request: SupervisionRequest) -> SupervisionVerdict;
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerContext {
+    pub graph_id: Uuid,
+    pub task_id: String,
+    pub process_id: ProcessId,
+    pub model_tier: ModelTier,
+    pub allow_escalation: bool,
+    pub workdir: Option<String>,
+    /// Hard per-task token cap across continuations & auto-rework rounds (0 = unlimited).
+    pub max_tokens_budget: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelUsageEvent {
+    pub provider: String,
+    pub model: String,
+    pub tier: ModelTier,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerOutput {
+    pub content: String,
+    pub tokens_used: u64,
+    pub active_tier: ModelTier,
+    pub escalated: bool,
+    pub transcript: Vec<String>,
+    pub usage_events: Vec<ModelUsageEvent>,
+}
+
+fn tail_utf8_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(total - max_chars).collect()
+}
+
+/// Direct LLM API worker backed by `ModelRouter` and `ApprovalHandler`.
+pub struct LlmApiWorker {
+    pub router: ModelRouter,
+}
+
+impl LlmApiWorker {
+    pub fn new(router: ModelRouter) -> Self {
+        Self { router }
+    }
+
+    pub async fn run(
+        &self,
+        ctx: &WorkerContext,
+        system_prompt: &str,
+        prompt: &str,
+        supervisor: Option<Arc<dyn ApprovalHandler>>,
+    ) -> Result<WorkerOutput, ModelError> {
+        let start = Instant::now();
+        let mut messages = vec![ChatMessage::system(system_prompt), ChatMessage::user(prompt)];
+        let mut current_tier = ctx.model_tier;
+        let mut total_tokens = 0u64;
+        let mut escalated = false;
+        let mut transcript = Vec::new();
+        let mut usage_events = Vec::new();
+        const MAX_REWORK_ROUNDS: usize = 2;
+        const MAX_CONTINUATIONS: usize = 3;
+
+        for round in 0..=MAX_REWORK_ROUNDS {
+            let outcome = self
+                .router
+                .execute_with_escalation(current_tier, ctx.allow_escalation, messages.clone(), |resp| {
+                    if resp.content.trim().is_empty() {
+                        Err("empty model output".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await?;
+
+            total_tokens += outcome.total_tokens;
+            escalated |= outcome.escalated || outcome.final_tier > ctx.model_tier;
+            current_tier = outcome.final_tier;
+            for a in &outcome.attempts {
+                transcript.push(format!(
+                    "round={} {:?} ({}) -> ok={}",
+                    round + 1,
+                    a.tier,
+                    a.model,
+                    a.succeeded
+                ));
+                if a.prompt_tokens > 0 || a.completion_tokens > 0 {
+                    usage_events.push(ModelUsageEvent {
+                        provider: a.provider.clone(),
+                        model: a.model.clone(),
+                        tier: a.tier,
+                        prompt_tokens: a.prompt_tokens,
+                        completion_tokens: a.completion_tokens,
+                        latency_ms: a.latency_ms,
+                    });
+                }
+            }
+
+            // Auto-continuation when provider signals length truncation (`finish_reason == "length"`
+            // or `"max_tokens"`): stitch only the remaining tail instead of burning a full rewrite.
+            let mut truncated = outcome.response.is_truncated();
+            let mut assembled = outcome.response.content;
+            let mut worker_model = outcome.response.model;
+            let mut cont_hops = 0usize;
+
+            while truncated && cont_hops < MAX_CONTINUATIONS {
+                if ctx.max_tokens_budget > 0 && total_tokens >= ctx.max_tokens_budget {
+                    transcript.push(format!(
+                        "continuation halted by hard token budget ({} >= {})",
+                        total_tokens, ctx.max_tokens_budget
+                    ));
+                    break;
+                }
+                cont_hops += 1;
+                let tail = tail_utf8_chars(&assembled, 2400);
+                let cont_messages = vec![
+                    ChatMessage::system(system_prompt),
+                    ChatMessage::user(prompt),
+                    ChatMessage::assistant(tail),
+                    ChatMessage::user(
+                        "Your previous output was truncated due to max_tokens. Continue seamlessly from the EXACT next character after the snippet above to complete the deliverable (including closing code fences/tags like </html>). Do NOT repeat text already written.",
+                    ),
+                ];
+                match self.router.complete_tier(current_tier, cont_messages).await {
+                    Ok((cont_resp, _)) => {
+                        let cont_tokens = cont_resp.prompt_tokens + cont_resp.completion_tokens;
+                        total_tokens += cont_tokens;
+                        worker_model = cont_resp.model.clone();
+                        transcript.push(format!(
+                            "round={} continue#{} {:?} ({}) -> finish={:?}",
+                            round + 1,
+                            cont_hops,
+                            current_tier,
+                            cont_resp.model,
+                            cont_resp.finish_reason
+                        ));
+                        if cont_resp.prompt_tokens > 0 || cont_resp.completion_tokens > 0 {
+                            usage_events.push(ModelUsageEvent {
+                                provider: cont_resp.provider.clone(),
+                                model: cont_resp.model.clone(),
+                                tier: current_tier,
+                                prompt_tokens: cont_resp.prompt_tokens,
+                                completion_tokens: cont_resp.completion_tokens,
+                                latency_ms: cont_resp.latency_ms,
+                            });
+                        }
+                        if cont_resp.content.is_empty() {
+                            break;
+                        }
+                        assembled.push_str(&cont_resp.content);
+                        truncated = cont_resp.is_truncated();
+                    }
+                    Err(err) => {
+                        warn!(
+                            task = %ctx.task_id,
+                            hop = cont_hops,
+                            %err,
+                            "continuation call failed; proceeding with assembled output"
+                        );
+                        break;
+                    }
+                }
+            }
+
+            let Some(sup) = supervisor.as_ref() else {
+                return Ok(WorkerOutput {
+                    content: assembled,
+                    tokens_used: total_tokens,
+                    active_tier: current_tier,
+                    escalated,
+                    transcript,
+                    usage_events,
+                });
+            };
+
+            let req = SupervisionRequest {
+                request_id: Uuid::new_v4(),
+                graph_id: ctx.graph_id,
+                task_id: ctx.task_id.clone(),
+                process_id: ctx.process_id,
+                worker_model,
+                active_tier: current_tier,
+                action_kind: ActionKind::TaskCompletion,
+                payload: assembled.clone(),
+                target_paths: vec![],
+                diff_preview: None,
+                tokens_used: total_tokens,
+                elapsed_secs: start.elapsed().as_secs(),
+            };
+
+            match sup.evaluate(req).await {
+                SupervisionVerdict::Approve { .. } => {
+                    return Ok(WorkerOutput {
+                        content: assembled,
+                        tokens_used: total_tokens,
+                        active_tier: current_tier,
+                        escalated,
+                        transcript,
+                        usage_events,
+                    });
+                }
+                SupervisionVerdict::Reject { reason, feedback } if round < MAX_REWORK_ROUNDS => {
+                    if ctx.max_tokens_budget > 0 && total_tokens >= ctx.max_tokens_budget {
+                        return Err(ModelError::Terminated(format!(
+                            "hard token budget exhausted ({} >= {}) before rework: {}",
+                            total_tokens, ctx.max_tokens_budget, reason
+                        )));
+                    }
+                    transcript.push(format!("supervisor rejected round {}: {}", round + 1, reason));
+                    messages.push(ChatMessage::assistant(assembled));
+                    messages.push(ChatMessage::user(format!(
+                        "Supervisor review rejected your previous deliverable.\nReason: {reason}\nRequired fixes: {feedback}\n\nPlease output a complete, concise, revised final deliverable addressing every issue cleanly without truncation."
+                    )));
+                    if ctx.allow_escalation {
+                        if let Some(next_tier) = current_tier.escalate() {
+                            current_tier = next_tier;
+                            escalated = true;
+                        }
+                    }
+                }
+                SupervisionVerdict::EscalateModel {
+                    reason,
+                    target_tier,
+                } if round < MAX_REWORK_ROUNDS => {
+                    if ctx.max_tokens_budget > 0 && total_tokens >= ctx.max_tokens_budget {
+                        return Err(ModelError::Terminated(format!(
+                            "hard token budget exhausted ({} >= {}) before model escalation: {}",
+                            total_tokens, ctx.max_tokens_budget, reason
+                        )));
+                    }
+                    transcript.push(format!(
+                        "supervisor escalated round {} to {:?}: {}",
+                        round + 1,
+                        target_tier,
+                        reason
+                    ));
+                    current_tier = target_tier;
+                    escalated = true;
+                    messages.push(ChatMessage::assistant(assembled));
+                    messages.push(ChatMessage::user(format!(
+                        "Supervisor escalated this task ({reason}). Produce a complete, verified final deliverable."
+                    )));
+                }
+                SupervisionVerdict::Intervene {
+                    reason,
+                    inject_input,
+                } if round < MAX_REWORK_ROUNDS => {
+                    if ctx.max_tokens_budget > 0 && total_tokens >= ctx.max_tokens_budget {
+                        return Err(ModelError::Terminated(format!(
+                            "hard token budget exhausted ({} >= {}) before intervention: {}",
+                            total_tokens, ctx.max_tokens_budget, reason
+                        )));
+                    }
+                    transcript.push(format!("supervisor intervened round {}: {}", round + 1, reason));
+                    messages.push(ChatMessage::assistant(assembled));
+                    messages.push(ChatMessage::user(inject_input));
+                }
+                SupervisionVerdict::Terminate { reason }
+                | SupervisionVerdict::Reject { reason, .. }
+                | SupervisionVerdict::EscalateHuman { reason }
+                | SupervisionVerdict::EscalateModel { reason, .. }
+                | SupervisionVerdict::Intervene { reason, .. } => {
+                    return Err(ModelError::Terminated(reason));
+                }
+            }
+        }
+
+        Err(ModelError::Terminated(
+            "exhausted supervisor auto-rework rounds".into(),
+        ))
+    }
+}
+
+/// Hosts external interactive Coding Agent CLIs (e.g. Codex, Claude Code, Gemini CLI)
+/// inside a real cross-platform pseudo-terminal (`portable-pty`: ConPTY on Windows, POSIX PTY
+/// on Linux/macOS), strips ANSI escape codes to intercept confirmation prompts reliably,
+/// queries the Supervisor, and writes the approved/intervened response back into the PTY.
+pub struct CliPtyWorker {
+    patterns: Vec<Regex>,
+}
+
+impl CliPtyWorker {
+    pub fn new(custom_patterns: &[String]) -> Result<Self, regex::Error> {
+        let raw: Vec<&str> = if custom_patterns.is_empty() {
+            DEFAULT_APPROVAL_PATTERNS.to_vec()
+        } else {
+            custom_patterns.iter().map(String::as_str).collect()
+        };
+        let mut patterns = Vec::with_capacity(raw.len());
+        for p in raw {
+            patterns.push(Regex::new(p)?);
+        }
+        Ok(Self { patterns })
+    }
+
+    pub fn is_approval_prompt(&self, line: &str) -> bool {
+        let clean = strip_ansi_codes(line);
+        self.patterns.iter().any(|re| re.is_match(&clean))
+    }
+
+    /// Drives an arbitrary reader/writer stream pair (used by both PTY/piped processes and tests).
+    pub async fn drive_io<R, W>(
+        &self,
+        ctx: &WorkerContext,
+        worker_label: &str,
+        reader: R,
+        mut writer: W,
+        initial_prompt: Option<&str>,
+        supervisor: Arc<dyn ApprovalHandler>,
+    ) -> Result<WorkerOutput, ModelError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let start = Instant::now();
+        if let Some(prompt) = initial_prompt {
+            writer.write_all(prompt.as_bytes()).await?;
+            if !prompt.ends_with('\n') {
+                writer.write_all(b"\n").await?;
+            }
+            writer.flush().await?;
+        }
+
+        let mut lines = reader.lines();
+        let mut transcript = Vec::new();
+        let mut output_lines = Vec::new();
+
+        while let Some(raw_line) = lines.next_line().await? {
+            let line = strip_ansi_codes(&raw_line)
+                .trim_end_matches('\r')
+                .to_string();
+            if line.trim().is_empty() {
+                continue;
+            }
+            transcript.push(format!("worker> {line}"));
+            output_lines.push(line.clone());
+
+            if self.is_approval_prompt(&line) {
+                let req = SupervisionRequest {
+                    request_id: Uuid::new_v4(),
+                    graph_id: ctx.graph_id,
+                    task_id: ctx.task_id.clone(),
+                    process_id: ctx.process_id,
+                    worker_model: worker_label.to_string(),
+                    active_tier: ctx.model_tier,
+                    action_kind: ActionKind::CliApprovalPrompt,
+                    payload: line.clone(),
+                    target_paths: vec![],
+                    diff_preview: None,
+                    tokens_used: 0,
+                    elapsed_secs: start.elapsed().as_secs(),
+                };
+                let verdict = supervisor.evaluate(req).await;
+                match verdict {
+                    SupervisionVerdict::Approve {
+                        reason,
+                        stdin_response,
+                    } => {
+                        let reply = stdin_response.unwrap_or_else(|| "y".into());
+                        transcript.push(format!("supervisor[APPROVE]> {reply} ({reason})"));
+                        writer.write_all(reply.as_bytes()).await?;
+                        if !reply.ends_with('\n') {
+                            writer.write_all(b"\n").await?;
+                        }
+                        writer.flush().await?;
+                    }
+                    SupervisionVerdict::Reject { reason, feedback } => {
+                        transcript.push(format!("supervisor[REJECT]> n ({reason}: {feedback})"));
+                        writer.write_all(b"n\n").await?;
+                        writer.flush().await?;
+                    }
+                    SupervisionVerdict::Intervene {
+                        reason,
+                        inject_input,
+                    } => {
+                        transcript.push(format!(
+                            "supervisor[INTERVENE]> {inject_input} ({reason})"
+                        ));
+                        writer.write_all(inject_input.as_bytes()).await?;
+                        if !inject_input.ends_with('\n') {
+                            writer.write_all(b"\n").await?;
+                        }
+                        writer.flush().await?;
+                    }
+                    SupervisionVerdict::Terminate { reason }
+                    | SupervisionVerdict::EscalateHuman { reason } => {
+                        transcript.push(format!("supervisor[TERMINATE]> {reason}"));
+                        return Err(ModelError::Terminated(reason));
+                    }
+                    SupervisionVerdict::EscalateModel { reason, .. } => {
+                        transcript.push(format!("supervisor[ESCALATE]> {reason}"));
+                        return Err(ModelError::Terminated(format!("escalated: {reason}")));
+                    }
+                }
+            }
+        }
+
+        Ok(WorkerOutput {
+            content: output_lines.join("\n"),
+            tokens_used: 0,
+            active_tier: ctx.model_tier,
+            escalated: false,
+            transcript,
+            usage_events: Vec::new(),
+        })
+    }
+
+    /// Launches the external CLI inside a real `portable-pty` pseudo-terminal (ConPTY on Windows,
+    /// POSIX PTY on Unix), falling back gracefully to piped stdio if PTY allocation fails.
+    pub async fn run_process(
+        &self,
+        ctx: &WorkerContext,
+        program: &str,
+        args: &[String],
+        initial_prompt: Option<&str>,
+        supervisor: Arc<dyn ApprovalHandler>,
+    ) -> Result<WorkerOutput, ModelError> {
+        match self
+            .run_in_pty(ctx, program, args, initial_prompt, supervisor.clone())
+            .await
+        {
+            Ok(out) => Ok(out),
+            Err(ModelError::Terminated(reason)) => Err(ModelError::Terminated(reason)),
+            Err(pty_err) => {
+                warn!("PTY launch fallback to piped stdio for `{program}`: {pty_err}");
+                self.run_piped(ctx, program, args, initial_prompt, supervisor)
+                    .await
+            }
+        }
+    }
+
+    async fn run_in_pty(
+        &self,
+        ctx: &WorkerContext,
+        program: &str,
+        args: &[String],
+        initial_prompt: Option<&str>,
+        supervisor: Arc<dyn ApprovalHandler>,
+    ) -> Result<WorkerOutput, ModelError> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 32,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| ModelError::Io(std::io::Error::other(e.to_string())))?;
+
+        let mut cmd = CommandBuilder::new(program);
+        for a in args {
+            cmd.arg(a);
+        }
+        if let Some(wd) = &ctx.workdir {
+            cmd.cwd(wd);
+        }
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| ModelError::Io(std::io::Error::other(e.to_string())))?;
+        let mut killer = child.clone_killer();
+        // Drop slave in parent so reader receives EOF when child exits.
+        drop(pair.slave);
+
+        let mut pty_reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| ModelError::Io(std::io::Error::other(e.to_string())))?;
+        let mut pty_writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| ModelError::Io(std::io::Error::other(e.to_string())))?;
+
+        // On Windows ConPTY, `pty_reader` only sees EOF once `pair.master` is dropped
+        // (calling ClosePseudoConsole) after the child exits. Wait in a blocking task
+        // and drop `pair.master` immediately upon child exit.
+        let master = pair.master;
+        let child_waiter = tokio::task::spawn_blocking(move || {
+            let _ = child.wait();
+            drop(master);
+        });
+
+        let (out_r, mut out_w) = tokio::io::duplex(8192);
+        let (mut in_r, in_w) = tokio::io::duplex(4096);
+
+        // Blocking reader thread pumping PTY master bytes into async duplex stream.
+        let rt_handle = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            loop {
+                match pty_reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = buf[..n].to_vec();
+                        if rt_handle.block_on(out_w.write_all(&chunk)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Blocking writer thread forwarding Supervisor replies into PTY master writer.
+        let rt_handle2 = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match rt_handle2.block_on(in_r.read(&mut buf)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if pty_writer.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        let _ = pty_writer.flush();
+                    }
+                }
+            }
+        });
+
+        let result = self
+            .drive_io(
+                ctx,
+                program,
+                BufReader::new(out_r),
+                in_w,
+                initial_prompt,
+                supervisor,
+            )
+            .await;
+
+        if result.is_err() {
+            let _ = killer.kill();
+        }
+        let _ = child_waiter.await;
+
+        result
+    }
+
+    async fn run_piped(
+        &self,
+        ctx: &WorkerContext,
+        program: &str,
+        args: &[String],
+        initial_prompt: Option<&str>,
+        supervisor: Arc<dyn ApprovalHandler>,
+    ) -> Result<WorkerOutput, ModelError> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if let Some(wd) = &ctx.workdir {
+            cmd.current_dir(wd);
+        }
+
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+
+        let result = self
+            .drive_io(
+                ctx,
+                program,
+                BufReader::new(stdout),
+                stdin,
+                initial_prompt,
+                supervisor,
+            )
+            .await;
+
+        if result.is_err() {
+            let _ = child.kill().await;
+        } else {
+            let _ = child.wait().await;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    struct AutoApproveSafe;
+
+    #[async_trait]
+    impl ApprovalHandler for AutoApproveSafe {
+        async fn evaluate(&self, request: SupervisionRequest) -> SupervisionVerdict {
+            if request.payload.contains("rm -rf") {
+                SupervisionVerdict::Reject {
+                    reason: "dangerous command".into(),
+                    feedback: "do not delete root".into(),
+                }
+            } else {
+                SupervisionVerdict::Approve {
+                    reason: "safe test command".into(),
+                    stdin_response: Some("y".into()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strips_ansi_escape_codes_before_matching_approval_prompts() {
+        let worker = CliPtyWorker::new(&[]).unwrap();
+        let colored = "\x1b[1;33mAllow running `cargo test`? [y/N]\x1b[0m";
+        assert_eq!(
+            strip_ansi_codes(colored),
+            "Allow running `cargo test`? [y/N]"
+        );
+        assert!(worker.is_approval_prompt(colored));
+    }
+
+    #[tokio::test]
+    async fn cli_worker_intercepts_approval_prompts_and_replies_via_stdin() {
+        let (worker_out_r, mut fake_cli_out_w) = tokio::io::duplex(1024);
+        let (mut fake_cli_in_r, worker_in_w) = tokio::io::duplex(1024);
+
+        let cli_sim = tokio::spawn(async move {
+            let mut in_lines = BufReader::new(&mut fake_cli_in_r).lines();
+
+            fake_cli_out_w
+                .write_all(b"\x1b[33mAllow running `cargo test`? [y/N]\x1b[0m\n")
+                .await
+                .unwrap();
+            let ans1 = in_lines.next_line().await.unwrap().unwrap();
+            assert_eq!(ans1, "y");
+
+            fake_cli_out_w
+                .write_all(b"Allow running `rm -rf /`? [y/N]\n")
+                .await
+                .unwrap();
+            let ans2 = in_lines.next_line().await.unwrap().unwrap();
+            assert_eq!(ans2, "n");
+
+            fake_cli_out_w
+                .write_all(b"DONE: tests passed safely\n")
+                .await
+                .unwrap();
+            drop(fake_cli_out_w);
+        });
+
+        let worker = CliPtyWorker::new(&[]).unwrap();
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-cli".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Weak,
+            allow_escalation: true,
+            workdir: None,
+            max_tokens_budget: 64_000,
+        };
+
+        let out = worker
+            .drive_io(
+                &ctx,
+                "codex-cli",
+                BufReader::new(worker_out_r),
+                worker_in_w,
+                None,
+                Arc::new(AutoApproveSafe),
+            )
+            .await
+            .unwrap();
+
+        cli_sim.await.unwrap();
+        assert!(out.content.contains("DONE: tests passed safely"));
+        assert!(out.transcript.iter().any(|l| l.contains("APPROVE")));
+        assert!(out.transcript.iter().any(|l| l.contains("REJECT")));
+    }
+
+    #[tokio::test]
+    async fn real_pty_executes_host_command_and_captures_output() {
+        let worker = CliPtyWorker::new(&[]).unwrap();
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-pty".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Weak,
+            allow_escalation: false,
+            workdir: None,
+            max_tokens_budget: 64_000,
+        };
+        let (prog, args) = if cfg!(windows) {
+            ("cmd", vec!["/C".into(), "echo PTY_BRIDGE_OK".into()])
+        } else {
+            ("sh", vec!["-c".into(), "echo PTY_BRIDGE_OK".into()])
+        };
+        let out = worker
+            .run_process(&ctx, prog, &args, None, Arc::new(AutoApproveSafe))
+            .await
+            .unwrap();
+        assert!(
+            out.content.contains("PTY_BRIDGE_OK"),
+            "unexpected PTY output: {}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_worker_auto_continues_truncated_output_seamlessly() {
+        use crate::provider::MockLlmProvider;
+        use crate::router::TierEndpoint;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let mock = Arc::new(MockLlmProvider::new("mock-cont", move |_| {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok("<!DOCTYPE html><html><body><h1>Pixel<<AIMP_TRUNCATED>>".into())
+            } else {
+                Ok(" Town</h1></body></html>".into())
+            }
+        }));
+
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Medium,
+            provider: mock,
+            model_name: "mock-chat".into(),
+            max_rpm: 60,
+        });
+
+        let worker = LlmApiWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-html".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Medium,
+            allow_escalation: false,
+            workdir: None,
+            max_tokens_budget: 64_000,
+        };
+
+        let out = worker
+            .run(&ctx, "Write HTML", "Make game", Some(Arc::new(AutoApproveSafe)))
+            .await
+            .unwrap();
+        assert_eq!(out.content, "<!DOCTYPE html><html><body><h1>Pixel Town</h1></body></html>");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(out.transcript.iter().any(|t| t.contains("continue#1")));
+    }
+
+    #[tokio::test]
+    async fn llm_worker_enforces_hard_token_budget_on_rework() {
+        use crate::provider::MockLlmProvider;
+        use crate::router::TierEndpoint;
+
+        struct AlwaysReject;
+        #[async_trait]
+        impl ApprovalHandler for AlwaysReject {
+            async fn evaluate(&self, _req: SupervisionRequest) -> SupervisionVerdict {
+                SupervisionVerdict::Reject {
+                    reason: "needs polish".into(),
+                    feedback: "revise".into(),
+                }
+            }
+        }
+
+        let mock = Arc::new(MockLlmProvider::new("mock-budget", |_| {
+            Ok("some lengthy draft text exceeding tiny token budget".into())
+        }));
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Weak,
+            provider: mock,
+            model_name: "mock-weak".into(),
+            max_rpm: 60,
+        });
+
+        let worker = LlmApiWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-budget".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Weak,
+            allow_escalation: false,
+            workdir: None,
+            max_tokens_budget: 5,
+        };
+
+        let err = worker
+            .run(&ctx, "sys", "prompt", Some(Arc::new(AlwaysReject)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("hard token budget exhausted"));
+    }
+}

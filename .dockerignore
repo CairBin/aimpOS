@@ -1,0 +1,15 @@
+.git
+target
+deliverables
+plugins/aimp/bin
+aimp.toml
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+aimp-schedules.json
+*.prev
+*.prev2
+*.old

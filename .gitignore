@@ -1,0 +1,21 @@
+# Build & local runtime artifacts
+/target
+/deliverables
+/plugins/aimp/bin
+
+# Local configuration & secrets (NEVER commit real API keys or OSS credentials)
+aimp.toml
+.env
+.env.*
+
+# Local runtime state, SQLite WAL, schedules & audit logs
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+aimp-schedules.json
+
+# Windows hot-swap binary backups
+*.prev
+*.prev2
+*.old

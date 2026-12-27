@@ -1,0 +1,70 @@
+# AIMP (All In My Power) — Multi-Container Deployment & Worker Scaling
+#
+# Scenario A: Run ONLY worker container nodes on a NAS / Linux machine pointing to your main PC Kernel:
+#   KERNEL_WS_URL=ws://192.168.13.218:7070/ws/node AIMP_AUTH_TOKEN=your_secret \
+#     docker compose up -d --build --scale worker=4 worker
+#
+# Scenario B: Run BOTH the Kernel + 2 Worker containers on one server / NAS:
+#   docker compose --profile kernel up -d --build --scale worker=2
+
+services:
+  kernel:
+    build: .
+    profiles: ["kernel"]
+    container_name: aimp-kernel
+    restart: unless-stopped
+    ports:
+      - "7070:7070"
+    volumes:
+      - ./aimp.toml:/data/aimp.toml:ro
+      - aimp_data:/data
+    environment:
+      - RUST_LOG=info
+      - AIMP_AUTH_TOKEN=${AIMP_AUTH_TOKEN:-}
+      - AIMP_READONLY_TOKEN=${AIMP_READONLY_TOKEN:-}
+      - AIMP_OSS_ACCESS_KEY_ID=${AIMP_OSS_ACCESS_KEY_ID:-}
+      - AIMP_OSS_ACCESS_KEY_SECRET=${AIMP_OSS_ACCESS_KEY_SECRET:-}
+      - AIMP_WEBHOOK_URL=${AIMP_WEBHOOK_URL:-}
+    command:
+      - kernel
+      - serve
+      - --config
+      - /data/aimp.toml
+      - --bind
+      - 0.0.0.0:7070
+      - --with-local-node
+
+  worker:
+    build: .
+    restart: unless-stopped
+    # Resource cap per worker container (each container acts as an isolated compute node)
+    cpus: "2.0"
+    mem_limit: "2g"
+    volumes:
+      - ./aimp.toml:/data/aimp.toml:ro
+    environment:
+      - RUST_LOG=info
+      - AIMP_AUTH_TOKEN=${AIMP_AUTH_TOKEN:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    command:
+      - node
+      - join
+      - --config
+      - /data/aimp.toml
+      - --kernel
+      - ${KERNEL_WS_URL:-ws://host.docker.internal:7070/ws/node}
+      - --name
+      - ${WORKER_NAME:-docker-worker}
+      - --runtime
+      - host
+      - --label
+      - env=docker
+      - --label
+      - role=${WORKER_ROLE:-worker}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  aimp_data:

@@ -1,0 +1,12 @@
+{
+  "name": "aimp",
+  "displayName": "AIMP OS (多模型集群调度与侧边栏监视器)",
+  "version": "0.1.0",
+  "description": "将本地与局域网多机集群抽象为多模型 AI 操作系统：提供强弱模型协同规划、自主监管审计、NAS Silo/OSS 对象存储、上游余额监控与 Antigravity 实时侧边栏监视器。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 AIMP 集群监视器查看在线节点、任务图和 DeepSeek 余额",
+    "用 AIMP 00 总控全自动规划并完成一个多小组任务",
+    "基于最新完成的 AIMP 任务图发起 v2 增量迭代"
+  ]
+}

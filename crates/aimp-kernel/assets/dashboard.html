@@ -1,0 +1,4350 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIMP Kernel Console</title>
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --surface-3: #eef2f7;
+      --border: #e5eaf1;
+      --border-strong: #d3dde9;
+      --text: #161b26;
+      --text-2: #3b475c;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --accent-border: rgba(37, 99, 235, 0.24);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.10);
+      --green-border: rgba(5, 150, 105, 0.26);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.11);
+      --amber-border: rgba(217, 119, 6, 0.30);
+      --red: #e11d48;
+      --red-soft: rgba(225, 29, 72, 0.09);
+      --red-border: rgba(225, 29, 72, 0.26);
+      --purple: #6d28d9;
+      --purple-soft: rgba(109, 40, 217, 0.08);
+      --purple-border: rgba(109, 40, 217, 0.22);
+      --code-bg: #f1f5f9;
+      --code-text: #1e293b;
+      --term-bg: #18202c;
+      --term-bar: #232e3f;
+      --term-text: #dbe7f8;
+      --header-bg: rgba(255, 255, 255, 0.88);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-hover: 0 8px 24px rgba(15, 23, 42, 0.07);
+      --shadow-drawer: -12px 0 40px rgba(15, 23, 42, 0.14);
+      --backdrop: rgba(15, 23, 42, 0.28);
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 8px;
+      --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+      --mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0e131b;
+      --surface: #151c27;
+      --surface-2: #1b2433;
+      --surface-3: #222d40;
+      --border: #273347;
+      --border-strong: #34445e;
+      --text: #e7edf6;
+      --text-2: #c5d1e3;
+      --muted: #8fa1bc;
+      --accent: #4f8cff;
+      --accent-hover: #669cff;
+      --accent-soft: rgba(79, 140, 255, 0.14);
+      --accent-border: rgba(79, 140, 255, 0.34);
+      --green: #2dd4bf;
+      --green-soft: rgba(45, 212, 191, 0.12);
+      --green-border: rgba(45, 212, 191, 0.32);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.34);
+      --red: #fb7185;
+      --red-soft: rgba(244, 63, 94, 0.14);
+      --red-border: rgba(244, 63, 94, 0.34);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --purple-border: rgba(167, 139, 250, 0.32);
+      --code-bg: #0b1018;
+      --code-text: #dbeafe;
+      --term-bg: #0b1018;
+      --term-bar: #161f2e;
+      --term-text: #cbd5e1;
+      --header-bg: rgba(21, 28, 39, 0.88);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-hover: 0 10px 26px rgba(0, 0, 0, 0.38);
+      --shadow-drawer: -12px 0 40px rgba(0, 0, 0, 0.55);
+      --backdrop: rgba(4, 8, 15, 0.62);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      transition: background 180ms var(--ease), color 180ms var(--ease);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+
+    /* ---------- Top Chrome ---------- */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--header-bg);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .topbar-left, .topbar-center, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin-right: 4px;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin: 0;
+      white-space: nowrap;
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+      display: block;
+      line-height: 1.2;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--surface-3);
+      padding: 3px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      gap: 2px;
+    }
+    .segmented button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 150ms var(--ease);
+    }
+    .segmented button:hover { color: var(--text); }
+    .segmented button.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: var(--shadow-sm);
+    }
+
+    select.graph-select {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 28px 6px 11px;
+      font-size: 12px;
+      font-weight: 500;
+      font-family: var(--sans);
+      cursor: pointer;
+      max-width: 240px;
+      outline: none;
+      transition: border-color 150ms var(--ease);
+    }
+    select.graph-select:hover, select.graph-select:focus { border-color: var(--accent); }
+
+    .summary-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      color: var(--text-2);
+      box-shadow: var(--shadow-sm);
+    }
+    .summary-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    .summary-sep { color: var(--border-strong); margin: 0 2px; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot.blue { background: var(--accent); }
+    .dot.green { background: var(--green); }
+    .dot.amber { background: var(--amber); }
+    .dot.red { background: var(--red); }
+    .dot.muted { background: var(--muted); }
+
+    .sync-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--muted);
+      padding: 4px 8px;
+      white-space: nowrap;
+    }
+
+    /* ---------- Buttons & Inputs ---------- */
+    button {
+      font-family: var(--sans);
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 6px 11px;
+      border-radius: 9px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), transform 120ms var(--ease);
+      white-space: nowrap;
+    }
+    button:hover { border-color: var(--border-strong); background: var(--surface-2); }
+    button:active { transform: translateY(0.5px); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    button.soft-accent {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+    button.soft-accent:hover { background: var(--accent); color: #ffffff; }
+    button.soft-amber {
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+      color: var(--amber);
+    }
+    button.danger {
+      color: var(--red);
+      background: var(--red-soft);
+      border-color: var(--red-border);
+      padding: 4px 9px;
+      font-size: 11px;
+    }
+    button.danger:hover { background: var(--red); color: #ffffff; border-color: var(--red); }
+    button.icon-btn {
+      padding: 6px 8px;
+      min-width: 31px;
+      justify-content: center;
+    }
+    button.toggle-active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    textarea, input {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 11px;
+      font-family: var(--mono);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 150ms var(--ease);
+    }
+    textarea:focus, input:focus { border-color: var(--accent); }
+
+    .mono { font-family: var(--mono); }
+
+    /* ---------- Status Pills ---------- */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      line-height: 1.5;
+    }
+    .pill.completed, .pill.online, .pill.ok {
+      color: var(--green);
+      background: var(--green-soft);
+      border-color: var(--green-border);
+    }
+    .pill.running, .pill.scheduled, .pill.migrating {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+    .pill.pending, .pill.waiting_approval, .pill.orphaned {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+    }
+    .pill.failed, .pill.killed, .pill.bad {
+      color: var(--red);
+      background: var(--red-soft);
+      border-color: var(--red-border);
+    }
+    .pill.tier {
+      color: var(--purple);
+      background: var(--purple-soft);
+      border-color: var(--purple-border);
+      font-family: var(--mono);
+      font-weight: 500;
+    }
+    .pill.neutral {
+      color: var(--muted);
+      background: var(--surface-2);
+      border-color: var(--border);
+      font-weight: 500;
+    }
+
+    /* ---------- Main Shell ---------- */
+    main {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 20px 56px;
+      display: grid;
+      gap: 16px;
+    }
+    .view-section { display: none; }
+    .view-section.active { display: grid; gap: 16px; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* ---------- Shared Swarm Composer ---------- */
+    .submit-box { display: none; }
+    .submit-box.open { display: block; }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .panel-head h2 {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .status-msg {
+      margin-top: 8px;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--green);
+    }
+
+    /* ---------- View 1: Studio / Team Command View ---------- */
+    .command-hero {
+      padding: 0;
+      overflow: hidden;
+    }
+    .command-hero-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 1.25fr 1fr;
+    }
+    @media (max-width: 1120px) {
+      .command-hero-grid { grid-template-columns: 1fr; }
+    }
+    .hero-col {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .hero-col + .hero-col {
+      border-left: 1px solid var(--border);
+    }
+    @media (max-width: 1120px) {
+      .hero-col + .hero-col {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+    }
+    .hero-supervisor-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .hero-supervisor-title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .idx-num {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+    .hero-supervisor-body {
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+    }
+    .hero-supervisor-text {
+      min-width: 0;
+      flex: 1;
+    }
+    .role-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .summary-copy {
+      font-size: 13px;
+      color: var(--text-2);
+      margin: 0;
+      text-wrap: pretty;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .hero-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .link-btn {
+      background: transparent;
+      border: none;
+      padding: 2px 4px;
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 6px;
+    }
+    .link-btn:hover { background: var(--accent-soft); border-color: transparent; }
+
+    /* Middle Col: Current Milestone / Active Graph */
+    .stage-eyebrow {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .stage-heading {
+      font-size: 21px;
+      font-weight: 750;
+      letter-spacing: -0.02em;
+      margin: 4px 0 6px;
+      line-height: 1.25;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .progress-track {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      overflow: hidden;
+      margin: 8px 0 6px;
+    }
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 260ms var(--ease);
+    }
+    .progress-fill.done { background: var(--green); }
+    .meta-line {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    /* Right Col: Open Issues */
+    .issues-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .issues-title {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .count-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 700;
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid var(--amber-border);
+    }
+    .count-badge.clear {
+      background: var(--green-soft);
+      color: var(--green);
+      border-color: var(--green-border);
+    }
+    .issue-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 7px;
+    }
+    .issue-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: border-color 140ms var(--ease), background 140ms var(--ease);
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .issue-item:hover { border-color: var(--amber-border); background: var(--amber-soft); }
+    .issue-item.issue-err:hover { border-color: var(--red-border); background: var(--red-soft); }
+    .issue-item .dot { margin-top: 5px; }
+    .issue-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+    }
+
+    /* Horizontal Stage Gate Bar */
+    .stage-gate-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding: 12px 20px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .stage-flow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .stage-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+      margin-right: 4px;
+      white-space: nowrap;
+    }
+    .stage-node {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-2);
+      cursor: pointer;
+      transition: border-color 140ms var(--ease);
+    }
+    .stage-node:hover { border-color: var(--accent); color: var(--text); }
+    .stage-arrow { color: var(--muted); font-size: 12px; user-select: none; }
+    .stage-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .stage-receipt {
+      text-align: right;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+    .stage-receipt strong { color: var(--text); font-weight: 600; display: block; }
+
+    /* ---------- Worker Squad Card Wall ---------- */
+    .squad-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 1140px) {
+      .squad-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 720px) {
+      .squad-grid { grid-template-columns: 1fr; }
+    }
+    .squad-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px 18px 14px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      transition: transform 160ms var(--ease), box-shadow 160ms var(--ease), border-color 160ms var(--ease);
+    }
+    .squad-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-hover);
+      border-color: var(--border-strong);
+    }
+    .squad-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .squad-name-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .squad-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .squad-body {
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+      min-height: 70px;
+    }
+    .squad-copy {
+      min-width: 0;
+      flex: 1;
+    }
+    .squad-desc {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .squad-progress {
+      font-size: 13px;
+      color: var(--text-2);
+      margin: 0;
+      text-wrap: pretty;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    .squad-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .squad-meta-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .micro-tag {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    /* Miniature Terminal Emblem (Crisp Geometric Visual Signature) */
+    .term-emblem {
+      width: 76px;
+      height: 58px;
+      border-radius: 9px;
+      background: var(--term-bg);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      flex-shrink: 0;
+      position: relative;
+      overflow: hidden;
+    }
+    .term-emblem.large { width: 88px; height: 66px; padding: 8px 9px; }
+    .term-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+    }
+    .term-dots {
+      display: flex;
+      gap: 3px;
+    }
+    .term-dots i {
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: rgba(148, 163, 184, 0.45);
+      display: block;
+    }
+    .term-kind {
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: #93c5fd;
+    }
+    .term-lines {
+      display: grid;
+      gap: 4px;
+    }
+    .term-line {
+      height: 3px;
+      border-radius: 2px;
+      background: rgba(148, 163, 184, 0.35);
+    }
+    .term-line.l1 { width: 78%; background: #38bdf8; }
+    .term-line.l2 { width: 58%; background: #34d399; }
+    .term-line.l3 { width: 86%; background: rgba(148, 163, 184, 0.35); }
+    .term-emblem.state-failed .term-line.l1 { background: #fb7185; }
+    .term-emblem.state-waiting_approval .term-line.l1 { background: #fbbf24; }
+    .term-emblem.state-completed .term-line.l1 { background: #34d399; }
+
+    /* ---------- View 2: Kernel Ops View ---------- */
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 14px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
+    .kpi-value { font-size: 24px; font-weight: 750; font-family: var(--mono); letter-spacing: -0.02em; }
+    .kpi-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 6px;
+      font-family: var(--mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 1024px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11px;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }
+    .graph-block {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 13px;
+      margin-bottom: 12px;
+    }
+    .graph-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .empty { color: var(--muted); font-size: 12px; padding: 14px 4px; }
+    .audit-list {
+      max-height: 320px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .audit-row {
+      display: grid;
+      grid-template-columns: 50px 76px 128px 1fr 86px;
+      gap: 8px;
+      padding: 7px 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .audit-row:hover { background: var(--accent-soft); }
+    .log-stream {
+      max-height: 250px;
+      overflow-y: auto;
+      background: var(--term-bg);
+      color: var(--term-text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 11px 13px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+    }
+    .approval-banner {
+      display: none;
+      border-color: var(--amber-border);
+      background: var(--surface);
+    }
+    .approval-banner.has-items { display: block; }
+    .approval-card {
+      background: var(--surface-2);
+      border: 1px solid var(--amber-border);
+      border-radius: var(--radius-md);
+      padding: 13px;
+      margin-top: 10px;
+    }
+    .code-pre {
+      margin: 8px 0;
+      padding: 11px 12px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+
+    /* ---------- Right-Hand Deliverables & Audit Drawer ---------- */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: var(--backdrop);
+      backdrop-filter: blur(2px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 220ms var(--ease);
+    }
+    .drawer-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(640px, 100vw);
+      z-index: 55;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      box-shadow: var(--shadow-drawer);
+      transform: translateX(100%);
+      transition: transform 240ms var(--ease);
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ---------- Goal Intake & Rich Deliverable Preview ---------- */
+    .goal-box { display: none; border-color: var(--accent-border); }
+    .goal-box.open { display: block; }
+    .goal-controls-row {
+      display: grid;
+      grid-template-columns: 1fr 1.1fr 0.9fr 0.9fr 0.75fr auto;
+      gap: 10px;
+      margin-top: 10px;
+      align-items: end;
+    }
+    .milestone-banner {
+      display: none;
+      padding: 12px 18px;
+      border-color: var(--accent-border);
+    }
+    .milestone-banner.has-items {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    @media (max-width: 860px) {
+      .goal-controls-row { grid-template-columns: 1fr; }
+    }
+    .field-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    select.field-select {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      font-family: var(--sans);
+      font-size: 12px;
+      outline: none;
+    }
+    select.field-select:focus { border-color: var(--accent); }
+    .md-render {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.65;
+      overflow-x: auto;
+    }
+    .md-render h1, .md-render h2, .md-render h3, .md-render h4 {
+      margin: 14px 0 6px;
+      line-height: 1.3;
+      color: var(--text);
+    }
+    .md-render h1 { font-size: 17px; }
+    .md-render h2 { font-size: 15px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+    .md-render h3 { font-size: 13.5px; }
+    .md-render p { margin: 6px 0; text-wrap: pretty; }
+    .md-render ul, .md-render ol { margin: 6px 0; padding-left: 20px; }
+    .md-render li { margin: 3px 0; }
+    .md-render blockquote {
+      margin: 8px 0;
+      padding: 6px 12px;
+      border-left: 3px solid var(--accent-border);
+      background: var(--surface);
+      color: var(--text-2);
+      border-radius: 0 6px 6px 0;
+    }
+    .md-render code {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--code-bg);
+      color: var(--code-text);
+    }
+    .md-render pre {
+      margin: 8px 0;
+      padding: 10px 12px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+    }
+    .md-render pre code { padding: 0; background: transparent; }
+    .md-render table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0;
+      font-size: 12px;
+    }
+    .md-render th, .md-render td {
+      border: 1px solid var(--border);
+      padding: 6px 8px;
+    }
+    .md-render th { background: var(--surface); }
+    .html-preview-wrap {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #ffffff;
+    }
+    .html-preview-frame {
+      width: 100%;
+      height: 440px;
+      border: none;
+      display: block;
+      background: #ffffff;
+    }
+    .drawer.open { transform: translateX(0); }
+    .drawer-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .drawer-title-group { min-width: 0; }
+    .drawer-title {
+      font-size: 16px;
+      font-weight: 700;
+      margin: 0 0 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .drawer-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .drawer-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 10px 20px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .drawer-tab {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .drawer-tab:hover { background: transparent; color: var(--text); }
+    .drawer-tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 20px 28px;
+      display: grid;
+      gap: 14px;
+      align-content: start;
+    }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .kv-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+    .kv-label { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .kv-val { font-size: 12px; font-weight: 600; font-family: var(--mono); word-break: break-all; }
+
+    /* Read-only mode guard */
+    body.readonly-mode .write-only { display: none !important; }
+
+    /* ---------- Asset Library & v1 vs v2 Diff Workbench ---------- */
+    .diff-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--code-bg);
+      max-height: 520px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+    }
+    .diff-row {
+      display: grid;
+      grid-template-columns: 44px 44px 20px 1fr;
+      padding: 1px 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .diff-row.added { background: rgba(16, 185, 129, 0.16); color: var(--text); }
+    .diff-row.removed { background: rgba(239, 68, 68, 0.16); color: var(--text); }
+    .diff-row.equal { color: var(--muted); }
+    .diff-ln { color: var(--muted); user-select: none; text-align: right; padding-right: 8px; opacity: 0.7; }
+    .diff-sign { font-weight: 700; text-align: center; }
+    .diff-row.added .diff-sign { color: var(--green); }
+    .diff-row.removed .diff-sign { color: var(--red); }
+    .side-by-side-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 900px) {
+      .side-by-side-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+              <path d="M17.5 14v7M14 17.5h7"></path>
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title" data-i18n="brandTitle">AIMP 多智能体工作台</h1>
+            <span class="brand-sub" id="persistenceBadge">loading...</span>
+          </div>
+        </div>
+
+        <div class="segmented" role="tablist" aria-label="View Switcher">
+          <button id="tabStudioBtn" class="active" role="tab" aria-selected="true" data-i18n="viewStudio">团队指挥页</button>
+          <button id="tabAssetsBtn" role="tab" aria-selected="false">成果资产库</button>
+          <button id="tabOpsBtn" role="tab" aria-selected="false" data-i18n="viewOps">内核运维页</button>
+        </div>
+
+        <select id="graphSelector" class="graph-select" aria-label="Select Task Graph"></select>
+      </div>
+
+      <div class="topbar-center">
+        <div class="summary-bar" id="topSummaryBar">
+          <span class="summary-item"><span class="dot blue"></span><span id="sumTotal">0 任务</span></span>
+          <span class="summary-sep">·</span>
+          <span class="summary-item"><span class="dot green"></span><span id="sumRunning">0 进行中</span></span>
+          <span class="summary-sep">·</span>
+          <span class="summary-item"><span class="dot muted"></span><span id="sumDone">0 已完成</span></span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="authBar" style="display:none;align-items:center;gap:6px;">
+          <input id="tokenInput" type="password" data-i18n-placeholder="tokenPlaceholder" placeholder="输入 Bearer Token" style="width:150px;padding:5px 8px;" />
+          <button id="saveTokenBtn" class="primary" data-i18n="unlock">解锁</button>
+        </div>
+        <button id="readOnlyBtn" data-i18n="btnReadOnly" title="Read-only monitoring mode">只读</button>
+        <span class="sync-chip" id="rbacRoleChip" title="当前 RBAC 鉴权角色" style="display:none;">
+          <span class="dot blue" id="rbacRoleDot"></span>
+          <span id="rbacRoleText">管理员</span>
+        </span>
+        <button class="sync-chip" id="balanceChip" title="点击刷新上游账户余额" style="display:none;cursor:pointer;">
+          <span class="dot green" id="balanceDot"></span>
+          <span id="balanceText">余额 -</span>
+        </button>
+        <span class="sync-chip" id="syncChip">
+          <span class="dot green" id="liveDot"></span>
+          <span id="syncText">已连接</span>
+        </span>
+        <button id="togglePollBtn" class="icon-btn" title="Pause / Resume Auto-Refresh">
+          <svg id="pollIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>
+          </svg>
+        </button>
+        <button id="refreshBtn" class="icon-btn" title="Refresh Now">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+        </button>
+        <button id="themeToggleBtn" class="icon-btn" title="Switch Light / Dark Theme">
+          <svg id="themeIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button id="langToggleBtn" title="Switch Language / 切换语言">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Autonomous Goal Intake Panel (00 Master Planner) -->
+    <section class="card goal-box write-only" id="goalBox">
+      <div class="panel-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="idx-num">00</span>
+          <h2 data-i18n="goalPanelTitle">一句话下达目标 — 00 总控自动制定计划并全自动完成</h2>
+        </div>
+        <div class="controls">
+          <button id="goalPresetGameBtn" data-i18n="presetGame">示例：游戏样段多组制作</button>
+          <button id="goalPresetReportBtn" data-i18n="presetReport">示例：深度调研报告</button>
+          <button id="goalPresetEngBtn" data-i18n="presetEng">示例：Rust 工程架构</button>
+          <button id="switchToJsonBtn" data-i18n="btnAdvancedJson">高级 JSON 编排</button>
+          <button id="closeGoalBtn" data-i18n="btnClose">收起</button>
+        </div>
+      </div>
+      <textarea id="goalInput" rows="4" style="font-family:var(--sans);font-size:13px;" data-i18n-placeholder="goalPlaceholder" placeholder="描述你想完成的目标（游戏样段、深度报告、内容企划或软件工程），00 总控强模型将自动拆分多专业小组、设定阶段门禁并全自动推进交付..."></textarea>
+      <div class="goal-controls-row">
+        <div>
+          <label class="field-label" data-i18n="goalTitleLabel">项目名称（可选，留空由 00 总控自动命名）</label>
+          <input id="goalTitleInput" style="font-family:var(--sans);" data-i18n-placeholder="goalTitlePlaceholder" placeholder="例如：未白镇像素交互样段" />
+        </div>
+        <div>
+          <label class="field-label" data-i18n="goalWorkspaceLabel">产出目录（可选，填路径启用多文件分治）</label>
+          <input id="goalWorkspaceInput" data-i18n-placeholder="goalWorkspacePlaceholder" placeholder="留空直接交付，如 C:/work/my-app" />
+        </div>
+        <div>
+          <label class="field-label" data-i18n="goalScaleLabel">执行规模</label>
+          <select id="goalScaleSelect" class="field-select">
+            <option value="single" data-i18n="optScaleSingle">单里程碑任务</option>
+            <option value="milestone" data-i18n="optScaleMilestone">大型项目（3 阶段滚动推进）</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" data-i18n="goalAutonomyLabel">自治模式</label>
+          <select id="goalAutonomySelect" class="field-select">
+            <option value="full_auto" data-i18n="optFullAuto">全自动免确认（推荐）</option>
+            <option value="supervised" data-i18n="optSupervised">关键节点人工确认</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" data-i18n="goalSquadsLabel">协作小组规模</label>
+          <select id="goalSquadsSelect" class="field-select">
+            <option value="3">3 组</option>
+            <option value="4" selected>4 组（推荐）</option>
+            <option value="5">5 组</option>
+            <option value="6">6 组</option>
+          </select>
+        </div>
+        <div>
+          <button id="runGoalBtn" class="primary" style="height:35px;padding:0 16px;" data-i18n="btnRunGoal">00 总控自动规划并启动</button>
+        </div>
+      </div>
+      <div class="status-msg" id="goalStatus"></div>
+    </section>
+
+    <!-- Follow-Up / Incremental Iteration Panel (v2+) -->
+    <section class="card goal-box write-only" id="followUpBox">
+      <div class="panel-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="idx-num">v2+</span>
+          <h2 id="followUpHeading">基于当前成果继续迭代</h2>
+          <span class="mono" id="followUpSourceTag" style="font-size:11px;color:var(--muted);"></span>
+        </div>
+        <div class="controls">
+          <button id="closeFollowUpBtn">收起</button>
+        </div>
+      </div>
+      <textarea id="followUpInput" rows="3" style="font-family:var(--sans);font-size:13px;" placeholder="输入这一轮的增量修改或功能拓展需求（后端将自动从 Silo OSS 拉取上一版干净交付物作为上下文基线，派生 v2 任务图）..."></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="followUpAutonomy" class="field-select" style="width:auto;">
+            <option value="full_auto">全自动免确认（推荐）</option>
+            <option value="supervised">关键节点人工确认</option>
+          </select>
+          <select id="followUpSquads" class="field-select" style="width:auto;">
+            <option value="3">3 组轻量迭代</option>
+            <option value="4" selected>4 组标准迭代</option>
+            <option value="5">5 组</option>
+          </select>
+        </div>
+        <button id="runFollowUpBtn" class="primary" style="height:34px;padding:0 16px;">启动增量迭代（自动拉取 OSS 产物）</button>
+      </div>
+      <div class="status-msg" id="followUpStatus"></div>
+    </section>
+
+    <!-- Shared Swarm Compile & Submit Drawer/Card -->
+    <section class="card submit-box write-only" id="submitBox">
+      <div class="panel-head">
+        <h2 data-i18n="swarmPanelTitle">Swarm 适配器 — 编译并提交 Task IR (POST /api/v1/swarm/compile-submit)</h2>
+        <div class="controls">
+          <button id="tplShellBtn" data-i18n="tplShell">模板：并发 Shell + 文件锁</button>
+          <button id="tplLlmBtn" data-i18n="tplLlm">模板：强弱 LLM 协同</button>
+          <button id="tplCodeBtn" data-i18n="tplCode">模板：全自动编码 Agent</button>
+          <button id="tplCliBtn" data-i18n="tplCli">模板：CLI 监工托管</button>
+          <button id="sendSwarmBtn" class="primary" data-i18n="btnDispatch">编译并派发 DAG</button>
+          <button id="closeSubmitBtn" data-i18n="btnClose">收起</button>
+        </div>
+      </div>
+      <textarea id="swarmPayload" rows="12">{
+  "title": "console-swarm-dag",
+  "tasks": [
+    {
+      "id": "plan",
+      "description": "Strong model architecture pass",
+      "model_tier": "strong",
+      "runtime_kind": "host_process",
+      "command": "echo plan_ready"
+    },
+    {
+      "id": "implement",
+      "description": "Weak model parallel worker",
+      "depends_on": ["plan"],
+      "model_tier": "weak",
+      "runtime_kind": "host_process",
+      "command": "echo implementation_ok",
+      "lock_paths": ["src/module.rs"]
+    }
+  ]
+}</textarea>
+      <div class="status-msg" id="submitStatus"></div>
+    </section>
+
+    <!-- ================= VIEW 1: STUDIO / TEAM COMMAND VIEW ================= -->
+    <section id="studioView" class="view-section active">
+      <div class="card milestone-banner" id="milestoneBanner"></div>
+      <div class="card command-hero">
+        <div class="command-hero-grid">
+          <!-- Col 1: 00 Supervisor / Master Controller -->
+          <div class="hero-col">
+            <div class="hero-supervisor-top">
+              <div class="hero-supervisor-title">
+                <span class="idx-num">00</span>
+                <span data-i18n="supervisorHeadTitle">总控与监管者</span>
+              </div>
+              <span class="pill ok" id="heroSupPill">实时强模型</span>
+            </div>
+
+            <div class="hero-supervisor-body">
+              <div class="term-emblem large" aria-hidden="true">
+                <div class="term-top">
+                  <div class="term-dots"><i></i><i></i><i></i></div>
+                  <span class="term-kind">SUP</span>
+                </div>
+                <div class="term-lines">
+                  <div class="term-line l1"></div>
+                  <div class="term-line l2"></div>
+                  <div class="term-line l3"></div>
+                </div>
+              </div>
+              <div class="hero-supervisor-text">
+                <p class="role-sub" id="heroSupModel">deepseek-chat</p>
+                <p class="summary-copy" id="heroSupSummary">加载监管状态中...</p>
+              </div>
+            </div>
+
+            <div class="hero-foot">
+              <span id="heroSupActivity">最新同步 --:--:--</span>
+              <button class="link-btn" id="openSupAuditBtn">0 项审计 &rsaquo;</button>
+            </div>
+          </div>
+
+          <!-- Col 2: Current Milestone / Active TaskGraph -->
+          <div class="hero-col">
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div class="stage-eyebrow" data-i18n="currentStageLabel">当前阶段</div>
+                <span class="pill neutral" id="heroAutonomyPill" style="display:none;"></span>
+              </div>
+              <h2 class="stage-heading" id="heroGraphTitle">等待提交任务图</h2>
+              <p class="summary-copy" id="heroGraphSub">点击下方「+ 下达目标（自动规划）」由 00 总控自动拆分多小组并全自动完成。</p>
+            </div>
+            <div>
+              <div class="progress-track">
+                <div class="progress-fill" id="heroProgressFill" style="width:0%"></div>
+              </div>
+              <div class="meta-line" id="heroGraphMeta">0/0 已完成 · 0 节点在线 · $0.0000</div>
+            </div>
+          </div>
+
+          <!-- Col 3: Open Issues / Blockers -->
+          <div class="hero-col">
+            <div class="issues-head">
+              <div class="issues-title">
+                <span data-i18n="openIssuesTitle">待处理问题</span>
+                <span class="count-badge clear" id="issuesCountBadge">0</span>
+              </div>
+              <span class="mono" style="font-size:11px;color:var(--muted)" id="issuesHint"></span>
+            </div>
+            <ul class="issue-list" id="issuesList"></ul>
+          </div>
+        </div>
+
+        <!-- Horizontal DAG Stage Gate Bar -->
+        <div class="stage-gate-bar">
+          <div class="stage-flow" id="stageFlowContainer"></div>
+          <div class="stage-actions">
+            <div class="stage-receipt" id="stageReceipt"></div>
+            <button id="followUpGraphBtn" class="soft-accent write-only" style="display:none;">基于当前成果继续迭代</button>
+            <button id="testStorageBtn" class="write-only" data-i18n="btnTestStorage">测试存储</button>
+            <button id="migrateDbBtn" class="write-only" data-i18n="btnMigrateDb">数据库瘦身</button>
+            <button id="archiveGraphBtn" class="write-only" style="display:none;" data-i18n="btnArchiveGraph">归档当前图</button>
+            <button id="runGcBtn" class="write-only" data-i18n="btnRunGc">内存 GC</button>
+            <button id="studioApprovalBtn" class="soft-amber write-only" style="display:none;"></button>
+            <button id="studioSubmitBtn" class="primary write-only" data-i18n="btnNewGoal">+ 下达目标（自动规划）</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Worker Squad Card Wall -->
+      <div class="squad-grid" id="squadGrid"></div>
+    </section>
+
+    <!-- ================= VIEW 2: ASSET LIBRARY & VERSION DIFF WORKBENCH ================= -->
+    <section id="assetsView" class="view-section">
+      <div class="card">
+        <div class="panel-head">
+          <div>
+            <h2 style="font-size:15px;margin:0 0 4px;">成果资产库与版本对比（Silo OSS / Hybrid / Local 全量检索）</h2>
+            <div style="font-size:12px;color:var(--muted);">跨所有任务图（含已归档图）检索历史成品，支持 v1 vs v2 行级代码 Diff 与并排双沙箱网页对比</div>
+          </div>
+          <div class="controls">
+            <input id="assetSearchInput" placeholder="按项目名 / 小组 / OSS URI 检索..." style="width:220px;" />
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-2);cursor:pointer;">
+              <input id="assetOnlyHtmlChk" type="checkbox" style="width:auto;" />
+              仅看可运行 HTML
+            </label>
+            <button id="autoPairDiffBtn" class="soft-accent">自动配对最新两版</button>
+            <button id="refreshAssetsBtn">刷新资产库</button>
+          </div>
+        </div>
+        <div id="assetsTableContainer"><div class="empty">点击「刷新资产库」或切换至此页签自动加载历史成品...</div></div>
+      </div>
+
+      <div class="card" id="assetDiffCard">
+        <div class="panel-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h2>版本对比工作台（v1 vs v2）</h2>
+            <span class="mono" id="diffPairSummary" style="font-size:11.5px;color:var(--muted);">请在上方资产列表中选择左栏（v1）与右栏（v2）</span>
+          </div>
+          <div class="controls">
+            <div class="segmented" style="padding:2px;">
+              <button id="diffModeCodeBtn" class="active" style="padding:4px 10px;font-size:11.5px;">行级代码 Diff</button>
+              <button id="diffModePreviewBtn" style="padding:4px 10px;font-size:11.5px;">并排实时预览</button>
+            </div>
+            <button id="runAssetDiffBtn" class="primary">执行对比（从 OSS 拉取）</button>
+          </div>
+        </div>
+        <div id="diffStatsBar" style="margin-bottom:10px;font-size:12px;"></div>
+        <div id="assetDiffOutput"><div class="empty">选定左右两个版本的交付物后点击「执行对比」，系统将直接从对象存储按需加载并计算精确行级差异。</div></div>
+      </div>
+    </section>
+
+    <!-- ================= VIEW 3: KERNEL OPS VIEW ================= -->
+    <section id="opsView" class="view-section">
+      <div class="panel-head" style="margin-bottom:0;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 style="font-size:15px;" data-i18n="opsHeading">内核实时监控与资源调度面板</h2>
+          <span id="supervisorBadge" class="mono" style="font-size:12px;color:var(--muted);"></span>
+        </div>
+        <div class="controls">
+          <button id="opsSubmitBtn" class="primary write-only" data-i18n="btnSubmitToggle">+ Swarm 编译提交</button>
+        </div>
+      </div>
+
+      <section class="kpis">
+        <div class="card">
+          <div class="kpi-label" data-i18n="kpiNodesLabel">在线集群节点</div>
+          <div class="kpi-value" id="kpiNodes">0</div>
+          <div class="kpi-sub" data-i18n="kpiNodesSub">WebSocket Relay NAT 穿透</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" data-i18n="kpiProcsLabel">任务图 / 进程</div>
+          <div class="kpi-value" id="kpiProcs">0 / 0</div>
+          <div class="kpi-sub" id="kpiStates">空闲</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" data-i18n="kpiLeasesLabel">活跃资源租约</div>
+          <div class="kpi-value" id="kpiLeases">0</div>
+          <div class="kpi-sub" data-i18n="kpiLeasesSub">防死锁 TTL 分布式锁</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" data-i18n="kpiCostLabel">Token 与预估成本</div>
+          <div class="kpi-value" id="kpiCost">0</div>
+          <div class="kpi-sub" id="kpiCostSub">$0.0000 USD · 0 次调用</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" data-i18n="kpiAuditLabel">SHA-256 审计账本</div>
+          <div class="kpi-value" id="kpiAudit">0</div>
+          <div class="kpi-sub" id="kpiAuditHash">校验中...</div>
+        </div>
+      </section>
+
+      <section class="card approval-banner" id="approvalBanner">
+        <div class="panel-head">
+          <h2><span data-i18n="approvalsTitle">待人工介入审批</span> (<span id="approvalCount">0</span>)</h2>
+          <span class="pill pending" data-i18n="actionRequired">需要人工处理</span>
+        </div>
+        <div id="approvalsContainer"></div>
+      </section>
+
+      <section class="grid-2">
+        <div class="card">
+          <div class="panel-head">
+            <h2 data-i18n="graphsTitle">任务图与 OS 进程状态机</h2>
+            <span class="mono" style="font-size:11px;color:var(--muted)" id="graphsCount">0 个任务图</span>
+          </div>
+          <div id="graphsContainer"><div class="empty" data-i18n="emptyGraphs">暂未提交任何任务图。</div></div>
+        </div>
+
+        <div style="display:grid;gap:16px;align-content:start;">
+          <div class="card">
+            <div class="panel-head">
+              <h2 data-i18n="nodesTitle">集群计算节点</h2>
+              <div class="controls">
+                <button id="toggleJoinCmdBtn" class="soft-accent">一键加入子节点命令</button>
+                <span class="mono" style="font-size:11px;color:var(--muted)" id="nodesCount">0 在线</span>
+              </div>
+            </div>
+            <div id="joinCmdBox" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:9px;background:var(--surface-2);border:1px solid var(--accent-border);">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+                <span style="font-size:12px;font-weight:700;">在另一台机器 / WSL2 / NAS 上执行以下命令即可接入集群</span>
+                <button id="copyJoinCmdBtn" class="primary" style="padding:3px 10px;font-size:11px;">复制命令</button>
+              </div>
+              <pre id="joinCmdPre" class="code-pre" style="margin:0;max-height:110px;">加载中...</pre>
+            </div>
+            <div id="nodesContainer"><div class="empty" data-i18n="emptyNodes">暂无在线节点。</div></div>
+          </div>
+
+          <div class="card">
+            <div class="panel-head">
+              <h2 data-i18n="leasesTitle">活跃分布式资源租约</h2>
+            </div>
+            <div id="leasesContainer"><div class="empty" data-i18n="emptyLeases">当前无持有的资源锁。</div></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head">
+          <h2>模型与存储热管理 · 上游余额与在线 Doctor 体检</h2>
+          <div class="controls">
+            <button id="probeModelsBtn">一键测速所有模型</button>
+            <button id="refreshBalancesBtn">刷新上游余额</button>
+            <button id="runDoctorBtn" class="soft-accent">运行在线 Doctor 体检</button>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-bottom:12px;">
+          <div style="display:grid;gap:10px;align-content:start;">
+            <div style="font-size:12px;font-weight:700;color:var(--text-2);">已配置模型与真实账户余额（密钥严格脱敏）</div>
+            <div id="opsBalancesContainer"><div class="empty">正在读取上游余额与脱敏模型配置...</div></div>
+            <div class="write-only" style="display:grid;grid-template-columns:105px 120px 1fr 1fr auto;gap:8px;align-items:end;padding-top:8px;border-top:1px solid var(--border);">
+              <div>
+                <label class="field-label">热更新档位</label>
+                <select id="hotModelTierSelect" class="field-select">
+                  <option value="supervisor">supervisor</option>
+                  <option value="weak">weak（弱/本地）</option>
+                  <option value="medium">medium（中档）</option>
+                  <option value="strong">strong（强模型）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">厂商协议</label>
+                <select id="hotModelProviderSelect" class="field-select">
+                  <option value="openai_compat">OpenAI 兼容/Ollama</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="mock">Mock</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">模型名称</label>
+                <input id="hotSupModelInput" placeholder="如 deepseek-chat / qwen2.5-coder:7b" />
+              </div>
+              <div>
+                <label class="field-label">Base URL（留空沿用原值）</label>
+                <input id="hotModelBaseUrlInput" placeholder="如 http://127.0.0.1:11434/v1" />
+              </div>
+              <button id="applyHotSupBtn" class="primary" style="height:34px;">热同步到集群</button>
+            </div>
+            <div id="opsModelProbeContainer"></div>
+            <div class="status-msg" id="hotSupStatus"></div>
+          </div>
+
+          <div style="display:grid;gap:10px;align-content:start;">
+            <div style="font-size:12px;font-weight:700;color:var(--text-2);">对象存储热切换（<span id="hotStorageActiveLabel" class="mono">-</span>）</div>
+            <div class="write-only" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <div>
+                <label class="field-label">存储模式</label>
+                <select id="hotStorageBackend" class="field-select">
+                  <option value="local">local（本地/NAS SMB）</option>
+                  <option value="oss">oss（Silo / MinIO / 阿里云）</option>
+                  <option value="hybrid">hybrid（双写容灾）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Bucket 名称</label>
+                <input id="hotStorageBucket" placeholder="testaimp" />
+              </div>
+              <div>
+                <label class="field-label">对象前缀 Prefix</label>
+                <input id="hotStoragePrefix" placeholder="aimp/deliverables" />
+              </div>
+              <div>
+                <label class="field-label">本地 / SMB 目录</label>
+                <input id="hotStorageLocalDir" placeholder="deliverables" />
+              </div>
+              <div style="grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="mono" id="hotStorageCredHint" style="font-size:11px;color:var(--muted);">凭证状态：-</span>
+                <button id="applyHotStorageBtn" class="primary">热切换存储并探针验证</button>
+              </div>
+            </div>
+            <div class="status-msg" id="hotStorageStatus"></div>
+          </div>
+        </div>
+        <div id="opsDoctorContainer"></div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head">
+          <h2>7×24 定时自治任务与 Webhook / IM 通知推送</h2>
+          <span class="mono" style="font-size:11px;color:var(--muted);">后台每 15s 自动巡检触发 · 支持飞书 / 钉钉 / 企微 / Discord / Webhook</span>
+        </div>
+        <div class="grid-2">
+          <div style="display:grid;gap:10px;align-content:start;">
+            <div style="font-size:12px;font-weight:700;color:var(--text-2);">周期自治任务队列（aimp-schedules.json）</div>
+            <div id="opsSchedulesContainer"><div class="empty">暂未创建定时自治任务。</div></div>
+            <div class="write-only" style="display:grid;grid-template-columns:1fr 120px;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
+              <div>
+                <label class="field-label">任务名称</label>
+                <input id="schedNameInput" placeholder="例如：每日代码与架构巡检" />
+              </div>
+              <div>
+                <label class="field-label">周期（分钟）</label>
+                <input id="schedMinsInput" type="number" min="1" value="60" />
+              </div>
+              <div style="grid-column:1/-1;">
+                <label class="field-label">自动下达目标（全自动免确认执行）</label>
+                <input id="schedGoalInput" placeholder="例如：梳理当前仓库改动、检查风险并输出巡检日报" />
+              </div>
+              <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
+                <button id="createSchedBtn" class="primary">创建定时自治任务</button>
+              </div>
+            </div>
+            <div class="status-msg" id="schedStatus"></div>
+          </div>
+
+          <div style="display:grid;gap:10px;align-content:start;">
+            <div style="font-size:12px;font-weight:700;color:var(--text-2);">Webhook / IM 通知配置（<span id="notifStatusTag" class="mono">未启用</span>）</div>
+            <div class="write-only" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <div>
+                <label class="field-label">推送渠道</label>
+                <select id="notifProviderSelect" class="field-select">
+                  <option value="feishu">飞书机器人（Feishu）</option>
+                  <option value="dingtalk">钉钉机器人（DingTalk）</option>
+                  <option value="wecom">企业微信（WeCom）</option>
+                  <option value="discord">Discord Webhook</option>
+                  <option value="telegram">Telegram Webhook</option>
+                  <option value="generic">通用 JSON Webhook</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">推送开关</label>
+                <select id="notifEnabledSelect" class="field-select">
+                  <option value="false">暂停通知</option>
+                  <option value="true">启用自动通知</option>
+                </select>
+              </div>
+              <div style="grid-column:1/-1;">
+                <label class="field-label">Webhook URL（留空保留已配置地址，绝不回传明文）</label>
+                <input id="notifWebhookInput" type="password" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+              </div>
+              <div style="grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="mono" id="notifWebhookMasked" style="font-size:11px;color:var(--muted);">当前地址：未配置</span>
+                <div style="display:flex;gap:6px;">
+                  <button id="testNotifBtn">发送测试通知</button>
+                  <button id="saveNotifBtn" class="primary">保存通知配置</button>
+                </div>
+              </div>
+            </div>
+            <div class="status-msg" id="notifStatus"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head">
+          <h2>WSL2 / Docker 真实隔离容器压测台</h2>
+          <span class="mono" style="font-size:11px;color:var(--muted);">并发验证 PID / 环境变量隔离与内存限额（ulimit / --memory），统计 P95 延迟与吞吐率</span>
+        </div>
+        <div class="write-only" style="display:grid;grid-template-columns:140px 100px 100px 120px 1fr auto;gap:8px;align-items:end;margin-bottom:10px;">
+          <div>
+            <label class="field-label">隔离运行时</label>
+            <select id="benchRuntimeSelect" class="field-select">
+              <option value="wsl">WSL2 (wslc)</option>
+              <option value="docker">Docker 容器</option>
+              <option value="host">Host 受控子进程</option>
+              <option value="mock">Mock 基准</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">并发槽位</label>
+            <input id="benchConcInput" type="number" min="1" max="16" value="4" />
+          </div>
+          <div>
+            <label class="field-label">总迭代次数</label>
+            <input id="benchIterInput" type="number" min="1" max="24" value="6" />
+          </div>
+          <div>
+            <label class="field-label">内存限额 (MB)</label>
+            <input id="benchMemInput" type="number" min="64" max="8192" value="256" />
+          </div>
+          <div>
+            <label class="field-label">Distro / Image（可选）</label>
+            <input id="benchTargetInput" placeholder="如 Ubuntu 或 alpine:3.20（留空用默认）" />
+          </div>
+          <button id="runBenchBtn" class="primary" style="height:34px;">启动隔离压测</button>
+        </div>
+        <div id="benchResultContainer"><div class="empty">选择运行时后点击「启动隔离压测」，将在真实隔离环境中并发执行并输出 P95 延迟与吞吐报告。</div></div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head">
+          <h2><span data-i18n="logsTitle">实时集群日志流</span> (<span id="wsStatus" class="mono" style="color:var(--muted)">连接中...</span>)</h2>
+          <div class="controls">
+            <button id="clearLogsBtn" data-i18n="btnClear">清空</button>
+          </div>
+        </div>
+        <div class="log-stream" id="logStream"><div class="empty" data-i18n="waitingLogs">等待实时日志事件...</div></div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head">
+          <h2 data-i18n="auditTitle">防篡改审计时间线（SHA-256 哈希链）</h2>
+          <input id="auditFilter" data-i18n-placeholder="auditFilterPlaceholder" placeholder="按 task_id 或事件类型筛选..." style="max-width:260px;" />
+        </div>
+        <div class="audit-list" id="auditContainer"><div class="empty" data-i18n="emptyAudit">暂无审计记录。</div></div>
+      </section>
+    </section>
+  </main>
+
+  <!-- Right-Hand Deliverables & Audit Slide-Over Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="detailDrawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-title-group">
+        <div class="drawer-title" id="drawerTitle">详情</div>
+        <div class="drawer-meta" id="drawerMeta"></div>
+      </div>
+      <div class="controls">
+        <button id="drawerKillBtn" class="danger write-only" style="display:none;"></button>
+        <button id="closeDrawerBtn" class="icon-btn" aria-label="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+    <div class="drawer-tabs" id="drawerTabs"></div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <script>
+    const I18N = {
+      'zh-CN': {
+        title: 'AIMP 多智能体工作台',
+        brandTitle: 'AIMP 多智能体工作台',
+        viewStudio: '团队指挥页',
+        viewOps: '内核运维页',
+        opsHeading: '内核实时监控与资源调度面板',
+        allGraphsOption: (n) => `全部任务图 (${n})`,
+        noGraphsOption: '暂无任务图',
+        sumTotal: (n) => `${n} 个任务`,
+        sumRunning: (n) => `${n} 进行中`,
+        sumDone: (n) => `${n} 已完成`,
+        btnReadOnly: '只读',
+        connected: '已连接',
+        disconnected: '连接中断',
+        loading: '加载中...',
+        tokenPlaceholder: '输入 Bearer Token',
+        unlock: '解锁',
+        btnSubmitToggle: '+ Swarm 编译提交',
+        btnNewGoal: '+ 下达目标（自动规划）',
+        btnClose: '收起',
+        goalPanelTitle: '一句话下达目标 — 00 总控自动制定计划并全自动完成',
+        presetGame: '示例：游戏样段多组制作',
+        presetReport: '示例：深度调研报告',
+        presetEng: '示例：Rust 工程架构',
+        btnAdvancedJson: '高级 JSON 编排',
+        goalPlaceholder: '描述你想完成的目标（游戏样段、深度报告、内容企划或软件工程），00 总控强模型将自动拆分多专业小组、设定阶段门禁并全自动推进交付...',
+        goalTitleLabel: '项目名称（可选，留空由 00 总控自动命名）',
+        goalTitlePlaceholder: '例如：未白镇像素交互样段',
+        goalWorkspaceLabel: '产出目录（可选，填路径启用多文件分治）',
+        goalWorkspacePlaceholder: '留空直接交付，如 C:/work/my-app',
+        goalScaleLabel: '执行规模',
+        optScaleSingle: '单里程碑任务',
+        optScaleMilestone: '大型项目（3 阶段滚动推进）',
+        btnArchiveGraph: '归档当前图',
+        btnRunGc: '内存 GC',
+        btnMigrateDb: '数据库瘦身',
+        btnTestStorage: '测试存储',
+        storageProbeOk: (ms, backend) => `存储探针通过（${ms}ms）：${backend}`,
+        storageProbeFail: (detail) => `存储探针失败：${detail}`,
+        downloadHtml: '下载 .html',
+        drawerDiskDir: '本机归档目录',
+        drawerObjectUri: '对象存储 URI',
+        loadingFromStorage: '正在从对象存储加载完整交付物...',
+        migrateDoneMsg: (n, kbBefore, kbAfter) => `数据库瘦身完成：迁出 ${n} 项产物，DB ${kbBefore} → ${kbAfter}`,
+        milestoneBannerLabel: '大型项目滚动推进',
+        milestoneStartedMsg: (title, n) => `已启动多里程碑大型项目「${title}」（共 ${n} 个阶段），正在自动执行 M1...`,
+        gcDoneMsg: (s, a) => `GC 完成：回收 ${s} 个终态监管者，已归档 ${a} 个任务图`,
+        goalAutonomyLabel: '自治模式',
+        optFullAuto: '全自动免确认（推荐）',
+        optSupervised: '关键节点人工确认',
+        goalSquadsLabel: '协作小组规模',
+        btnRunGoal: '00 总控自动规划并启动',
+        btnPlanningGoal: '00 总控规划中...',
+        goalPlannedMsg: (title, n, mode) => `00 总控已完成规划「${title}」（共 ${n} 个协作小组，${mode}），正在自动执行...`,
+        goalEmptyErr: '请先输入你想完成的目标描述。',
+        autonomyFullAuto: '全自动免确认',
+        autonomySupervised: '人工审批模式',
+        viewRendered: '渲染视图',
+        viewRaw: '原始文本',
+        viewHtmlPreview: '网页预览',
+        openFullscreen: '新窗口全屏打开',
+        exportMd: '导出 .md',
+        langSwitchLabel: 'EN',
+        supervisorHeadTitle: '总控与监管者',
+        currentStageLabel: '当前阶段',
+        openIssuesTitle: '待处理问题',
+        noIssuesText: '当前无阻塞或待审批事项，集群运行平稳。',
+        stageGateLabel: '阶段门禁',
+        stageLabel: (n) => `阶段 ${n}`,
+        stageVerifyLabel: '监管验收与合入',
+        noStageHint: '提交 DAG 任务图后将自动渲染拓扑阶段门禁',
+        lastActivity: '最后活动',
+        lastSync: '最新同步',
+        auditLink: (n) => `${n} 项审计`,
+        deliverablesLink: (n) => `${n} 项交付`,
+        viewDetail: '查看详情',
+        pendingApprovalCta: (n) => `处理审批 (${n})`,
+        supSummaryText: (records, verified, tokens, usd, nodes) =>
+          `SHA-256 审计账本已记录 ${records} 条（${verified ? '哈希链完整' : '校验异常'}），${nodes} 个节点在线，累计 ${tokens.toLocaleString()} tokens ($${usd.toFixed(4)})。`,
+        emptyStudioTitle: '等待提交任务图',
+        emptyStudioSub: '点击右侧「+ Swarm 编译提交」快速发起强弱模型协同或全自动编码任务，也可通过 MCP 接入外部 Agent。',
+        emptySquadMsg: '当前筛选条件下暂无任务小组。点击上方「+ Swarm 编译提交」创建并派发首个多模型任务图。',
+        waitingUpstream: '等待上游依赖任务完成后自动调度...',
+        worktreeTag: 'Worktree 隔离',
+        locksTag: (n) => `${n} 把文件锁`,
+        issueApprovalPrefix: '待审批',
+        issueErrorPrefix: '执行异常',
+        issueNodeWarn: '集群告警：当前无在线计算节点，请启动 aimp node join 或 --with-local-node',
+        drawerTabOutput: '交付输出',
+        drawerTabCheckpoint: '检查点与审批',
+        drawerTabAudit: (n) => `关联审计 (${n})`,
+        drawerCopy: '复制输出',
+        drawerCopied: '已复制',
+        drawerNoOutput: '该任务尚未产生最终交付输出。',
+        drawerNoCheckpoint: '暂无已保存的检查点。',
+        drawerTaskDesc: '任务职责',
+        drawerDeps: '上游依赖',
+        drawerLocks: '资源锁 / 隔离',
+        drawerNone: '无',
+        drawerOutputHeading: '完整交付内容',
+        drawerErrorHeading: '错误信息',
+        drawerReadonlyNotice: '当前处于只读模式，关闭顶部「只读」开关后可执行审批或终止操作。',
+        kpiNodesLabel: '在线集群节点',
+        kpiNodesSub: 'WebSocket Relay NAT 穿透',
+        kpiProcsLabel: '任务图 / 进程',
+        kpiLeasesLabel: '活跃资源租约',
+        kpiLeasesSub: '防死锁 TTL 分布式锁',
+        kpiCostLabel: 'Token 与预估成本',
+        kpiAuditLabel: 'SHA-256 审计账本',
+        approvalsTitle: '待人工介入审批',
+        actionRequired: '需要人工处理',
+        swarmPanelTitle: 'Swarm 适配器 — 编译并提交 Task IR (POST /api/v1/swarm/compile-submit)',
+        tplShell: '模板：并发 Shell + 文件锁',
+        tplLlm: '模板：强弱 LLM 协同',
+        tplCode: '模板：全自动编码 Agent',
+        tplCli: '模板：CLI 监工托管',
+        btnDispatch: '编译并派发 DAG',
+        graphsTitle: '任务图与 OS 进程状态机',
+        nodesTitle: '集群计算节点',
+        leasesTitle: '活跃分布式资源租约',
+        logsTitle: '实时集群日志流',
+        btnClear: '清空',
+        auditTitle: '防篡改审计时间线（SHA-256 哈希链）',
+        auditFilterPlaceholder: '按 task_id 或事件类型筛选...',
+        waitingLogs: '等待实时日志事件...',
+        logsCleared: '已清空。',
+        emptyAudit: '暂无审计记录。',
+        noMatchingAudit: '没有匹配的审计记录。',
+        emptyLeases: '当前无持有的资源锁。',
+        emptyGraphs: '暂未提交任何任务图。点击上方「+ Swarm 编译提交」或通过 MCP 接入。',
+        emptyNodesPrefix: '暂无节点接入中继，请运行：',
+        supervisorLabel: '监管者',
+        liveLlm: '实时强模型',
+        policyFallback: '策略兜底',
+        idle: '空闲',
+        verified: '已验证',
+        broken: '链已损坏',
+        headHash: '最新哈希',
+        callsUnit: '次调用',
+        onlineUnit: '在线',
+        graphsUnit: '个任务图',
+        doneSuffix: '已完成',
+        escalatedPrefix: '升级原因',
+        approvalNotePlaceholder: '可选：填写审批备注或打回修改建议...',
+        btnApprove: '批准',
+        btnReject: '打回',
+        btnTerminate: '终止',
+        btnKill: '终止',
+        wsConnecting: '连接中...',
+        wsLive: '实时 WS',
+        wsReconnecting: '重连中...',
+        colNode: '节点',
+        colRuntimes: '运行时',
+        colSlots: '并发槽位',
+        colOsArch: '系统/架构',
+        colResource: '资源',
+        colMode: '锁模式',
+        colOwner: '持有者',
+        colTask: '任务',
+        colTier: '模型层级',
+        colState: '状态',
+        colNodeTry: '节点 / 尝试',
+        colDetail: '详情',
+        submittedMsg: (id, n) => `已提交任务图 ${id}（共编译 ${n} 个子任务）`,
+        errorPrefix: '错误：',
+        workerKinds: {
+          coding_agent: 'CODE',
+          llm_api: 'LLM',
+          cli_agent: 'CLI',
+          shell_command: 'SH'
+        },
+        states: {
+          pending: '排队中',
+          scheduled: '已调度',
+          running: '进行中',
+          waiting_approval: '待审批',
+          completed: '已完成',
+          failed: '失败',
+          orphaned: '已孤立',
+          migrating: '迁移中',
+          killed: '已终止'
+        },
+        tiers: {
+          weak: '弱模型',
+          medium: '中模型',
+          strong: '强模型'
+        },
+        lockModes: {
+          shared: '共享读锁',
+          exclusive: '独占写锁'
+        },
+        auditKinds: {
+          graph_submitted: '提交任务图',
+          task_scheduled: '调度任务',
+          lease_acquired: '获取租约锁',
+          lease_denied: '租约冲突拒绝',
+          lease_released: '释放租约锁',
+          worktree_created: '创建 Worktree',
+          worktree_merged: '分支已合入',
+          worktree_conflict: '合并冲突',
+          process_spawned: '拉起进程',
+          model_invoked: '调用模型',
+          model_escalated: '模型升级',
+          supervision_requested: '发起监管审批',
+          supervision_decided: '监管裁决',
+          checkpoint_saved: '保存检查点',
+          node_offline: '节点离线',
+          task_migrated: '任务故障迁移',
+          process_finished: '进程结束'
+        }
+      },
+      en: {
+        title: 'AIMP Kernel Console',
+        brandTitle: 'AIMP Kernel Console',
+        viewStudio: 'Team Command',
+        viewOps: 'Kernel Ops',
+        opsHeading: 'Kernel Telemetry & Resource Scheduler',
+        allGraphsOption: (n) => `All Task Graphs (${n})`,
+        noGraphsOption: 'No Task Graphs',
+        sumTotal: (n) => `${n} tasks`,
+        sumRunning: (n) => `${n} active`,
+        sumDone: (n) => `${n} done`,
+        btnReadOnly: 'Read-Only',
+        connected: 'Connected',
+        disconnected: 'Offline',
+        loading: 'loading...',
+        tokenPlaceholder: 'Bearer Token',
+        unlock: 'Unlock',
+        btnSubmitToggle: '+ Swarm Compile & Submit',
+        btnNewGoal: '+ New Goal (Auto-Plan)',
+        btnClose: 'Close',
+        goalPanelTitle: 'One-Line Goal — 00 Master Planner Auto-Plans & Executes',
+        presetGame: 'Preset: Mini-Game Studio',
+        presetReport: 'Preset: Research Report',
+        presetEng: 'Preset: Rust Architecture',
+        btnAdvancedJson: 'Advanced JSON',
+        goalPlaceholder: 'Describe any goal (game prototype, research whitepaper, content studio, or engineering). 00 Master Planner splits squads, assigns strong/weak models, and executes autonomously...',
+        goalTitleLabel: 'Project Title (optional)',
+        goalTitlePlaceholder: 'e.g. Retro Pixel Town Playable Demo',
+        goalWorkspaceLabel: 'Workspace Dir (optional file-split mode)',
+        goalWorkspacePlaceholder: 'Leave empty for direct delivery',
+        goalScaleLabel: 'Execution Scale',
+        optScaleSingle: 'Single Milestone',
+        optScaleMilestone: 'Large Project (3 Rolling Milestones)',
+        btnArchiveGraph: 'Archive Graph',
+        btnRunGc: 'Run GC',
+        btnMigrateDb: 'Slim DB -> OSS',
+        btnTestStorage: 'Test Storage',
+        storageProbeOk: (ms, backend) => `Storage probe OK (${ms}ms): ${backend}`,
+        storageProbeFail: (detail) => `Storage probe failed: ${detail}`,
+        downloadHtml: 'Download .html',
+        drawerDiskDir: 'Local Archive Dir',
+        drawerObjectUri: 'Object Storage URI',
+        loadingFromStorage: 'Loading full deliverable from Object Storage...',
+        migrateDoneMsg: (n, kbBefore, kbAfter) => `DB slimmed: offloaded ${n} artifacts, DB ${kbBefore} -> ${kbAfter}`,
+        milestoneBannerLabel: 'Rolling Milestones',
+        milestoneStartedMsg: (title, n) => `Started multi-milestone project "${title}" (${n} stages) — running M1...`,
+        gcDoneMsg: (s, a) => `GC done: reclaimed ${s} supervisors, ${a} archived graphs`,
+        goalAutonomyLabel: 'Autonomy Mode',
+        optFullAuto: 'Full Auto (No Confirmation)',
+        optSupervised: 'Supervised (Human Gate)',
+        goalSquadsLabel: 'Squad Count',
+        btnRunGoal: '00 Auto-Plan & Run',
+        btnPlanningGoal: '00 Planning DAG...',
+        goalPlannedMsg: (title, n, mode) => `00 planned "${title}" (${n} squads, ${mode}) — executing autonomously...`,
+        goalEmptyErr: 'Please enter a goal description first.',
+        autonomyFullAuto: 'Full Auto',
+        autonomySupervised: 'Supervised',
+        viewRendered: 'Rendered',
+        viewRaw: 'Raw',
+        viewHtmlPreview: 'Live HTML',
+        openFullscreen: 'Open Fullscreen',
+        exportMd: 'Export .md',
+        langSwitchLabel: '中文',
+        supervisorHeadTitle: 'Master Supervisor',
+        currentStageLabel: 'Current Milestone',
+        openIssuesTitle: 'Open Issues',
+        noIssuesText: 'No pending approvals or failures. Cluster is healthy.',
+        stageGateLabel: 'Stage Gate',
+        stageLabel: (n) => `Stage ${n}`,
+        stageVerifyLabel: 'Supervisor Gate & Merge',
+        noStageHint: 'Submit a TaskGraph DAG to inspect live topological stages',
+        lastActivity: 'Updated',
+        lastSync: 'Synced',
+        auditLink: (n) => `${n} audits`,
+        deliverablesLink: (n) => `${n} items`,
+        viewDetail: 'Details',
+        pendingApprovalCta: (n) => `Review Approvals (${n})`,
+        supSummaryText: (records, verified, tokens, usd, nodes) =>
+          `SHA-256 ledger holds ${records} records (${verified ? 'verified' : 'broken'}), ${nodes} node(s) online, ${tokens.toLocaleString()} tokens ($${usd.toFixed(4)}).`,
+        emptyStudioTitle: 'Ready for Task Graph',
+        emptyStudioSub: 'Click "+ Swarm Compile & Submit" to dispatch a strong/weak multi-model DAG or connect an external Agent via MCP.',
+        emptySquadMsg: 'No worker squads in the current selection. Submit a TaskGraph to begin orchestration.',
+        waitingUpstream: 'Waiting for upstream dependencies to finish...',
+        worktreeTag: 'Worktree',
+        locksTag: (n) => `${n} lock(s)`,
+        issueApprovalPrefix: 'Approval',
+        issueErrorPrefix: 'Failed',
+        issueNodeWarn: 'Cluster alert: no online compute nodes. Start aimp node join or --with-local-node',
+        drawerTabOutput: 'Deliverable',
+        drawerTabCheckpoint: 'Checkpoint & Approval',
+        drawerTabAudit: (n) => `Audit (${n})`,
+        drawerCopy: 'Copy Output',
+        drawerCopied: 'Copied',
+        drawerNoOutput: 'No final deliverable output yet.',
+        drawerNoCheckpoint: 'No checkpoint recorded yet.',
+        drawerTaskDesc: 'Mission',
+        drawerDeps: 'Dependencies',
+        drawerLocks: 'Locks / Isolation',
+        drawerNone: 'None',
+        drawerOutputHeading: 'Full Output',
+        drawerErrorHeading: 'Error Detail',
+        drawerReadonlyNotice: 'Read-only mode is active. Disable "Read-Only" in the top bar to approve or terminate tasks.',
+        kpiNodesLabel: 'Online Cluster Nodes',
+        kpiNodesSub: 'WebSocket Relay NAT Traversal',
+        kpiProcsLabel: 'Task Graphs / Processes',
+        kpiLeasesLabel: 'Active Resource Leases',
+        kpiLeasesSub: 'Deadlock-free TTL Locks',
+        kpiCostLabel: 'Tokens & Est. Cost',
+        kpiAuditLabel: 'SHA-256 Audit Ledger',
+        approvalsTitle: 'Pending Human-in-the-Loop Approvals',
+        actionRequired: 'ACTION REQUIRED',
+        swarmPanelTitle: 'Swarm Adapter — Compile & Submit Task IR (POST /api/v1/swarm/compile-submit)',
+        tplShell: 'Template: Shell + Lock DAG',
+        tplLlm: 'Template: Strong/Weak LLM API',
+        tplCode: 'Template: Autonomous Coding Agent',
+        tplCli: 'Template: Supervised CLI Agent',
+        btnDispatch: 'Compile & Dispatch DAG',
+        graphsTitle: 'Task Graphs & OS Process State Machine',
+        nodesTitle: 'Cluster Compute Nodes',
+        leasesTitle: 'Active Distributed Resource Leases',
+        logsTitle: 'Live Cluster Log Stream',
+        btnClear: 'Clear',
+        auditTitle: 'Tamper-Evident Audit Timeline (SHA-256 Hash Chain)',
+        auditFilterPlaceholder: 'Filter by task_id or event...',
+        waitingLogs: 'Waiting for live events...',
+        logsCleared: 'Cleared.',
+        emptyAudit: 'No audit events yet.',
+        noMatchingAudit: 'No matching audit records.',
+        emptyLeases: 'No active locks held.',
+        emptyGraphs: 'No TaskGraphs submitted yet. Click "+ Swarm Compile & Submit" or connect via MCP.',
+        emptyNodesPrefix: 'No nodes connected. Run:',
+        supervisorLabel: 'supervisor',
+        liveLlm: 'LIVE LLM',
+        policyFallback: 'POLICY FALLBACK',
+        idle: 'idle',
+        verified: 'VERIFIED',
+        broken: 'BROKEN',
+        headHash: 'head',
+        callsUnit: 'calls',
+        onlineUnit: 'online',
+        graphsUnit: 'graphs',
+        doneSuffix: 'done',
+        escalatedPrefix: 'Escalated',
+        approvalNotePlaceholder: 'Optional feedback or approval note...',
+        btnApprove: 'Approve',
+        btnReject: 'Reject',
+        btnTerminate: 'Terminate',
+        btnKill: 'Kill',
+        wsConnecting: 'connecting...',
+        wsLive: 'LIVE WS',
+        wsReconnecting: 'reconnecting...',
+        colNode: 'Node',
+        colRuntimes: 'Runtimes',
+        colSlots: 'Slots',
+        colOsArch: 'OS/Arch',
+        colResource: 'Resource',
+        colMode: 'Mode',
+        colOwner: 'Owner',
+        colTask: 'Task',
+        colTier: 'Tier',
+        colState: 'State',
+        colNodeTry: 'Node / Try',
+        colDetail: 'Detail',
+        submittedMsg: (id, n) => `Submitted graph ${id} (${n} units)`,
+        errorPrefix: 'Error: ',
+        workerKinds: {
+          coding_agent: 'CODE',
+          llm_api: 'LLM',
+          cli_agent: 'CLI',
+          shell_command: 'SH'
+        },
+        states: {
+          pending: 'pending',
+          scheduled: 'scheduled',
+          running: 'running',
+          waiting_approval: 'waiting_approval',
+          completed: 'completed',
+          failed: 'failed',
+          orphaned: 'orphaned',
+          migrating: 'migrating',
+          killed: 'killed'
+        },
+        tiers: {
+          weak: 'weak',
+          medium: 'medium',
+          strong: 'strong'
+        },
+        lockModes: {
+          shared: 'shared',
+          exclusive: 'exclusive'
+        },
+        auditKinds: {}
+      }
+    };
+
+    let currentLang = localStorage.getItem('aimp_lang') || 'zh-CN';
+    if (!I18N[currentLang]) currentLang = 'zh-CN';
+    let currentTheme = localStorage.getItem('aimp_theme') || 'light';
+    let currentView = localStorage.getItem('aimp_view') || 'studio';
+    let readOnlyMode = localStorage.getItem('aimp_readonly') === '1';
+    let selectedGraphId = 'latest';
+    let polling = true;
+    let wsState = 'connecting';
+    let lastData = null;
+    let lastSyncTime = '--:--:--';
+    let gcFlashText = '';
+    let gcFlashUntil = 0;
+    let drawerContext = null; // { kind: 'process', processId } | { kind: 'supervisor' }
+    let drawerTab = 'output';
+    let drawerViewMode = 'rendered'; // 'rendered' | 'raw' | 'html'
+    const fullOutputCache = new Map(); // processId -> { output, loading, source, artifact_uri }
+    let cachedBalances = [];
+    let cachedRuntimeConfig = null;
+    let lastBalanceFetchAt = 0;
+    let followUpSourceGraphId = null;
+    let hotConfigFormSeeded = false;
+
+    function fmtBytes(n) {
+      const v = Number(n || 0);
+      if (v < 1024) return `${v} B`;
+      if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+      return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function dict() { return I18N[currentLang]; }
+    function t(key) { return dict()[key] ?? I18N.en[key] ?? key; }
+    function tState(s) { return dict().states[s] || s; }
+    function tTier(tier) { return dict().tiers[tier] || tier; }
+    function tLockMode(m) { return dict().lockModes[m] || m; }
+    function tAuditKind(k) { return dict().auditKinds[k] || k; }
+    function tWorkerKind(k) { return dict().workerKinds[k] || 'TASK'; }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '--:--:--';
+      try {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso).slice(11, 19) || '--:--:--';
+        return d.toTimeString().slice(0, 8);
+      } catch (_) {
+        return String(iso).slice(11, 19) || '--:--:--';
+      }
+    }
+
+    function applyTheme() {
+      document.documentElement.setAttribute('data-theme', currentTheme);
+      const icon = document.getElementById('themeIcon');
+      if (currentTheme === 'dark') {
+        icon.innerHTML = '<circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>';
+      } else {
+        icon.innerHTML = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>';
+      }
+    }
+
+    function applyView() {
+      const studioActive = currentView === 'studio';
+      const assetsActive = currentView === 'assets';
+      const opsActive = currentView === 'ops';
+      document.getElementById('studioView').classList.toggle('active', studioActive);
+      document.getElementById('assetsView').classList.toggle('active', assetsActive);
+      document.getElementById('opsView').classList.toggle('active', opsActive);
+      const tabStudio = document.getElementById('tabStudioBtn');
+      const tabAssets = document.getElementById('tabAssetsBtn');
+      const tabOps = document.getElementById('tabOpsBtn');
+      tabStudio.classList.toggle('active', studioActive);
+      tabStudio.setAttribute('aria-selected', studioActive ? 'true' : 'false');
+      if (tabAssets) {
+        tabAssets.classList.toggle('active', assetsActive);
+        tabAssets.setAttribute('aria-selected', assetsActive ? 'true' : 'false');
+      }
+      tabOps.classList.toggle('active', opsActive);
+      tabOps.setAttribute('aria-selected', opsActive ? 'false' : 'true');
+      if (assetsActive) loadAssetsCatalog();
+    }
+
+    function applyReadOnly() {
+      document.body.classList.toggle('readonly-mode', readOnlyMode);
+      document.getElementById('readOnlyBtn').classList.toggle('toggle-active', readOnlyMode);
+      if (readOnlyMode) {
+        document.getElementById('submitBox').classList.remove('open');
+        document.getElementById('goalBox').classList.remove('open');
+      }
+      if (drawerContext && lastData) renderDrawer();
+    }
+
+    function applyPollIcon() {
+      const icon = document.getElementById('pollIcon');
+      if (polling) {
+        icon.innerHTML = '<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>';
+      } else {
+        icon.innerHTML = '<polygon points="5 3 19 12 5 21 5 3"></polygon>';
+      }
+    }
+
+    function updateWsStatusLabel() {
+      const s = document.getElementById('wsStatus');
+      if (!s) return;
+      if (wsState === 'live') {
+        s.textContent = t('wsLive');
+        s.style.color = 'var(--green)';
+      } else if (wsState === 'reconnecting') {
+        s.textContent = t('wsReconnecting');
+        s.style.color = 'var(--amber)';
+      } else {
+        s.textContent = t('wsConnecting');
+        s.style.color = 'var(--muted)';
+      }
+    }
+
+    function applyStaticI18n() {
+      document.documentElement.lang = currentLang;
+      document.title = t('title');
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        el.textContent = t(el.getAttribute('data-i18n'));
+      });
+      document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+        el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+      });
+      document.getElementById('langToggleBtn').textContent = t('langSwitchLabel');
+      const liveDot = document.getElementById('liveDot');
+      if (liveDot && lastSyncTime !== '--:--:--') {
+        document.getElementById('syncText').textContent = liveDot.classList.contains('green')
+          ? `${t('connected')} · ${lastSyncTime}`
+          : t('disconnected');
+      }
+      updateWsStatusLabel();
+      if (lastData) renderData(lastData);
+    }
+
+    function authHeaders(extra = {}) {
+      const tok = sessionStorage.getItem('aimp_token') || '';
+      return tok ? { ...extra, 'Authorization': `Bearer ${tok}` } : extra;
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const resp = await fetch(url, { ...opts, headers: authHeaders(opts.headers || {}) });
+      if (resp.status === 401) {
+        document.getElementById('authBar').style.display = 'flex';
+        throw new Error('401 Unauthorized');
+      }
+      document.getElementById('authBar').style.display = 'none';
+      return resp;
+    }
+
+    async function killProcess(pid) {
+      if (readOnlyMode) return;
+      await apiFetch(`/api/v1/processes/${pid}/kill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'killed from Web Monitoring Console' })
+      });
+      await refreshAll();
+    }
+
+    async function decideApproval(reqId, decision, inputPrefix = 'fb') {
+      if (readOnlyMode) return;
+      const fbEl = document.getElementById(`${inputPrefix}-${reqId}`);
+      const fb = fbEl ? fbEl.value.trim() : '';
+      let verdict;
+      if (decision === 'approve') {
+        verdict = { decision: 'approve', reason: fb || 'approved by human operator', stdin_response: 'y' };
+      } else if (decision === 'reject') {
+        verdict = { decision: 'reject', reason: 'rejected by human operator', feedback: fb || 'revise and retry safely' };
+      } else {
+        verdict = { decision: 'terminate', reason: fb || 'terminated by human operator' };
+      }
+      await apiFetch(`/api/v1/approvals/${reqId}/decide`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(verdict)
+      });
+      await refreshAll();
+    }
+
+    function computeDagStages(graph) {
+      const units = graph.units && graph.units.length
+        ? graph.units
+        : graph.processes.map(p => ({ id: p.task_id, depends_on: [] }));
+      if (!units.length) return [];
+      const depthMap = new Map();
+      const byId = new Map(units.map(u => [u.id, u]));
+      function depthOf(id, seen = new Set()) {
+        if (depthMap.has(id)) return depthMap.get(id);
+        if (seen.has(id)) return 0;
+        seen.add(id);
+        const u = byId.get(id);
+        if (!u || !u.depends_on || !u.depends_on.length) {
+          depthMap.set(id, 0);
+          return 0;
+        }
+        const d = 1 + Math.max(...u.depends_on.map(dep => depthOf(dep, seen)));
+        depthMap.set(id, d);
+        return d;
+      }
+      const buckets = new Map();
+      units.forEach(u => {
+        const d = depthOf(u.id);
+        if (!buckets.has(d)) buckets.set(d, []);
+        buckets.get(d).push(u.id);
+      });
+      return [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([stageIdx, taskIds]) => ({
+        stageIndex: stageIdx + 1,
+        taskIds
+      }));
+    }
+
+    function stateDotColor(state) {
+      if (state === 'completed') return 'green';
+      if (['running', 'scheduled', 'migrating'].includes(state)) return 'blue';
+      if (['waiting_approval', 'orphaned', 'pending'].includes(state)) return 'amber';
+      if (['failed', 'killed'].includes(state)) return 'red';
+      return 'muted';
+    }
+
+    function syncGraphSelector(graphs) {
+      const sel = document.getElementById('graphSelector');
+      const prev = selectedGraphId;
+      if (!graphs.length) {
+        sel.innerHTML = `<option value="all">${esc(t('noGraphsOption'))}</option>`;
+        selectedGraphId = 'all';
+        return;
+      }
+      const opts = [
+        ...graphs.map((g, i) => `<option value="${esc(g.graph_id)}">${esc(g.title)} (${g.completed_units}/${g.total_units})${i === 0 ? ' · ★' : ''}</option>`),
+        `<option value="all">${esc(t('allGraphsOption')(graphs.length))}</option>`
+      ];
+      sel.innerHTML = opts.join('');
+      if (prev === 'latest' || (prev !== 'all' && !graphs.some(g => g.graph_id === prev))) {
+        selectedGraphId = graphs[0].graph_id;
+      }
+      sel.value = selectedGraphId;
+    }
+
+    function getScopedGraphs(graphs) {
+      if (!graphs.length) return [];
+      if (selectedGraphId === 'all') return graphs;
+      const hit = graphs.find(g => g.graph_id === selectedGraphId);
+      return hit ? [hit] : [graphs[0]];
+    }
+
+    function renderStudioView(data) {
+      const { ov, nodes, graphs, approvals, costs, audit, milestones = [] } = data;
+      const msBanner = document.getElementById('milestoneBanner');
+      if (milestones.length) {
+        const proj = milestones[0];
+        msBanner.classList.add('has-items');
+        const stagesHtml = proj.stages.map((st, idx) => {
+          const stDot = st.status === 'completed' ? 'green' : st.status === 'running' ? 'blue' : st.status === 'failed' ? 'red' : 'muted';
+          const clickAttr = st.graph_id ? `onclick="jumpToGraph('${esc(st.graph_id)}')"` : '';
+          return `${idx > 0 ? '<span class="stage-arrow">&rarr;</span>' : ''}<button class="stage-node" ${clickAttr}><span class="dot ${stDot}"></span>${esc(st.title)}</button>`;
+        }).join('');
+        msBanner.innerHTML = `
+          <div class="stage-flow">
+            <span class="stage-label">${esc(t('milestoneBannerLabel'))}: ${esc(proj.title)}</span>
+            ${stagesHtml}
+          </div>
+          <span class="pill ${proj.status === 'completed' ? 'ok' : proj.status === 'failed' ? 'failed' : 'running'}">M${proj.current_stage}/${proj.stages.length} · ${esc(tState(proj.status))}</span>
+        `;
+      } else {
+        msBanner.classList.remove('has-items');
+        msBanner.innerHTML = '';
+      }
+
+      const scopedGraphs = getScopedGraphs(graphs);
+      const activeGraph = scopedGraphs.length === 1 ? scopedGraphs[0] : (graphs[0] || null);
+
+      const scopedItems = [];
+      scopedGraphs.forEach(g => {
+        const unitById = new Map((g.units || []).map(u => [u.id, u]));
+        g.processes.forEach(p => {
+          scopedItems.push({ graph: g, proc: p, unit: unitById.get(p.task_id) || null });
+        });
+      });
+
+      // Top summary pill
+      const totalTasks = scopedItems.length;
+      const activeCount = scopedItems.filter(x => ['running', 'scheduled', 'migrating', 'waiting_approval'].includes(x.proc.state)).length;
+      const doneCount = scopedItems.filter(x => x.proc.state === 'completed').length;
+      document.getElementById('sumTotal').textContent = t('sumTotal')(totalTasks);
+      document.getElementById('sumRunning').textContent = t('sumRunning')(activeCount);
+      document.getElementById('sumDone').textContent = t('sumDone')(doneCount);
+
+      // Hero Col 1: 00 Supervisor
+      const supPill = document.getElementById('heroSupPill');
+      supPill.className = `pill ${ov.supervisor_llm_active ? 'ok' : 'pending'}`;
+      supPill.innerHTML = `<span class="dot ${ov.supervisor_llm_active ? 'green' : 'amber'}"></span>${esc(ov.supervisor_llm_active ? t('liveLlm') : t('policyFallback'))}`;
+      document.getElementById('heroSupModel').textContent = `${t('supervisorLabel')}: ${ov.supervisor_model || '-'} · ${nodes.length} ${t('onlineUnit')}`;
+      document.getElementById('heroSupSummary').textContent = t('supSummaryText')(
+        ov.audit_records || 0,
+        !!ov.audit_verified,
+        costs.total_tokens || 0,
+        costs.total_estimated_cost_usd || 0,
+        ov.nodes_online || 0
+      );
+      document.getElementById('heroSupActivity').textContent = `${t('lastSync')} ${lastSyncTime}`;
+      document.getElementById('openSupAuditBtn').innerHTML = `${esc(t('auditLink')(ov.audit_records || 0))} &rsaquo;`;
+
+      // Hero Col 2: Current Stage / Active Graph
+      const fill = document.getElementById('heroProgressFill');
+      const autoPill = document.getElementById('heroAutonomyPill');
+      if (!activeGraph) {
+        autoPill.style.display = 'none';
+        document.getElementById('heroGraphTitle').textContent = t('emptyStudioTitle');
+        document.getElementById('heroGraphSub').textContent = t('emptyStudioSub');
+        fill.style.width = '0%';
+        fill.classList.remove('done');
+        document.getElementById('heroGraphMeta').textContent = `0/0 ${t('doneSuffix')} · ${ov.nodes_online} ${t('onlineUnit')} · $${(costs.total_estimated_cost_usd || 0).toFixed(4)}`;
+      } else {
+        const isFullAuto = activeGraph.autonomy === 'full_auto';
+        autoPill.style.display = 'inline-flex';
+        autoPill.className = `pill ${isFullAuto ? 'ok' : 'neutral'}`;
+        autoPill.textContent = isFullAuto ? t('autonomyFullAuto') : t('autonomySupervised');
+        const gTitle = selectedGraphId === 'all' ? t('allGraphsOption')(graphs.length) : activeGraph.title;
+        const pct = totalTasks ? Math.round((doneCount / totalTasks) * 100) : 0;
+        const focusItem = scopedItems.find(x => ['waiting_approval', 'running', 'failed'].includes(x.proc.state)) || scopedItems[scopedItems.length - 1];
+        const focusSnippet = focusItem
+          ? `${focusItem.proc.task_id}: ${(focusItem.proc.error || (focusItem.proc.state === 'completed' ? (focusItem.proc.output || focusItem.proc.checkpoint?.summary) : (focusItem.proc.checkpoint?.summary || focusItem.proc.output)) || focusItem.unit?.description || tState(focusItem.proc.state)).split('\n')[0].slice(0, 110)}`
+          : t('idle');
+        document.getElementById('heroGraphTitle').textContent = gTitle;
+        document.getElementById('heroGraphSub').textContent = focusSnippet;
+        fill.style.width = `${pct}%`;
+        fill.classList.toggle('done', totalTasks > 0 && doneCount === totalTasks);
+        document.getElementById('heroGraphMeta').textContent =
+          `${doneCount}/${totalTasks} ${t('doneSuffix')} (${pct}%) · ${ov.nodes_online} ${t('onlineUnit')} · ${(costs.total_tokens || 0).toLocaleString()} tokens ($${(costs.total_estimated_cost_usd || 0).toFixed(4)})`;
+      }
+
+      // Hero Col 3: Open Issues
+      const issues = [];
+      approvals.forEach(a => {
+        issues.push({
+          kind: 'approval',
+          processId: a.process_id,
+          label: `${t('issueApprovalPrefix')}: [${a.task_id}] ${a.action_kind} — ${a.reason}`
+        });
+      });
+      scopedItems.forEach(x => {
+        if (['failed', 'killed', 'orphaned'].includes(x.proc.state)) {
+          issues.push({
+            kind: 'error',
+            processId: x.proc.process_id,
+            label: `${t('issueErrorPrefix')}: [${x.proc.task_id}] ${(x.proc.error || tState(x.proc.state)).split('\n')[0].slice(0, 96)}`
+          });
+        }
+      });
+      if (!nodes.length) {
+        issues.push({ kind: 'node', processId: null, label: t('issueNodeWarn') });
+      }
+      (cachedBalances || []).forEach(b => {
+        if (b.status === 'depleted' || b.status === 'low_balance') {
+          const sym = b.currency === 'CNY' ? '¥' : (b.currency === 'USD' ? '$' : '');
+          const balStr = b.total_balance != null ? `${sym}${Number(b.total_balance).toFixed(2)}` : b.status;
+          issues.push({
+            kind: b.status === 'depleted' ? 'error' : 'balance',
+            processId: null,
+            label: `${b.provider_label} 账户余额告警 (${balStr}) — 点击前往运维页查看`
+          });
+        }
+      });
+      const badge = document.getElementById('issuesCountBadge');
+      badge.textContent = String(issues.length);
+      badge.className = `count-badge ${issues.length ? '' : 'clear'}`;
+      const issuesList = document.getElementById('issuesList');
+      if (!issues.length) {
+        issuesList.innerHTML = `<li class="issue-item" style="cursor:default;"><span class="dot green"></span><span class="issue-text">${esc(t('noIssuesText'))}</span></li>`;
+      } else {
+        issuesList.innerHTML = issues.slice(0, 4).map(it => {
+          const isErr = it.kind === 'error';
+          const dotClass = isErr ? 'red' : 'amber';
+          const clickAttr = it.processId
+            ? `onclick="openProcessDrawer('${esc(it.processId)}','${it.kind === 'approval' ? 'checkpoint' : 'output'}')"`
+            : `onclick="switchView('ops')"`;
+          return `<li class="issue-item ${isErr ? 'issue-err' : ''}" ${clickAttr}><span class="dot ${dotClass}"></span><span class="issue-text">${esc(it.label)}</span></li>`;
+        }).join('');
+      }
+
+      // Horizontal Stage Gate Bar
+      const stageBox = document.getElementById('stageFlowContainer');
+      const receiptBox = document.getElementById('stageReceipt');
+      const approvalCta = document.getElementById('studioApprovalBtn');
+      if (approvals.length) {
+        approvalCta.style.display = 'inline-flex';
+        approvalCta.textContent = t('pendingApprovalCta')(approvals.length);
+        approvalCta.onclick = () => openProcessDrawer(approvals[0].process_id, 'checkpoint');
+      } else {
+        approvalCta.style.display = 'none';
+      }
+
+      if (!activeGraph) {
+        stageBox.innerHTML = `<span class="stage-label">${esc(t('stageGateLabel'))}</span><span style="color:var(--muted);font-size:12px;">${esc(t('noStageHint'))}</span>`;
+        receiptBox.innerHTML = '';
+      } else {
+        const stages = computeDagStages(activeGraph);
+        const procByTask = new Map(activeGraph.processes.map(p => [p.task_id, p]));
+        const parts = [`<span class="stage-label">${esc(t('stageGateLabel'))}</span>`];
+        stages.forEach((st, idx) => {
+          const procs = st.taskIds.map(id => procByTask.get(id)).filter(Boolean);
+          let stState = 'pending';
+          if (procs.some(p => p.state === 'failed' || p.state === 'killed')) stState = 'failed';
+          else if (procs.some(p => p.state === 'waiting_approval')) stState = 'waiting_approval';
+          else if (procs.some(p => ['running', 'scheduled', 'migrating'].includes(p.state))) stState = 'running';
+          else if (procs.length && procs.every(p => p.state === 'completed')) stState = 'completed';
+          const firstPid = procs[0]?.process_id || '';
+          const stageTitle = st.taskIds.length === 1 ? st.taskIds[0] : `${t('stageLabel')(st.stageIndex)} (${st.taskIds.length})`;
+          if (idx > 0) parts.push('<span class="stage-arrow">&rarr;</span>');
+          parts.push(`<button class="stage-node" onclick="openProcessDrawer('${esc(firstPid)}','output')"><span class="dot ${stateDotColor(stState)}"></span>${esc(stageTitle)}</button>`);
+        });
+        const allDone = activeGraph.total_units > 0 && activeGraph.completed_units === activeGraph.total_units;
+        parts.push('<span class="stage-arrow">&rarr;</span>');
+        parts.push(`<button class="stage-node" onclick="openSupervisorDrawer()"><span class="dot ${allDone ? 'green' : 'muted'}"></span>${esc(t('stageVerifyLabel'))}</button>`);
+        stageBox.innerHTML = parts.join('');
+
+        const maxAttempt = Math.max(1, ...activeGraph.processes.map(p => p.attempt || 1));
+        if (gcFlashText && Date.now() < gcFlashUntil) {
+          receiptBox.innerHTML = gcFlashText;
+        } else {
+          receiptBox.innerHTML = `<strong>${esc(activeGraph.title.slice(0, 28))} · #${maxAttempt}</strong><span>${esc(fmtTime(activeGraph.created_at))} · ${esc(ov.audit_verified ? t('verified') : t('broken'))}</span>`;
+        }
+        const archBtn = document.getElementById('archiveGraphBtn');
+        if (archBtn) {
+          archBtn.style.display = selectedGraphId !== 'all' ? 'inline-flex' : 'none';
+          archBtn.onclick = () => archiveCurrentGraph(activeGraph.graph_id);
+        }
+        const fupBtn = document.getElementById('followUpGraphBtn');
+        if (fupBtn) {
+          fupBtn.style.display = selectedGraphId !== 'all' ? 'inline-flex' : 'none';
+          fupBtn.onclick = () => openFollowUpPanel(activeGraph.graph_id, activeGraph.title);
+        }
+      }
+
+      // Squad Card Grid
+      const grid = document.getElementById('squadGrid');
+      if (!scopedItems.length) {
+        grid.innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;padding:38px 20px;color:var(--muted);">${esc(t('emptySquadMsg'))}</div>`;
+        return;
+      }
+
+      grid.innerHTML = scopedItems.map((item, idx) => {
+        const { proc: p, unit } = item;
+        const num = String(idx + 1).padStart(2, '0');
+        const wkCode = tWorkerKind(unit?.worker_kind || 'shell_command');
+        const desc = unit?.description || `${p.task_id} (${tTier(p.active_tier)})`;
+        const progressRaw = p.error
+          || (p.state === 'completed' ? (p.output || p.checkpoint?.summary) : (p.checkpoint?.summary || p.output))
+          || t('waitingUpstream');
+        const progressLine = progressRaw.replace(/\s+/g, ' ').trim();
+        const relatedAudits = audit.filter(a => a.task_id === p.task_id).length;
+        const deliverableCount = (p.output ? 1 : 0) + (p.checkpoint ? 1 : 0) + relatedAudits;
+        const dotColor = stateDotColor(p.state);
+        const lockCount = unit?.lock_paths?.length || 0;
+
+        return `
+          <article class="squad-card" onclick="openProcessDrawer('${esc(p.process_id)}','output')" tabindex="0" role="button" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openProcessDrawer('${esc(p.process_id)}','output');}">
+            <div class="squad-head">
+              <div class="squad-name-wrap">
+                <span class="idx-num">${num}</span>
+                <span class="squad-title" title="${esc(p.task_id)}">${esc(p.task_id)}</span>
+                <span class="pill tier">${esc(tTier(p.active_tier))}</span>
+              </div>
+              <span class="pill ${esc(p.state)}"><span class="dot ${dotColor}"></span>${esc(tState(p.state))}</span>
+            </div>
+
+            <div class="squad-body">
+              <div class="term-emblem state-${esc(p.state)}" aria-hidden="true">
+                <div class="term-top">
+                  <div class="term-dots"><i></i><i></i><i></i></div>
+                  <span class="term-kind">${esc(wkCode)}</span>
+                </div>
+                <div class="term-lines">
+                  <div class="term-line l1"></div>
+                  <div class="term-line l2"></div>
+                  <div class="term-line l3"></div>
+                </div>
+              </div>
+              <div class="squad-copy">
+                <p class="squad-desc" title="${esc(desc)}">${esc(desc)}</p>
+                <p class="squad-progress">${esc(progressLine)}</p>
+              </div>
+            </div>
+
+            <div class="squad-foot">
+              <div class="squad-meta-left">
+                <span>${esc(t('lastActivity'))} ${esc(fmtTime(p.updated_at))}</span>
+                ${unit?.has_worktree ? `<span class="micro-tag">${esc(t('worktreeTag'))}</span>` : ''}
+                ${lockCount > 0 ? `<span class="micro-tag">${esc(t('locksTag')(lockCount))}</span>` : ''}
+              </div>
+              <span class="link-btn">${esc(deliverableCount ? t('deliverablesLink')(deliverableCount) : t('viewDetail'))} &rsaquo;</span>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function renderOpsView(data) {
+      const { ov, nodes, leases, graphs, approvals, costs } = data;
+      document.getElementById('supervisorBadge').innerHTML =
+        `${esc(t('supervisorLabel'))}: <strong>${esc(ov.supervisor_model || '-')}</strong> <span class="pill ${ov.supervisor_llm_active ? 'ok' : 'pending'}">${esc(ov.supervisor_llm_active ? t('liveLlm') : t('policyFallback'))}</span>`;
+      document.getElementById('kpiNodes').textContent = ov.nodes_online;
+      document.getElementById('kpiProcs').textContent = `${ov.graphs_total} / ${ov.processes_total}`;
+      const stPairs = Object.entries(ov.processes_by_state || {}).map(([k, v]) => `${tState(k)}:${v}`);
+      document.getElementById('kpiStates').textContent = stPairs.length ? stPairs.join(' · ') : t('idle');
+      document.getElementById('kpiLeases').textContent = ov.active_leases;
+      document.getElementById('kpiCost').textContent = (costs.total_tokens || 0).toLocaleString();
+      document.getElementById('kpiCostSub').textContent = `$${(costs.total_estimated_cost_usd || 0).toFixed(4)} USD · ${costs.total_calls || 0} ${t('callsUnit')}`;
+      document.getElementById('kpiAudit').innerHTML = `${ov.audit_records} <span class="pill ${ov.audit_verified ? 'ok' : 'bad'}">${esc(ov.audit_verified ? t('verified') : t('broken'))}</span>`;
+      document.getElementById('kpiAuditHash').textContent = `${t('headHash')}: ${(ov.audit_head_hash || '').slice(0, 20)}...`;
+
+      // Pending Human Approvals
+      const banner = document.getElementById('approvalBanner');
+      document.getElementById('approvalCount').textContent = approvals.length;
+      if (approvals.length) {
+        banner.classList.add('has-items');
+        document.getElementById('approvalsContainer').innerHTML = approvals.map(a => `
+          <div class="approval-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+              <span class="mono"><strong>[${esc(a.task_id)}]</strong> ${esc(a.action_kind)} · worker=${esc(a.worker_model)}</span>
+              <span class="pill pending">${esc(t('escalatedPrefix'))}: ${esc(a.reason)}</span>
+            </div>
+            <pre class="code-pre">${esc(a.payload)}${a.diff_preview ? '\n--- DIFF ---\n' + esc(a.diff_preview) : ''}</pre>
+            <div class="write-only" style="display:flex;gap:8px;margin-top:8px;">
+              <input id="fb-${esc(a.request_id)}" placeholder="${esc(t('approvalNotePlaceholder'))}" />
+              <button class="primary" onclick="decideApproval('${esc(a.request_id)}','approve','fb')">${esc(t('btnApprove'))}</button>
+              <button onclick="decideApproval('${esc(a.request_id)}','reject','fb')">${esc(t('btnReject'))}</button>
+              <button class="danger" onclick="decideApproval('${esc(a.request_id)}','terminate','fb')">${esc(t('btnTerminate'))}</button>
+            </div>
+          </div>
+        `).join('');
+      } else {
+        banner.classList.remove('has-items');
+        document.getElementById('approvalsContainer').innerHTML = '';
+      }
+
+      // Nodes
+      document.getElementById('nodesCount').textContent = `${nodes.length} ${t('onlineUnit')}`;
+      const nBox = document.getElementById('nodesContainer');
+      if (!nodes.length) {
+        nBox.innerHTML = `<div class="empty">${esc(t('emptyNodesPrefix'))} <span class="mono">aimp node join</span></div>`;
+      } else {
+        nBox.innerHTML = `<table><thead><tr><th>${esc(t('colNode'))}</th><th>${esc(t('colRuntimes'))} & 标签</th><th>${esc(t('colSlots'))}</th><th>${esc(t('colOsArch'))}</th></tr></thead><tbody>` +
+          nodes.map(n => {
+            const labelPills = Object.entries(n.capabilities.labels || {})
+              .map(([k, v]) => `<span class="pill ok">${esc(k)}=${esc(v)}</span>`)
+              .join(' ');
+            return `<tr>
+            <td class="mono"><strong>${esc(n.name)}</strong><br/><span style="color:var(--muted)">${esc(n.node_id)}</span></td>
+            <td class="mono">${(n.capabilities.runtimes || []).map(rt => `<span class="pill tier">${esc(rt)}</span>`).join(' ')} ${labelPills}</td>
+            <td class="mono">${n.metrics.active_processes}/${n.metrics.max_processes} · ${n.capabilities.cpu_cores || 0}c</td>
+            <td class="mono">${esc(n.capabilities.os)}/${esc(n.capabilities.arch)}</td>
+          </tr>`;
+          }).join('') + '</tbody></table>';
+      }
+
+      // Leases
+      const lBox = document.getElementById('leasesContainer');
+      if (!leases.length) {
+        lBox.innerHTML = `<div class="empty">${esc(t('emptyLeases'))}</div>`;
+      } else {
+        lBox.innerHTML = `<table><thead><tr><th>${esc(t('colResource'))}</th><th>${esc(t('colMode'))}</th><th>${esc(t('colOwner'))}</th></tr></thead><tbody>` +
+          leases.map(l => `<tr>
+            <td class="mono">${esc(l.kind)}:${esc(l.key)}</td>
+            <td><span class="pill pending">${esc(tLockMode(l.mode))}</span></td>
+            <td class="mono">${esc(l.owner)}</td>
+          </tr>`).join('') + '</tbody></table>';
+      }
+
+      // Graphs
+      document.getElementById('graphsCount').textContent = `${graphs.length} ${t('graphsUnit')}`;
+      const gBox = document.getElementById('graphsContainer');
+      if (!graphs.length) {
+        gBox.innerHTML = `<div class="empty">${esc(t('emptyGraphs'))}</div>`;
+      } else {
+        gBox.innerHTML = graphs.map(g => `
+          <div class="graph-block">
+            <div class="graph-title">
+              <span>${esc(g.title)} <span class="mono" style="color:var(--muted);font-weight:400;font-size:11px;">(${esc(g.graph_id.slice(0,8))})</span></span>
+              <span class="pill ${g.completed_units === g.total_units ? 'completed' : 'running'}">${g.completed_units}/${g.total_units} ${esc(t('doneSuffix'))}</span>
+            </div>
+            <table>
+              <thead><tr><th>${esc(t('colTask'))}</th><th>${esc(t('colTier'))}</th><th>${esc(t('colState'))}</th><th>${esc(t('colNodeTry'))}</th><th>${esc(t('colDetail'))}</th><th></th></tr></thead>
+              <tbody>
+                ${g.processes.map(p => {
+                  const terminal = ['completed','failed','killed'].includes(p.state);
+                  const detail = (p.error || p.output || (p.checkpoint ? `cp#${p.checkpoint.step_index}: ${p.checkpoint.summary}` : '-')).replace(/\s+/g, ' ');
+                  const shortDetail = detail.slice(0, 64) + (detail.length > 64 ? '…' : '');
+                  return `<tr>
+                    <td class="mono"><strong>${esc(p.task_id)}</strong></td>
+                    <td><span class="pill tier">${esc(tTier(p.active_tier))}</span></td>
+                    <td><span class="pill ${esc(p.state)}">${esc(tState(p.state))}</span></td>
+                    <td class="mono">${esc(p.node_id || '-')} (#${p.attempt})</td>
+                    <td class="mono" style="color:var(--text-2);">${esc(shortDetail)}</td>
+                    <td style="white-space:nowrap;">
+                      <button class="link-btn" onclick="openProcessDrawer('${esc(p.process_id)}','output')">${esc(t('viewDetail'))} &rsaquo;</button>
+                      ${terminal ? '' : `<button class="danger write-only" onclick="killProcess('${esc(p.process_id)}')">${esc(t('btnKill'))}</button>`}
+                    </td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        `).join('');
+      }
+
+      renderAudit();
+    }
+
+    function renderAudit() {
+      const q = document.getElementById('auditFilter').value.trim().toLowerCase();
+      const box = document.getElementById('auditContainer');
+      const cachedAudit = lastData ? lastData.audit : [];
+      const items = [...cachedAudit].reverse().filter(r => {
+        if (!q) return true;
+        return JSON.stringify(r).toLowerCase().includes(q);
+      }).slice(0, 120);
+
+      if (!items.length) {
+        box.innerHTML = `<div class="empty">${esc(cachedAudit.length ? t('noMatchingAudit') : t('emptyAudit'))}</div>`;
+        return;
+      }
+      box.innerHTML = items.map(r => {
+        const ts = fmtTime(r.timestamp);
+        const rawKind = r.event?.kind || 'event';
+        const kindLabel = tAuditKind(rawKind);
+        const detail = esc(JSON.stringify(r.event));
+        return `<div class="audit-row">
+          <span style="color:var(--muted)">#${r.seq}</span>
+          <span style="color:var(--muted)">${esc(ts)}</span>
+          <span style="color:var(--accent)">${esc(r.actor)}</span>
+          <span title="${detail}"><strong title="${esc(rawKind)}">${esc(kindLabel)}</strong> ${esc(r.task_id ? '['+r.task_id+'] ' : '')}<span style="color:var(--muted)">${detail.slice(0, 140)}</span></span>
+          <span style="color:var(--green)">${esc((r.entry_hash || '').slice(0, 10))}…</span>
+        </div>`;
+      }).join('');
+    }
+
+    /* ---------- Slide-Over Deliverables & Audit Drawer ---------- */
+    function stripWorkerPrefix(text) {
+      return String(text || '').replace(/^\[[^\]]+\]\s*/, '');
+    }
+
+    function extractHtmlDocument(raw) {
+      if (!raw) return null;
+      const fenced = raw.match(/```html\s*([\s\S]*?)```/i);
+      if (fenced && /<html|<!doctype\s+html/i.test(fenced[1])) return fenced[1].trim();
+      const bare = raw.match(/(<!doctype\s+html[\s\S]*?<\/html>|<html[\s\S]*?<\/html>)/i);
+      return bare ? bare[1].trim() : null;
+    }
+
+    function renderInlineMd(s) {
+      let out = esc(s);
+      out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+      out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      return out;
+    }
+
+    function renderMarkdownSafe(raw) {
+      const cleaned = stripWorkerPrefix(raw).replace(/\r\n/g, '\n');
+      const lines = cleaned.split('\n');
+      const out = [];
+      let inCode = false;
+      let codeBuf = [];
+      let inList = null; // 'ul' | 'ol'
+      let tableBuf = [];
+
+      const flushList = () => {
+        if (inList) { out.push(`</${inList}>`); inList = null; }
+      };
+      const flushTable = () => {
+        if (!tableBuf.length) return;
+        const rows = tableBuf.map(r => r.replace(/^\||\|$/g, '').split('|').map(c => c.trim()));
+        if (rows.length >= 2 && rows[1].every(c => /^:?-{2,}:?$/.test(c))) {
+          const head = '<thead><tr>' + rows[0].map(c => `<th>${renderInlineMd(c)}</th>`).join('') + '</tr></thead>';
+          const body = '<tbody>' + rows.slice(2).map(r => '<tr>' + r.map(c => `<td>${renderInlineMd(c)}</td>`).join('') + '</tr>').join('') + '</tbody>';
+          out.push(`<table>${head}${body}</table>`);
+        } else {
+          rows.forEach(r => out.push(`<p>${renderInlineMd(r.join(' | '))}</p>`));
+        }
+        tableBuf = [];
+      };
+
+      for (const line of lines) {
+        if (line.trim().startsWith('```')) {
+          flushList(); flushTable();
+          if (!inCode) {
+            inCode = true;
+            codeBuf = [];
+          } else {
+            out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+            inCode = false;
+          }
+          continue;
+        }
+        if (inCode) { codeBuf.push(line); continue; }
+
+        if (/^\s*\|.+\|\s*$/.test(line)) {
+          flushList();
+          tableBuf.push(line.trim());
+          continue;
+        } else {
+          flushTable();
+        }
+
+        const trim = line.trim();
+        if (!trim) { flushList(); continue; }
+
+        const hm = trim.match(/^(#{1,4})\s+(.*)$/);
+        if (hm) {
+          flushList();
+          const lvl = hm[1].length;
+          out.push(`<h${lvl}>${renderInlineMd(hm[2])}</h${lvl}>`);
+          continue;
+        }
+        if (trim.startsWith('> ')) {
+          flushList();
+          out.push(`<blockquote>${renderInlineMd(trim.slice(2))}</blockquote>`);
+          continue;
+        }
+        const ul = trim.match(/^[-*]\s+(.*)$/);
+        if (ul) {
+          if (inList !== 'ul') { flushList(); out.push('<ul>'); inList = 'ul'; }
+          out.push(`<li>${renderInlineMd(ul[1])}</li>`);
+          continue;
+        }
+        const ol = trim.match(/^\d+\.\s+(.*)$/);
+        if (ol) {
+          if (inList !== 'ol') { flushList(); out.push('<ol>'); inList = 'ol'; }
+          out.push(`<li>${renderInlineMd(ol[1])}</li>`);
+          continue;
+        }
+        flushList();
+        out.push(`<p>${renderInlineMd(trim)}</p>`);
+      }
+      if (inCode) out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+      flushList(); flushTable();
+      return out.join('');
+    }
+
+    function setDrawerViewMode(mode) {
+      drawerViewMode = mode;
+      renderDrawer();
+    }
+
+    function downloadDeliverableMd(filename, text) {
+      const blob = new Blob([stripWorkerPrefix(text)], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filename || 'deliverable'}.md`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function downloadDeliverableHtml(filename, html) {
+      if (!html) return;
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filename || 'deliverable'}.html`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function openHtmlFullscreen() {
+      if (!window.__aimpLastHtmlDoc) return;
+      const blob = new Blob([window.__aimpLastHtmlDoc], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank', 'noopener');
+    }
+
+    async function ensureFullOutputLoaded(processId) {
+      const existing = fullOutputCache.get(processId);
+      if (existing && (existing.loading || existing.loaded)) return;
+      fullOutputCache.set(processId, { loading: true, loaded: false, output: null });
+      renderDrawer();
+      try {
+        const resp = await apiFetch(`/api/v1/processes/${processId}/output`);
+        if (resp.ok) {
+          const data = await resp.json();
+          fullOutputCache.set(processId, {
+            loading: false,
+            loaded: true,
+            output: data.output || '',
+            source: data.source,
+            artifact_uri: data.artifact_uri
+          });
+        } else {
+          fullOutputCache.delete(processId);
+        }
+      } catch (_) {
+        fullOutputCache.delete(processId);
+      }
+      if (drawerContext && drawerContext.processId === processId) renderDrawer();
+    }
+
+    function openProcessDrawer(processId, tab = 'output') {
+      if (!processId) return;
+      drawerContext = { kind: 'process', processId };
+      drawerTab = tab;
+      drawerViewMode = 'rendered';
+      document.getElementById('drawerBackdrop').classList.add('open');
+      const dr = document.getElementById('detailDrawer');
+      dr.classList.add('open');
+      dr.setAttribute('aria-hidden', 'false');
+      renderDrawer();
+      if (lastData) {
+        for (const g of lastData.graphs) {
+          const hit = g.processes.find(x => x.process_id === processId);
+          if (hit && hit.artifact_uri) {
+            ensureFullOutputLoaded(processId);
+            break;
+          }
+        }
+      }
+    }
+
+    function openSupervisorDrawer() {
+      drawerContext = { kind: 'supervisor' };
+      drawerTab = 'audit';
+      document.getElementById('drawerBackdrop').classList.add('open');
+      const dr = document.getElementById('detailDrawer');
+      dr.classList.add('open');
+      dr.setAttribute('aria-hidden', 'false');
+      renderDrawer();
+    }
+
+    function closeDrawer() {
+      drawerContext = null;
+      document.getElementById('drawerBackdrop').classList.remove('open');
+      const dr = document.getElementById('detailDrawer');
+      dr.classList.remove('open');
+      dr.setAttribute('aria-hidden', 'true');
+    }
+
+    function setDrawerTab(tab) {
+      drawerTab = tab;
+      renderDrawer();
+    }
+
+    function copyDrawerText(btnId, text) {
+      navigator.clipboard?.writeText(text).then(() => {
+        const b = document.getElementById(btnId);
+        if (b) {
+          b.textContent = t('drawerCopied');
+          setTimeout(() => { b.textContent = t('drawerCopy'); }, 1500);
+        }
+      }).catch(() => {});
+    }
+
+    function renderDrawer() {
+      if (!drawerContext || !lastData) return;
+      const { ov, graphs, approvals, audit, costs } = lastData;
+      const titleEl = document.getElementById('drawerTitle');
+      const metaEl = document.getElementById('drawerMeta');
+      const tabsEl = document.getElementById('drawerTabs');
+      const bodyEl = document.getElementById('drawerBody');
+      const killBtn = document.getElementById('drawerKillBtn');
+
+      if (drawerContext.kind === 'supervisor') {
+        killBtn.style.display = 'none';
+        titleEl.innerHTML = `<span class="idx-num">00</span><span>${esc(t('supervisorHeadTitle'))}</span><span class="pill ${ov.supervisor_llm_active ? 'ok' : 'pending'}">${esc(ov.supervisor_llm_active ? t('liveLlm') : t('policyFallback'))}</span>`;
+        metaEl.textContent = `${ov.supervisor_model || '-'} · ${ov.audit_records} records · ${ov.audit_verified ? t('verified') : t('broken')} · $${(costs.total_estimated_cost_usd || 0).toFixed(4)}`;
+        tabsEl.innerHTML = `<button class="drawer-tab active">${esc(t('drawerTabAudit')(audit.length))}</button>`;
+        const recent = [...audit].reverse().slice(0, 80);
+        bodyEl.innerHTML = `
+          <div class="kv-grid">
+            <div class="kv-box"><div class="kv-label">${esc(t('kpiCostLabel'))}</div><div class="kv-val">${(costs.total_tokens || 0).toLocaleString()} tokens ($${(costs.total_estimated_cost_usd || 0).toFixed(4)})</div></div>
+            <div class="kv-box"><div class="kv-label">${esc(t('kpiAuditLabel'))}</div><div class="kv-val">${esc((ov.audit_head_hash || '').slice(0, 18))}…</div></div>
+          </div>
+          <div style="display:grid;gap:6px;">
+            ${recent.map(r => `
+              <div class="kv-box" style="padding:9px 11px;">
+                <div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;font-family:var(--mono);margin-bottom:3px;">
+                  <span><strong>#${r.seq} ${esc(tAuditKind(r.event?.kind || 'event'))}</strong> ${r.task_id ? `[${esc(r.task_id)}]` : ''}</span>
+                  <span style="color:var(--muted)">${esc(fmtTime(r.timestamp))} · ${esc(r.actor)}</span>
+                </div>
+                <div class="mono" style="font-size:11px;color:var(--muted);word-break:break-all;">${esc(JSON.stringify(r.event).slice(0, 220))}</div>
+              </div>
+            `).join('') || `<div class="empty">${esc(t('emptyAudit'))}</div>`}
+          </div>
+        `;
+        return;
+      }
+
+      // Find process across graphs
+      let foundGraph = null, foundProc = null, foundUnit = null;
+      for (const g of graphs) {
+        const p = g.processes.find(x => x.process_id === drawerContext.processId);
+        if (p) {
+          foundGraph = g;
+          foundProc = p;
+          foundUnit = (g.units || []).find(u => u.id === p.task_id) || null;
+          break;
+        }
+      }
+      if (!foundProc) { closeDrawer(); return; }
+
+      const p = foundProc;
+      const u = foundUnit;
+      const terminal = ['completed', 'failed', 'killed'].includes(p.state);
+      const procAudits = [...audit].filter(a => a.task_id === p.task_id).reverse();
+      const procApprovals = approvals.filter(a => a.process_id === p.process_id);
+
+      titleEl.innerHTML = `<span>${esc(p.task_id)}</span><span class="pill tier">${esc(tTier(p.active_tier))}</span><span class="pill ${esc(p.state)}"><span class="dot ${stateDotColor(p.state)}"></span>${esc(tState(p.state))}</span>`;
+      metaEl.textContent = `${foundGraph.title} · node=${p.node_id || '-'} · #${p.attempt} · ${fmtTime(p.updated_at)}`;
+
+      if (!terminal && !readOnlyMode) {
+        killBtn.style.display = 'inline-flex';
+        killBtn.textContent = t('btnKill');
+        killBtn.onclick = () => killProcess(p.process_id);
+      } else {
+        killBtn.style.display = 'none';
+      }
+
+      tabsEl.innerHTML = `
+        <button class="drawer-tab ${drawerTab === 'output' ? 'active' : ''}" onclick="setDrawerTab('output')">${esc(t('drawerTabOutput'))}</button>
+        <button class="drawer-tab ${drawerTab === 'checkpoint' ? 'active' : ''}" onclick="setDrawerTab('checkpoint')">${esc(t('drawerTabCheckpoint'))}${procApprovals.length ? ` (${procApprovals.length})` : ''}</button>
+        <button class="drawer-tab ${drawerTab === 'audit' ? 'active' : ''}" onclick="setDrawerTab('audit')">${esc(t('drawerTabAudit')(procAudits.length))}</button>
+      `;
+
+      if (drawerTab === 'output') {
+        const depsStr = u?.depends_on?.length ? u.depends_on.join(', ') : t('drawerNone');
+        const locksStr = [
+          u?.has_worktree ? t('worktreeTag') : null,
+          ...(u?.lock_paths || [])
+        ].filter(Boolean).join(', ') || t('drawerNone');
+        const cachedOut = fullOutputCache.get(p.process_id);
+        const loadingRemote = !!(p.artifact_uri && cachedOut && cachedOut.loading);
+        const outText = (cachedOut && cachedOut.loaded && cachedOut.output) ? cachedOut.output : (p.output || '');
+        const htmlDoc = extractHtmlDocument(outText);
+        window.__aimpLastCopyText = outText || p.error || '';
+        window.__aimpLastHtmlDoc = htmlDoc;
+        if (drawerViewMode === 'html' && !htmlDoc) drawerViewMode = 'rendered';
+
+        let outputViewerHtml = loadingRemote
+          ? `<div class="empty">${esc(t('loadingFromStorage'))}</div>`
+          : `<div class="empty">${esc(t('drawerNoOutput'))}</div>`;
+        if (!loadingRemote && outText) {
+          if (drawerViewMode === 'html' && htmlDoc) {
+            outputViewerHtml = `<div class="html-preview-wrap"><iframe class="html-preview-frame" sandbox="allow-scripts" srcdoc="${esc(htmlDoc)}"></iframe></div>`;
+          } else if (drawerViewMode === 'raw') {
+            outputViewerHtml = `<pre class="code-pre">${esc(outText)}</pre>`;
+          } else {
+            outputViewerHtml = `<div class="md-render">${renderMarkdownSafe(outText)}</div>`;
+          }
+        }
+
+        bodyEl.innerHTML = `
+          <div class="kv-grid">
+            <div class="kv-box" style="grid-column:1/-1;"><div class="kv-label">${esc(t('drawerTaskDesc'))}</div><div style="font-size:13px;color:var(--text);">${esc(u?.description || p.task_id)}</div></div>
+            <div class="kv-box"><div class="kv-label">${esc(t('drawerDeps'))}</div><div class="kv-val">${esc(depsStr)}</div></div>
+            <div class="kv-box"><div class="kv-label">${esc(t('drawerLocks'))}</div><div class="kv-val">${esc(locksStr)}</div></div>
+            ${p.artifact_uri ? `<div class="kv-box" style="grid-column:1/-1;"><div class="kv-label">${esc(t('drawerObjectUri'))}${p.output_bytes ? ` (${fmtBytes(p.output_bytes)})` : ''}</div><div class="kv-val">${esc(p.artifact_uri)}</div></div>` : ''}
+            ${foundGraph.deliverable_dir && !p.artifact_uri ? `<div class="kv-box" style="grid-column:1/-1;"><div class="kv-label">${esc(t('drawerDiskDir'))}</div><div class="kv-val">${esc(foundGraph.deliverable_dir)}</div></div>` : ''}
+          </div>
+          ${p.error ? `
+            <div>
+              <div style="font-size:12px;font-weight:700;color:var(--red);margin-bottom:4px;">${esc(t('drawerErrorHeading'))}</div>
+              <pre class="code-pre" style="border-color:var(--red-border);">${esc(p.error)}</pre>
+            </div>` : ''}
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span style="font-size:12px;font-weight:700;">${esc(t('drawerOutputHeading'))}</span>
+                ${outText ? `
+                  <div class="segmented" style="padding:2px;">
+                    <button style="padding:3px 8px;font-size:11px;" class="${drawerViewMode === 'rendered' ? 'active' : ''}" onclick="setDrawerViewMode('rendered')">${esc(t('viewRendered'))}</button>
+                    <button style="padding:3px 8px;font-size:11px;" class="${drawerViewMode === 'raw' ? 'active' : ''}" onclick="setDrawerViewMode('raw')">${esc(t('viewRaw'))}</button>
+                    ${htmlDoc ? `<button style="padding:3px 8px;font-size:11px;" class="${drawerViewMode === 'html' ? 'active' : ''}" onclick="setDrawerViewMode('html')">${esc(t('viewHtmlPreview'))}</button>` : ''}
+                  </div>
+                ` : ''}
+              </div>
+              ${outText ? `
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  ${!readOnlyMode ? `<button class="primary" onclick="closeDrawer();openFollowUpPanel('${esc(foundGraph.graph_id)}','${esc(foundGraph.title)}')">基于当前成果继续迭代</button>` : ''}
+                  ${htmlDoc ? `<button class="soft-accent" onclick="openHtmlFullscreen()">${esc(t('openFullscreen'))}</button><button onclick="downloadDeliverableHtml('${esc(p.task_id)}', window.__aimpLastHtmlDoc)">${esc(t('downloadHtml'))}</button>` : ''}
+                  <button onclick="downloadDeliverableMd('${esc(p.task_id)}', window.__aimpLastCopyText)">${esc(t('exportMd'))}</button>
+                  <button id="copyOutBtn" onclick="copyDrawerText('copyOutBtn', window.__aimpLastCopyText)">${esc(t('drawerCopy'))}</button>
+                </div>
+              ` : ''}
+            </div>
+            ${outputViewerHtml}
+          </div>
+        `;
+      } else if (drawerTab === 'checkpoint') {
+        const approvalHtml = procApprovals.length ? procApprovals.map(a => `
+          <div class="approval-card" style="margin-top:0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong class="mono">${esc(a.action_kind)} · ${esc(a.worker_model)}</strong>
+              <span class="pill pending">${esc(t('escalatedPrefix'))}: ${esc(a.reason)}</span>
+            </div>
+            <pre class="code-pre">${esc(a.payload)}${a.diff_preview ? '\n--- DIFF ---\n' + esc(a.diff_preview) : ''}</pre>
+            ${readOnlyMode
+              ? `<div class="empty" style="padding:6px 0;">${esc(t('drawerReadonlyNotice'))}</div>`
+              : `<div style="display:grid;gap:8px;margin-top:8px;">
+                  <input id="dfb-${esc(a.request_id)}" placeholder="${esc(t('approvalNotePlaceholder'))}" />
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button class="primary" onclick="decideApproval('${esc(a.request_id)}','approve','dfb')">${esc(t('btnApprove'))}</button>
+                    <button onclick="decideApproval('${esc(a.request_id)}','reject','dfb')">${esc(t('btnReject'))}</button>
+                    <button class="danger" onclick="decideApproval('${esc(a.request_id)}','terminate','dfb')">${esc(t('btnTerminate'))}</button>
+                  </div>
+                </div>`}
+          </div>
+        `).join('') : '';
+
+        const cpHtml = p.checkpoint ? `
+          <div class="kv-box">
+            <div class="kv-label">Checkpoint #${p.checkpoint.step_index} · ${esc(fmtTime(p.checkpoint.saved_at))}</div>
+            <div style="font-size:13px;color:var(--text);margin-top:4px;white-space:pre-wrap;">${esc(p.checkpoint.summary)}</div>
+          </div>
+        ` : `<div class="empty">${esc(t('drawerNoCheckpoint'))}</div>`;
+
+        bodyEl.innerHTML = approvalHtml + cpHtml;
+      } else {
+        bodyEl.innerHTML = procAudits.length ? procAudits.slice(0, 60).map(r => `
+          <div class="kv-box" style="padding:9px 11px;">
+            <div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;font-family:var(--mono);margin-bottom:3px;">
+              <span><strong>#${r.seq} ${esc(tAuditKind(r.event?.kind || 'event'))}</strong></span>
+              <span style="color:var(--muted)">${esc(fmtTime(r.timestamp))} · ${esc(r.actor)}</span>
+            </div>
+            <div class="mono" style="font-size:11px;color:var(--muted);word-break:break-all;">${esc(JSON.stringify(r.event).slice(0, 260))}</div>
+          </div>
+        `).join('') : `<div class="empty">${esc(t('emptyAudit'))}</div>`;
+      }
+    }
+
+    function renderData(data) {
+      const dbSizeStr = data.ov.db_size_bytes ? ` (${fmtBytes(data.ov.db_size_bytes)})` : '';
+      const storageStr = data.ov.storage_backend ? ` · ${data.ov.storage_backend}` : '';
+      document.getElementById('persistenceBadge').textContent = `${data.ov.persistence}${dbSizeStr}${storageStr}`;
+      syncGraphSelector(data.graphs);
+      renderStudioView(data);
+      renderOpsView(data);
+      if (drawerContext) renderDrawer();
+    }
+
+    function appendLiveLog(entry) {
+      const box = document.getElementById('logStream');
+      if (box.querySelector('.empty')) box.innerHTML = '';
+      const ts = fmtTime(entry.timestamp);
+      const row = document.createElement('div');
+      row.innerHTML = `<span style="color:#64748b">[${esc(ts)}]</span> <span style="color:#a78bfa">${esc(entry.stream)}</span> ${entry.task_id ? `<span style="color:#60a5fa">[${esc(entry.task_id)}]</span> ` : ''}${esc(entry.line)}`;
+      box.appendChild(row);
+      while (box.children.length > 200) box.removeChild(box.firstChild);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    let logSocket = null;
+    function connectLogStream() {
+      if (logSocket) { try { logSocket.close(); } catch (_) {} }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const tok = sessionStorage.getItem('aimp_token') || '';
+      const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+      wsState = 'connecting';
+      updateWsStatusLabel();
+      logSocket = new WebSocket(`${proto}//${location.host}/ws/logs${qs}`);
+      logSocket.onopen = () => {
+        wsState = 'live';
+        updateWsStatusLabel();
+      };
+      logSocket.onmessage = (ev) => {
+        try { appendLiveLog(JSON.parse(ev.data)); } catch (_) {}
+      };
+      logSocket.onclose = () => {
+        wsState = 'reconnecting';
+        updateWsStatusLabel();
+        setTimeout(connectLogStream, 3000);
+      };
+    }
+
+    async function refreshAll() {
+      try {
+        const [ov, nodes, leases, graphs, approvals, costs, audit, milestones] = await Promise.all([
+          apiFetch('/api/v1/overview').then(r => r.json()),
+          apiFetch('/api/v1/nodes').then(r => r.json()),
+          apiFetch('/api/v1/leases').then(r => r.json()),
+          apiFetch('/api/v1/graphs?limit=30').then(r => r.json()),
+          apiFetch('/api/v1/approvals').then(r => r.json()),
+          apiFetch('/api/v1/costs').then(r => r.json()),
+          apiFetch('/api/v1/audit?limit=160').then(r => r.json()),
+          apiFetch('/api/v1/milestones').then(r => r.json()),
+        ]);
+        lastSyncTime = new Date().toTimeString().slice(0, 8);
+        document.getElementById('liveDot').className = 'dot green';
+        document.getElementById('syncText').textContent = `${t('connected')} · ${lastSyncTime}`;
+        lastData = { ov, nodes, leases, graphs, approvals, costs, audit, milestones };
+        renderData(lastData);
+        if (Date.now() - lastBalanceFetchAt > 45000) {
+          refreshBalancesAndConfig(false);
+        }
+      } catch (e) {
+        document.getElementById('liveDot').className = 'dot red';
+        document.getElementById('syncText').textContent = t('disconnected');
+      }
+    }
+
+    function fmtBalanceAmount(b) {
+      if (b.total_balance != null) {
+        const sym = b.currency === 'CNY' ? '¥' : (b.currency === 'USD' ? '$' : '');
+        return `${sym}${Number(b.total_balance).toFixed(2)}`;
+      }
+      return b.status === 'unsupported' ? '本地记账' : (b.status || '-');
+    }
+
+    function renderBalancesAndHotConfig() {
+      // 1. Topbar balance chip
+      const chip = document.getElementById('balanceChip');
+      const dot = document.getElementById('balanceDot');
+      const txt = document.getElementById('balanceText');
+      const primary = (cachedBalances || []).find(b => b.total_balance != null) || (cachedBalances || [])[0];
+      if (primary && chip) {
+        chip.style.display = 'inline-flex';
+        const isErr = primary.status === 'depleted' || primary.status === 'error';
+        const isWarn = primary.status === 'low_balance' || primary.status === 'unsupported';
+        dot.className = `dot ${isErr ? 'red' : (isWarn ? 'amber' : 'green')}`;
+        txt.textContent = `${primary.provider_label} ${fmtBalanceAmount(primary)}`;
+      }
+
+      // 2. Ops View balances + masked models
+      const box = document.getElementById('opsBalancesContainer');
+      if (box) {
+        const balRows = (cachedBalances || []).map(b => {
+          const pillCls = b.status === 'available' ? 'ok' : (b.status === 'low_balance' ? 'pending' : (b.status === 'depleted' || b.status === 'error' ? 'bad' : 'neutral'));
+          return `<tr>
+            <td class="mono"><strong>${esc(b.provider_label)}</strong><br/><span style="color:var(--muted);font-size:11px;">${esc((b.models || []).join(', '))}</span></td>
+            <td><span class="pill ${pillCls}">${esc(fmtBalanceAmount(b))}</span></td>
+            <td class="mono" style="font-size:11px;color:var(--text-2);">${esc(b.message)}${b.latency_ms != null ? ` (${b.latency_ms}ms)` : ''}</td>
+          </tr>`;
+        }).join('');
+        const modelRows = ((cachedRuntimeConfig && cachedRuntimeConfig.models) || []).map(m => `<tr>
+          <td class="mono"><strong>${esc(m.tier)}</strong></td>
+          <td class="mono">${esc(m.provider)} / ${esc(m.model)}</td>
+          <td class="mono" style="font-size:11px;color:var(--muted);">${m.key_configured ? esc(m.key_masked || 'configured') : '未配置'} · ${m.max_rpm} rpm</td>
+        </tr>`).join('');
+        box.innerHTML = (balRows || modelRows)
+          ? `<table><thead><tr><th>上游账户 / 档位</th><th>余额 / 模型</th><th>状态 / 脱敏凭证</th></tr></thead><tbody>${balRows}${modelRows}</tbody></table>`
+          : `<div class="empty">暂无配置项</div>`;
+      }
+
+      // 3. Seed Hot Config inputs once (or keep active label live)
+      if (cachedRuntimeConfig) {
+        const st = cachedRuntimeConfig.storage || {};
+        const lbl = document.getElementById('hotStorageActiveLabel');
+        if (lbl) lbl.textContent = st.active_label || st.backend || '-';
+        const cred = document.getElementById('hotStorageCredHint');
+        if (cred) {
+          cred.textContent = st.credentials_configured
+            ? `OSS 凭证已就绪（AK: ${st.access_key_masked || '***'}，热切换自动复用）`
+            : '未检测到 OSS 凭证（可在 aimp.toml 配置）';
+        }
+        if (!hotConfigFormSeeded) {
+          hotConfigFormSeeded = true;
+          const bSel = document.getElementById('hotStorageBackend');
+          if (bSel && st.backend) bSel.value = st.backend;
+          const bIn = document.getElementById('hotStorageBucket');
+          if (bIn) bIn.value = st.bucket || '';
+          const pIn = document.getElementById('hotStoragePrefix');
+          if (pIn) pIn.value = st.prefix || 'aimp/deliverables';
+          const dIn = document.getElementById('hotStorageLocalDir');
+          if (dIn) dIn.value = st.local_dir || 'deliverables';
+          const supIn = document.getElementById('hotSupModelInput');
+          if (supIn) supIn.value = cachedRuntimeConfig.supervisor_model || '';
+          const pvIn = document.getElementById('hotPreviewCharsInput');
+          if (pvIn && st.inline_preview_chars) pvIn.value = st.inline_preview_chars;
+        }
+      }
+    }
+
+    async function refreshBalancesAndConfig(forceBalanceRefresh) {
+      lastBalanceFetchAt = Date.now();
+      try {
+        const [bals, rtCfg, scheds, notifCfg] = await Promise.all([
+          apiFetch(`/api/v1/balances?refresh=${forceBalanceRefresh ? 'true' : 'false'}`).then(r => r.json()),
+          apiFetch('/api/v1/config/runtime').then(r => r.json()),
+          apiFetch('/api/v1/schedules').then(r => r.json()),
+          apiFetch('/api/v1/notifications/config').then(r => r.json()),
+        ]);
+        cachedBalances = Array.isArray(bals) ? bals : [];
+        cachedRuntimeConfig = rtCfg;
+        renderBalancesAndHotConfig();
+        renderSchedulesPanel(Array.isArray(scheds) ? scheds : []);
+        renderNotificationPanel(notifCfg);
+        if (lastData) renderStudioView(lastData);
+      } catch (_) {}
+    }
+
+    function renderSchedulesPanel(jobs) {
+      const box = document.getElementById('opsSchedulesContainer');
+      if (!box) return;
+      if (!jobs.length) {
+        box.innerHTML = `<div class="empty">暂未创建定时自治任务。</div>`;
+        return;
+      }
+      box.innerHTML = `<table><thead><tr><th>任务</th><th>周期 / 次数</th><th>状态</th><th>操作</th></tr></thead><tbody>` +
+        jobs.map(j => `<tr>
+          <td><strong>${esc(j.name)}</strong><br/><span style="font-size:11px;color:var(--muted);">${esc(j.goal.slice(0, 64))}</span></td>
+          <td class="mono">${Math.round(j.interval_secs / 60)}m · #${j.run_count}</td>
+          <td><span class="pill ${j.enabled ? 'ok' : 'neutral'}">${j.enabled ? '运行中' : '已暂停'}</span></td>
+          <td class="write-only" style="white-space:nowrap;">
+            <button onclick="runScheduleNow('${esc(j.id)}')">立即跑</button>
+            <button onclick="toggleScheduleJob('${esc(j.id)}')">${j.enabled ? '暂停' : '启用'}</button>
+            <button class="danger" onclick="deleteScheduleJob('${esc(j.id)}')">删</button>
+          </td>
+        </tr>`).join('') + `</tbody></table>`;
+    }
+
+    let notifFormSeeded = false;
+    function renderNotificationPanel(cfg) {
+      if (!cfg) return;
+      const tag = document.getElementById('notifStatusTag');
+      if (tag) tag.textContent = cfg.enabled ? `已启用 · ${cfg.provider}` : '未启用';
+      const masked = document.getElementById('notifWebhookMasked');
+      if (masked) {
+        masked.textContent = cfg.webhook_configured
+          ? `当前地址：${cfg.webhook_masked || '***'}`
+          : '当前地址：未配置';
+      }
+      if (!notifFormSeeded) {
+        notifFormSeeded = true;
+        const pSel = document.getElementById('notifProviderSelect');
+        if (pSel && cfg.provider) pSel.value = cfg.provider;
+        const eSel = document.getElementById('notifEnabledSelect');
+        if (eSel) eSel.value = cfg.enabled ? 'true' : 'false';
+      }
+    }
+
+    async function toggleScheduleJob(id) {
+      if (readOnlyMode) return;
+      await apiFetch(`/api/v1/schedules/${id}/toggle`, { method: 'POST' });
+      await refreshBalancesAndConfig(false);
+    }
+
+    async function runScheduleNow(id) {
+      if (readOnlyMode) return;
+      const st = document.getElementById('schedStatus');
+      st.textContent = '正在手动触发定时任务...';
+      const resp = await apiFetch(`/api/v1/schedules/${id}/run-now`, { method: 'POST' });
+      const data = await resp.json();
+      st.textContent = resp.ok ? `已触发任务图「${data.title}」` : `触发失败：${data.error || resp.status}`;
+      await refreshAll();
+      await refreshBalancesAndConfig(false);
+    }
+
+    async function deleteScheduleJob(id) {
+      if (readOnlyMode) return;
+      await apiFetch(`/api/v1/schedules/${id}`, { method: 'DELETE' });
+      await refreshBalancesAndConfig(false);
+    }
+
+    document.getElementById('toggleJoinCmdBtn').onclick = async () => {
+      const box = document.getElementById('joinCmdBox');
+      const open = box.style.display === 'none';
+      box.style.display = open ? 'block' : 'none';
+      if (open) {
+        try {
+          const info = await apiFetch('/api/v1/nodes/join-command').then(r => r.json());
+          window.__aimpJoinCmd = info.command;
+          document.getElementById('joinCmdPre').textContent =
+            `# 局域网通用节点（LAN IP: ${info.lan_ip}）\n${info.command}\n\n# WSL2 专用节点\n${info.wsl_command}\n\n# Docker 容器节点\n${info.docker_command}`;
+        } catch (err) {
+          document.getElementById('joinCmdPre').textContent = '获取失败: ' + err.message;
+        }
+      }
+    };
+
+    document.getElementById('copyJoinCmdBtn').onclick = () => {
+      if (window.__aimpJoinCmd) {
+        copyDrawerText('copyJoinCmdBtn', window.__aimpJoinCmd);
+      }
+    };
+
+    document.getElementById('probeModelsBtn').onclick = async () => {
+      const box = document.getElementById('opsModelProbeContainer');
+      const btn = document.getElementById('probeModelsBtn');
+      btn.disabled = true;
+      box.innerHTML = `<div class="empty">正在并发测速所有已配置模型端点...</div>`;
+      try {
+        const list = await apiFetch('/api/v1/config/models/probe', { method: 'POST' }).then(r => r.json());
+        box.innerHTML = `<table><thead><tr><th>档位</th><th>模型</th><th>连通性测速</th></tr></thead><tbody>` +
+          (list || []).map(p => `<tr>
+            <td class="mono"><strong>${esc(p.tier)}</strong></td>
+            <td class="mono">${esc(p.provider)} / ${esc(p.model)}</td>
+            <td><span class="pill ${p.ok ? 'ok' : 'bad'}">${p.ok ? 'OK' : 'FAIL'}</span> <span class="mono" style="font-size:11px;">${esc(p.detail)}</span></td>
+          </tr>`).join('') + `</tbody></table>`;
+      } catch (err) {
+        box.innerHTML = `<div class="empty">测速失败：${esc(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById('createSchedBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const st = document.getElementById('schedStatus');
+      const name = document.getElementById('schedNameInput').value.trim();
+      const goal = document.getElementById('schedGoalInput').value.trim();
+      const mins = Math.max(1, Number(document.getElementById('schedMinsInput').value || 60));
+      if (!name || !goal) { st.textContent = '请填写任务名称和目标描述。'; return; }
+      const resp = await apiFetch('/api/v1/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, goal, interval_secs: mins * 60, autonomy: 'full_auto', max_squads: 4, enabled: true })
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        document.getElementById('schedNameInput').value = '';
+        document.getElementById('schedGoalInput').value = '';
+        st.textContent = `已创建定时任务「${data.name}」（每 ${mins} 分钟触发）`;
+        await refreshBalancesAndConfig(false);
+      } else {
+        st.textContent = `创建失败：${data.error || resp.status}`;
+      }
+    };
+
+    document.getElementById('saveNotifBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const st = document.getElementById('notifStatus');
+      const resp = await apiFetch('/api/v1/notifications/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: document.getElementById('notifEnabledSelect').value === 'true',
+          provider: document.getElementById('notifProviderSelect').value,
+          webhook_url: document.getElementById('notifWebhookInput').value.trim() || undefined
+        })
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        document.getElementById('notifWebhookInput').value = '';
+        notifFormSeeded = false;
+        renderNotificationPanel(data);
+        st.textContent = `通知配置已生效（${data.enabled ? '已启用' : '已暂停'} · ${data.provider}）`;
+      } else {
+        st.textContent = `保存失败：${resp.status}`;
+      }
+    };
+
+    document.getElementById('testNotifBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const st = document.getElementById('notifStatus');
+      st.textContent = '正在发送测试通知...';
+      const resp = await apiFetch('/api/v1/notifications/test', { method: 'POST' });
+      const rep = await resp.json();
+      st.textContent = rep.ok ? `测试通知已送达：${rep.detail}` : `测试通知未送达：${rep.detail}`;
+    };
+
+    function openFollowUpPanel(graphId, graphTitle) {
+      if (readOnlyMode || !graphId) return;
+      followUpSourceGraphId = graphId;
+      document.getElementById('followUpHeading').textContent = `基于当前成果继续迭代`;
+      document.getElementById('followUpSourceTag').textContent = `基线：${graphTitle} (${String(graphId).slice(0, 8)})`;
+      document.getElementById('followUpStatus').textContent = '';
+      document.getElementById('goalBox').classList.remove('open');
+      document.getElementById('submitBox').classList.remove('open');
+      const box = document.getElementById('followUpBox');
+      box.classList.add('open');
+      box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      document.getElementById('followUpInput').focus();
+    }
+
+    document.getElementById('closeFollowUpBtn').onclick = () => {
+      document.getElementById('followUpBox').classList.remove('open');
+    };
+
+    document.getElementById('runFollowUpBtn').onclick = async () => {
+      if (readOnlyMode || !followUpSourceGraphId) return;
+      const instruction = document.getElementById('followUpInput').value.trim();
+      const st = document.getElementById('followUpStatus');
+      if (!instruction) {
+        st.textContent = '请先输入本轮迭代要修改或新增的内容。';
+        return;
+      }
+      const btn = document.getElementById('runFollowUpBtn');
+      btn.disabled = true;
+      st.textContent = '正在从对象存储拉取上一版干净产物并由 00 总控规划 v2 任务图...';
+      try {
+        const resp = await apiFetch(`/api/v1/graphs/${followUpSourceGraphId}/follow-up`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            instruction,
+            autonomy: document.getElementById('followUpAutonomy').value,
+            max_squads: Number(document.getElementById('followUpSquads').value || 4),
+            auto_dispatch: true
+          })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          st.textContent = `迭代启动失败：${data.error || resp.status}`;
+        } else {
+          st.textContent = `已创建「${data.title}」(${data.compiled_units} 个小组)，正在全自动推进！`;
+          document.getElementById('followUpInput').value = '';
+          selectedGraphId = data.graph_id;
+          await refreshAll();
+          setTimeout(() => document.getElementById('followUpBox').classList.remove('open'), 1500);
+        }
+      } catch (err) {
+        st.textContent = `请求异常：${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById('balanceChip').onclick = () => refreshBalancesAndConfig(true);
+    document.getElementById('refreshBalancesBtn').onclick = () => refreshBalancesAndConfig(true);
+
+    document.getElementById('applyHotStorageBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const st = document.getElementById('hotStorageStatus');
+      const btn = document.getElementById('applyHotStorageBtn');
+      btn.disabled = true;
+      st.textContent = '正在热切换对象存储并执行 PUT/GET/DELETE 探针校验...';
+      try {
+        const resp = await apiFetch('/api/v1/config/storage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            backend: document.getElementById('hotStorageBackend').value,
+            bucket: document.getElementById('hotStorageBucket').value.trim(),
+            prefix: document.getElementById('hotStoragePrefix').value.trim(),
+            local_dir: document.getElementById('hotStorageLocalDir').value.trim(),
+          })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          st.textContent = `热切换失败：${data.error || resp.status}`;
+        } else {
+          cachedRuntimeConfig = data.config;
+          hotConfigFormSeeded = false;
+          renderBalancesAndHotConfig();
+          st.textContent = data.probe.ok
+            ? `已切换至 ${data.probe.backend}（探针通过 ${data.probe.latency_ms}ms：${data.probe.detail}）`
+            : `已切换但探针告警：${data.probe.detail}`;
+          await refreshAll();
+        }
+      } catch (err) {
+        st.textContent = `请求异常：${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById('applyHotSupBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const st = document.getElementById('hotSupStatus');
+      const tier = document.getElementById('hotModelTierSelect').value;
+      const provider = document.getElementById('hotModelProviderSelect').value;
+      const model = document.getElementById('hotSupModelInput').value.trim();
+      const base_url = document.getElementById('hotModelBaseUrlInput').value.trim();
+      if (!model) { st.textContent = '请输入目标模型名称。'; return; }
+      try {
+        const resp = await apiFetch('/api/v1/config/models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tier,
+            provider,
+            model,
+            base_url: base_url || undefined
+          })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          st.textContent = `热同步失败：${data.error || resp.status}`;
+        } else {
+          cachedRuntimeConfig = data;
+          renderBalancesAndHotConfig();
+          st.textContent = `已热更新 [${tier}] -> ${provider} / ${model} 并实时广播至所有在线节点`;
+          await refreshAll();
+        }
+      } catch (err) {
+        st.textContent = `请求异常：${err.message}`;
+      }
+    };
+
+    document.getElementById('runDoctorBtn').onclick = async () => {
+      const box = document.getElementById('opsDoctorContainer');
+      const btn = document.getElementById('runDoctorBtn');
+      btn.disabled = true;
+      box.innerHTML = `<div class="empty">正在执行全链路 Doctor 体检（余额 + OSS 读写探针 + 集群节点 + SHA-256 审计链）...</div>`;
+      try {
+        const resp = await apiFetch('/api/v1/doctor');
+        const rep = await resp.json();
+        const rows = (rep.checks || []).map(c => {
+          const cls = c.status === 'pass' ? 'ok' : (c.status === 'warn' ? 'pending' : 'bad');
+          return `<tr>
+            <td><span class="pill ${cls}">${esc(String(c.status).toUpperCase())}</span></td>
+            <td class="mono"><strong>${esc(c.name)}</strong></td>
+            <td class="mono" style="font-size:11px;color:var(--text-2);">${esc(c.detail)}${c.latency_ms != null ? ` (${c.latency_ms}ms)` : ''}</td>
+          </tr>`;
+        }).join('');
+        box.innerHTML = `<table><thead><tr><th>结论</th><th>检查项</th><th>诊断详情</th></tr></thead><tbody>${rows}</tbody></table>`;
+        if (Array.isArray(rep.balances)) {
+          cachedBalances = rep.balances;
+          renderBalancesAndHotConfig();
+        }
+      } catch (err) {
+        box.innerHTML = `<div class="empty">体检请求失败：${esc(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    function jumpToGraph(gid) {
+      if (!gid) return;
+      selectedGraphId = gid;
+      const sel = document.getElementById('graphSelector');
+      if (sel) sel.value = gid;
+      if (lastData) renderStudioView(lastData);
+    }
+
+    async function archiveCurrentGraph(gid) {
+      if (readOnlyMode || !gid) return;
+      const resp = await apiFetch(`/api/v1/graphs/${gid}/archive`, { method: 'POST' });
+      if (resp.ok) {
+        selectedGraphId = 'latest';
+        await refreshAll();
+      }
+    }
+
+    document.getElementById('testStorageBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const resp = await apiFetch('/api/v1/storage/test', { method: 'POST' });
+      const rep = await resp.json();
+      gcFlashText = rep.ok
+        ? `<strong style="color:var(--green)">${esc(t('storageProbeOk')(rep.latency_ms, rep.backend))}</strong><span>${esc(rep.detail)}</span>`
+        : `<strong style="color:var(--red)">${esc(t('storageProbeFail')(rep.detail))}</strong><span>${esc(rep.backend)}</span>`;
+      gcFlashUntil = Date.now() + 7000;
+      await refreshAll();
+    };
+
+    document.getElementById('migrateDbBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const resp = await apiFetch('/api/v1/storage/migrate-db', { method: 'POST' });
+      if (resp.ok) {
+        const rep = await resp.json();
+        fullOutputCache.clear();
+        gcFlashText = `<strong>${esc(t('migrateDoneMsg')(rep.migrated_processes, fmtBytes(rep.db_size_before_bytes), fmtBytes(rep.db_size_after_bytes)))}</strong><span>${esc(rep.storage_backend)}</span>`;
+        gcFlashUntil = Date.now() + 7000;
+        await refreshAll();
+      }
+    };
+
+    document.getElementById('runGcBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const resp = await apiFetch('/api/v1/gc/run', { method: 'POST' });
+      if (resp.ok) {
+        const rep = await resp.json();
+        gcFlashText = `<strong>${esc(t('gcDoneMsg')(rep.reclaimed_supervisors, rep.archived_graphs))}</strong><span>active supervisors: ${rep.active_supervisors}</span>`;
+        gcFlashUntil = Date.now() + 5000;
+        await refreshAll();
+      }
+    };
+
+    function switchView(view) {
+      currentView = view;
+      localStorage.setItem('aimp_view', currentView);
+      applyView();
+    }
+
+    const TEMPLATES = {
+      shell: {
+        title: 'parallel-shell-lock-dag',
+        tasks: [
+          {
+            id: 'plan',
+            description: 'Inspect environment and prepare workspace',
+            model_tier: 'strong',
+            runtime_kind: 'host_process',
+            command: 'echo step1_plan_ready'
+          },
+          {
+            id: 'worker_a',
+            description: 'Parallel branch A with exclusive path lock',
+            depends_on: ['plan'],
+            model_tier: 'weak',
+            runtime_kind: 'host_process',
+            command: 'echo worker_a_ok',
+            lock_paths: ['src/module_a.rs']
+          },
+          {
+            id: 'worker_b',
+            description: 'Parallel branch B with exclusive path lock',
+            depends_on: ['plan'],
+            model_tier: 'weak',
+            runtime_kind: 'host_process',
+            command: 'echo worker_b_ok',
+            lock_paths: ['src/module_b.rs']
+          }
+        ]
+      },
+      llm: {
+        title: 'strong-weak-llm-collab',
+        tasks: [
+          {
+            id: 'architect',
+            description: 'Strong model designs Rust trait interface',
+            model_tier: 'strong',
+            allow_escalation: false,
+            runtime_kind: 'host_process',
+            system_prompt: 'You are a principal Rust systems architect. Be concise.',
+            prompt: 'Design a minimal 15-line Rust trait for distributed task scheduling.'
+          },
+          {
+            id: 'implement_unit',
+            description: 'Weak model writes unit test with automatic escalation on failure',
+            depends_on: ['architect'],
+            model_tier: 'weak',
+            allow_escalation: true,
+            runtime_kind: 'host_process',
+            system_prompt: 'You are a fast Rust coding worker.',
+            prompt: 'Write a concise Rust unit test verifying topological DAG ordering.'
+          }
+        ]
+      },
+      cli: {
+        title: 'supervised-cli-agent',
+        tasks: [
+          {
+            id: 'cli_worker',
+            description: 'Run external Coding Agent CLI under autonomous Supervisor approval gate',
+            model_tier: 'weak',
+            allow_escalation: true,
+            runtime_kind: 'host_process',
+            cli_program: 'codex',
+            cli_args: ['--approval-mode', 'suggest'],
+            prompt: 'Inspect Cargo.toml and summarize workspace crates.',
+            lock_paths: ['Cargo.toml']
+          }
+        ]
+      },
+      coding: {
+        title: 'autonomous-coding-worktree',
+        tasks: [
+          {
+            id: 'code_feature',
+            description: 'Read workspace, write verified Rust code, and merge via Supervisor gate',
+            model_tier: 'weak',
+            allow_escalation: true,
+            runtime_kind: 'host_process',
+            coding_agent: true,
+            max_turns: 12,
+            system_prompt: 'You are a careful Rust engineer. Keep files concise and tested.',
+            prompt: 'Inspect files in the worktree, create hello_aimp.rs with a pub fn version() -> &\'static str function, verify with an echo check command, then call finish.',
+            worktree_repo: 'C:/path/to/your/git/repo',
+            worktree_base_branch: 'main',
+            lock_paths: ['hello_aimp.rs']
+          }
+        ]
+      }
+    };
+
+    // Event bindings
+    document.getElementById('tabStudioBtn').onclick = () => switchView('studio');
+    document.getElementById('tabAssetsBtn').onclick = () => switchView('assets');
+    document.getElementById('tabOpsBtn').onclick = () => switchView('ops');
+    document.getElementById('graphSelector').onchange = (e) => {
+      selectedGraphId = e.target.value;
+      if (lastData) renderStudioView(lastData);
+    };
+    let rbacForcedReadOnly = false;
+    document.getElementById('readOnlyBtn').onclick = () => {
+      if (rbacForcedReadOnly) return;
+      readOnlyMode = !readOnlyMode;
+      localStorage.setItem('aimp_readonly', readOnlyMode ? '1' : '0');
+      applyReadOnly();
+    };
+
+    // ---- Phase 13: RBAC Whoami, Asset Library Diff & Container Isolation Benchmark ----
+    let cachedAssets = [];
+    let diffLeftId = null;
+    let diffRightId = null;
+    let lastDiffData = null;
+    let diffViewMode = 'code'; // 'code' | 'preview'
+
+    async function syncAuthRole() {
+      try {
+        const resp = await apiFetch('/api/v1/auth/whoami');
+        if (!resp.ok) return;
+        const info = await resp.json();
+        const chip = document.getElementById('rbacRoleChip');
+        const dot = document.getElementById('rbacRoleDot');
+        const txt = document.getElementById('rbacRoleText');
+        if (chip) {
+          chip.style.display = 'inline-flex';
+          const isRo = info.role === 'read_only' || info.can_write === false;
+          rbacForcedReadOnly = isRo;
+          dot.className = `dot ${isRo ? 'amber' : 'blue'}`;
+          txt.textContent = info.auth_mode === 'rbac'
+            ? (isRo ? '观察者 (只读)' : 'RBAC 管理员')
+            : '开放模式 · 管理员';
+          if (isRo && !readOnlyMode) {
+            readOnlyMode = true;
+            applyReadOnly();
+          }
+          document.getElementById('readOnlyBtn').disabled = isRo;
+        }
+      } catch (_) {}
+    }
+
+    async function loadAssetsCatalog() {
+      const box = document.getElementById('assetsTableContainer');
+      const q = (document.getElementById('assetSearchInput')?.value || '').trim();
+      const onlyHtml = !!document.getElementById('assetOnlyHtmlChk')?.checked;
+      try {
+        const params = new URLSearchParams();
+        if (q) params.set('q', q);
+        if (onlyHtml) params.set('has_html', 'true');
+        params.set('limit', '80');
+        const list = await apiFetch(`/api/v1/assets?${params.toString()}`).then(r => r.json());
+        cachedAssets = Array.isArray(list) ? list : [];
+        if (!cachedAssets.length) {
+          box.innerHTML = `<div class="empty">当前筛选条件下暂无已归档或已落盘的历史成品。</div>`;
+          return;
+        }
+        box.innerHTML = `<table><thead><tr><th>项目家族 / 版本</th><th>小组任务</th><th>存储 URI & 体积</th><th>更新时间</th><th>对比选择</th></tr></thead><tbody>` +
+          cachedAssets.map(a => {
+            const isL = diffLeftId === a.process_id;
+            const isR = diffRightId === a.process_id;
+            return `<tr>
+              <td><strong>${esc(a.version_family)}</strong> <span class="pill ${a.version_tag === 'v1' ? 'neutral' : 'ok'}">${esc(a.version_tag)}</span>${a.has_html ? ' <span class="pill tier">HTML</span>' : ''}<br/><span style="font-size:11px;color:var(--muted);">${esc(a.preview.slice(0, 72))}</span></td>
+              <td class="mono"><strong>${esc(a.task_id)}</strong><br/><span style="font-size:11px;color:var(--muted);">${esc(a.task_name)}</span></td>
+              <td class="mono" style="font-size:11px;">${esc(a.artifact_uri || 'inline')}${a.output_bytes ? `<br/><span style="color:var(--muted);">${fmtBytes(a.output_bytes)}</span>` : ''}</td>
+              <td class="mono" style="font-size:11px;color:var(--muted);">${esc(fmtTime(a.updated_at))}</td>
+              <td style="white-space:nowrap;">
+                <button class="${isL ? 'primary' : ''}" onclick="selectDiffSide('left','${esc(a.process_id)}')">${isL ? '✓ 左栏 v1' : '设左栏 v1'}</button>
+                <button class="${isR ? 'soft-accent' : ''}" onclick="selectDiffSide('right','${esc(a.process_id)}')">${isR ? '✓ 右栏 v2' : '设右栏 v2'}</button>
+              </td>
+            </tr>`;
+          }).join('') + `</tbody></table>`;
+        updateDiffPairLabel();
+      } catch (err) {
+        box.innerHTML = `<div class="empty">加载资产库失败：${esc(err.message)}</div>`;
+      }
+    }
+
+    function updateDiffPairLabel() {
+      const el = document.getElementById('diffPairSummary');
+      if (!el) return;
+      const l = cachedAssets.find(a => a.process_id === diffLeftId);
+      const r = cachedAssets.find(a => a.process_id === diffRightId);
+      if (!l && !r) {
+        el.textContent = '请在上方资产列表中选择左栏（v1）与右栏（v2）';
+      } else {
+        el.textContent = `左栏: ${l ? `${l.graph_title} / ${l.task_id}` : '未选'}   vs   右栏: ${r ? `${r.graph_title} / ${r.task_id}` : '未选'}`;
+      }
+    }
+
+    function selectDiffSide(side, pid) {
+      if (side === 'left') diffLeftId = pid;
+      else diffRightId = pid;
+      loadAssetsCatalog();
+    }
+
+    function renderDiffView() {
+      const out = document.getElementById('assetDiffOutput');
+      const bar = document.getElementById('diffStatsBar');
+      if (!lastDiffData) return;
+      const { left, right, stats, diff_lines, left_text, right_text, left_html, right_html } = lastDiffData;
+      const deltaBytes = stats.right_bytes - stats.left_bytes;
+      const sign = deltaBytes >= 0 ? '+' : '';
+      bar.innerHTML = `<span class="pill ok">+${stats.added_lines} 新增行</span> <span class="pill bad">-${stats.removed_lines} 删除行</span> <span class="pill neutral">${stats.unchanged_lines} 未变行</span> <span class="mono" style="margin-left:8px;color:var(--muted);">体积：${fmtBytes(stats.left_bytes)} → ${fmtBytes(stats.right_bytes)} (${sign}${deltaBytes} B)${stats.truncated ? ' · 展示前 1500 行' : ''}</span>`;
+
+      if (diffViewMode === 'preview') {
+        const leftPane = left_html
+          ? `<div class="html-preview-wrap"><iframe class="html-preview-frame" sandbox="allow-scripts" srcdoc="${esc(left_html)}"></iframe></div>`
+          : `<div class="md-render" style="max-height:480px;overflow-y:auto;">${renderMarkdownSafe(left_text)}</div>`;
+        const rightPane = right_html
+          ? `<div class="html-preview-wrap"><iframe class="html-preview-frame" sandbox="allow-scripts" srcdoc="${esc(right_html)}"></iframe></div>`
+          : `<div class="md-render" style="max-height:480px;overflow-y:auto;">${renderMarkdownSafe(right_text)}</div>`;
+        out.innerHTML = `<div class="side-by-side-grid">
+          <div><div style="font-size:12px;font-weight:700;margin-bottom:6px;">左栏 (v1)：${esc(left.graph_title)} · ${esc(left.task_id)}</div>${leftPane}</div>
+          <div><div style="font-size:12px;font-weight:700;margin-bottom:6px;">右栏 (v2)：${esc(right.graph_title)} · ${esc(right.task_id)}</div>${rightPane}</div>
+        </div>`;
+      } else {
+        out.innerHTML = `<div class="diff-box">` + diff_lines.map(d => {
+          const sym = d.kind === 'added' ? '+' : (d.kind === 'removed' ? '-' : ' ');
+          return `<div class="diff-row ${esc(d.kind)}"><span class="diff-ln">${d.left_line ?? ''}</span><span class="diff-ln">${d.right_line ?? ''}</span><span class="diff-sign">${sym}</span><span>${esc(d.text)}</span></div>`;
+        }).join('') + `</div>`;
+      }
+    }
+
+    async function runAssetDiffNow() {
+      const out = document.getElementById('assetDiffOutput');
+      if (!diffLeftId || !diffRightId) {
+        out.innerHTML = `<div class="empty">请先在上方资产库分别选择「左栏 v1」和「右栏 v2」，或点击「自动配对最新两版」。</div>`;
+        return;
+      }
+      out.innerHTML = `<div class="empty">正在从对象存储（Silo OSS / Local）拉取两版完整成品并计算行级 Diff...</div>`;
+      try {
+        const resp = await apiFetch('/api/v1/assets/diff', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ left_process_id: diffLeftId, right_process_id: diffRightId })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          out.innerHTML = `<div class="empty">对比失败：${esc(data.error || resp.status)}</div>`;
+          return;
+        }
+        lastDiffData = data;
+        renderDiffView();
+      } catch (err) {
+        out.innerHTML = `<div class="empty">请求异常：${esc(err.message)}</div>`;
+      }
+    }
+
+    document.getElementById('refreshAssetsBtn').onclick = loadAssetsCatalog;
+    document.getElementById('assetSearchInput').oninput = () => loadAssetsCatalog();
+    document.getElementById('assetOnlyHtmlChk').onchange = () => loadAssetsCatalog();
+    document.getElementById('runAssetDiffBtn').onclick = runAssetDiffNow;
+    document.getElementById('diffModeCodeBtn').onclick = () => {
+      diffViewMode = 'code';
+      document.getElementById('diffModeCodeBtn').classList.add('active');
+      document.getElementById('diffModePreviewBtn').classList.remove('active');
+      renderDiffView();
+    };
+    document.getElementById('diffModePreviewBtn').onclick = () => {
+      diffViewMode = 'preview';
+      document.getElementById('diffModePreviewBtn').classList.add('active');
+      document.getElementById('diffModeCodeBtn').classList.remove('active');
+      renderDiffView();
+    };
+    document.getElementById('autoPairDiffBtn').onclick = async () => {
+      if (!cachedAssets.length) await loadAssetsCatalog();
+      if (cachedAssets.length < 2) return;
+      // Prefer two distinct versions of the same version_family, else pick top 2 assets.
+      const byFamily = new Map();
+      for (const a of cachedAssets) {
+        if (!byFamily.has(a.version_family)) byFamily.set(a.version_family, []);
+        byFamily.get(a.version_family).push(a);
+      }
+      let pair = null;
+      for (const list of byFamily.values()) {
+        if (list.length >= 2) {
+          pair = [list[1], list[0]]; // older -> left (v1), newer -> right (v2)
+          break;
+        }
+      }
+      if (!pair) pair = [cachedAssets[1], cachedAssets[0]];
+      diffLeftId = pair[0].process_id;
+      diffRightId = pair[1].process_id;
+      await loadAssetsCatalog();
+      await runAssetDiffNow();
+    };
+
+    document.getElementById('runBenchBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const box = document.getElementById('benchResultContainer');
+      const btn = document.getElementById('runBenchBtn');
+      const runtime = document.getElementById('benchRuntimeSelect').value;
+      const concurrency = Math.max(1, Number(document.getElementById('benchConcInput').value || 4));
+      const iterations = Math.max(1, Number(document.getElementById('benchIterInput').value || 6));
+      const mem = Number(document.getElementById('benchMemInput').value || 0);
+      const target = document.getElementById('benchTargetInput').value.trim();
+      btn.disabled = true;
+      box.innerHTML = `<div class="empty">正在执行 ${esc(runtime)} 隔离压测（并发=${concurrency}，迭代=${iterations}）...</div>`;
+      try {
+        const body = {
+          runtime,
+          concurrency,
+          iterations,
+          memory_limit_mb: mem > 0 ? mem : undefined,
+          distro: runtime === 'wsl' && target ? target : undefined,
+          image: runtime === 'docker' && target ? target : undefined,
+        };
+        const resp = await apiFetch('/api/v1/bench/runtime', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const rep = await resp.json();
+        if (!resp.ok) {
+          box.innerHTML = `<div class="empty">压测被拒绝或失败：${esc(rep.error || resp.status)}</div>`;
+          return;
+        }
+        const rows = (rep.samples || []).map(s => `<tr>
+          <td class="mono">#${String(s.worker_index).padStart(2, '0')}</td>
+          <td><span class="pill ${s.ok ? 'ok' : 'bad'}">${s.ok ? 'PASS' : 'FAIL'}</span></td>
+          <td class="mono">${s.latency_ms}ms</td>
+          <td><span class="pill ${s.isolated_marker_ok ? 'ok' : 'bad'}">${s.isolated_marker_ok ? '隔离通过' : '未通过'}</span></td>
+          <td class="mono" style="font-size:11px;color:var(--text-2);">${esc(s.output_snippet)}</td>
+        </tr>`).join('');
+        box.innerHTML = `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
+            <span class="pill ${rep.ok ? 'ok' : 'bad'}">${rep.ok ? 'PASS' : 'PARTIAL/FAIL'}</span>
+            <strong>${esc(rep.summary)}</strong>
+            <span class="mono" style="font-size:11px;color:var(--muted);">min=${rep.min_latency_ms}ms · avg=${rep.avg_latency_ms}ms · p95=${rep.p95_latency_ms}ms · max=${rep.max_latency_ms}ms · ${Number(rep.throughput_ops_sec).toFixed(1)} ops/s</span>
+          </div>
+          <table><thead><tr><th>Worker</th><th>状态</th><th>耗时</th><th>环境隔离</th><th>输出回执</th></tr></thead><tbody>${rows}</tbody></table>
+        `;
+      } catch (err) {
+        box.innerHTML = `<div class="empty">压测请求异常：${esc(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    document.getElementById('themeToggleBtn').onclick = () => {
+      currentTheme = currentTheme === 'light' ? 'dark' : 'light';
+      localStorage.setItem('aimp_theme', currentTheme);
+      applyTheme();
+    };
+    document.getElementById('langToggleBtn').onclick = () => {
+      currentLang = currentLang === 'zh-CN' ? 'en' : 'zh-CN';
+      localStorage.setItem('aimp_lang', currentLang);
+      applyStaticI18n();
+    };
+    document.getElementById('togglePollBtn').onclick = () => {
+      polling = !polling;
+      applyPollIcon();
+    };
+    document.getElementById('refreshBtn').onclick = refreshAll;
+    document.getElementById('openSupAuditBtn').onclick = openSupervisorDrawer;
+    document.getElementById('drawerBackdrop').onclick = closeDrawer;
+    document.getElementById('closeDrawerBtn').onclick = closeDrawer;
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
+
+    const GOAL_PRESETS = {
+      game: {
+        title: '未白镇迷你像素 RPG 样段',
+        goal: '设计并制作一个「未白镇」复古像素风可交互迷你 RPG 小镇样段：请自动拆分为主策划世界观、地图与场景设计、NPC 剧情对话以及终局整合小组，并在最终汇总交付一个可直接打开游玩的单文件 HTML 小镇交互原型（Canvas 像素小镇、方向键/WASD 移动、按空格与 3 名 NPC 对话，界面美观清晰）。'
+      },
+      report: {
+        title: '2026 多智能体操作系统白皮书',
+        goal: '调研并撰写《2026 多智能体操作系统与强弱模型协同架构白皮书》：请自动拆分为总体架构组、行业落地案例对比组、安全审计与成本治理组、以及终局主笔小组，输出结构完整的中文 Markdown 深度报告与选型对比表格。'
+      },
+      eng: {
+        title: '高并发 Rust 任务调度引擎设计',
+        goal: '设计一个面向分布式集群的高并发 Rust 任务调度引擎：请自动拆分为核心 Trait 架构组、防死锁 TTL 资源锁组、故障迁移与单元测试组以及终局技术评审汇总，输出完整技术文档与可参考 Rust 代码。'
+      }
+    };
+
+    function toggleGoalPanel() {
+      if (readOnlyMode) return;
+      document.getElementById('submitBox').classList.remove('open');
+      document.getElementById('goalBox').classList.toggle('open');
+    }
+    function toggleSubmitPanel() {
+      if (readOnlyMode) return;
+      document.getElementById('goalBox').classList.remove('open');
+      document.getElementById('submitBox').classList.toggle('open');
+    }
+    document.getElementById('studioSubmitBtn').onclick = toggleGoalPanel;
+    document.getElementById('opsSubmitBtn').onclick = toggleSubmitPanel;
+    document.getElementById('closeGoalBtn').onclick = () => document.getElementById('goalBox').classList.remove('open');
+    document.getElementById('switchToJsonBtn').onclick = () => {
+      document.getElementById('goalBox').classList.remove('open');
+      document.getElementById('submitBox').classList.add('open');
+    };
+    document.getElementById('closeSubmitBtn').onclick = () => document.getElementById('submitBox').classList.remove('open');
+
+    document.getElementById('goalPresetGameBtn').onclick = () => {
+      document.getElementById('goalTitleInput').value = GOAL_PRESETS.game.title;
+      document.getElementById('goalInput').value = GOAL_PRESETS.game.goal;
+    };
+    document.getElementById('goalPresetReportBtn').onclick = () => {
+      document.getElementById('goalTitleInput').value = GOAL_PRESETS.report.title;
+      document.getElementById('goalInput').value = GOAL_PRESETS.report.goal;
+    };
+    document.getElementById('goalPresetEngBtn').onclick = () => {
+      document.getElementById('goalTitleInput').value = GOAL_PRESETS.eng.title;
+      document.getElementById('goalInput').value = GOAL_PRESETS.eng.goal;
+    };
+
+    document.getElementById('runGoalBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const goal = document.getElementById('goalInput').value.trim();
+      const title = document.getElementById('goalTitleInput').value.trim();
+      const workspace_dir = document.getElementById('goalWorkspaceInput').value.trim();
+      const autonomy = document.getElementById('goalAutonomySelect').value;
+      const max_squads = parseInt(document.getElementById('goalSquadsSelect').value, 10) || 4;
+      const status = document.getElementById('goalStatus');
+      const btn = document.getElementById('runGoalBtn');
+      if (!goal) {
+        status.style.color = 'var(--red)';
+        status.textContent = t('goalEmptyErr');
+        return;
+      }
+      const scale = document.getElementById('goalScaleSelect').value;
+      btn.disabled = true;
+      btn.textContent = t('btnPlanningGoal');
+      status.style.color = 'var(--muted)';
+      status.textContent = t('btnPlanningGoal');
+      try {
+        if (scale === 'milestone') {
+          const resp = await apiFetch('/api/v1/milestones/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              goal,
+              title: title || null,
+              workspace_dir: workspace_dir || null,
+              autonomy,
+              milestones_count: 3,
+              squads_per_milestone: max_squads
+            })
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || resp.statusText);
+          status.style.color = 'var(--green)';
+          status.textContent = t('milestoneStartedMsg')(data.title, data.stages.length);
+          if (data.stages?.[0]?.graph_id) selectedGraphId = data.stages[0].graph_id;
+          await refreshAll();
+        } else {
+          const resp = await apiFetch('/api/v1/goals/plan-and-run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              goal,
+              title: title || null,
+              workspace_dir: workspace_dir || null,
+              autonomy,
+              max_squads,
+              auto_dispatch: true
+            })
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || resp.statusText);
+          status.style.color = 'var(--green)';
+          status.textContent = t('goalPlannedMsg')(data.title, data.compiled_units, data.planner_mode);
+          selectedGraphId = data.graph_id;
+          await refreshAll();
+        }
+      } catch (err) {
+        status.style.color = 'var(--red)';
+        status.textContent = `${t('errorPrefix')}${err.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = t('btnRunGoal');
+      }
+    };
+
+    document.getElementById('tplShellBtn').onclick = () => {
+      document.getElementById('swarmPayload').value = JSON.stringify(TEMPLATES.shell, null, 2);
+    };
+    document.getElementById('tplLlmBtn').onclick = () => {
+      document.getElementById('swarmPayload').value = JSON.stringify(TEMPLATES.llm, null, 2);
+    };
+    document.getElementById('tplCodeBtn').onclick = () => {
+      document.getElementById('swarmPayload').value = JSON.stringify(TEMPLATES.coding, null, 2);
+    };
+    document.getElementById('tplCliBtn').onclick = () => {
+      document.getElementById('swarmPayload').value = JSON.stringify(TEMPLATES.cli, null, 2);
+    };
+    document.getElementById('auditFilter').oninput = renderAudit;
+    document.getElementById('clearLogsBtn').onclick = () => {
+      document.getElementById('logStream').innerHTML = `<div class="empty">${esc(t('logsCleared'))}</div>`;
+    };
+    document.getElementById('saveTokenBtn').onclick = async () => {
+      const val = document.getElementById('tokenInput').value.trim();
+      if (val) sessionStorage.setItem('aimp_token', val);
+      connectLogStream();
+      await syncAuthRole();
+      await refreshAll();
+    };
+    document.getElementById('sendSwarmBtn').onclick = async () => {
+      if (readOnlyMode) return;
+      const status = document.getElementById('submitStatus');
+      try {
+        const payload = JSON.parse(document.getElementById('swarmPayload').value);
+        const resp = await apiFetch('/api/v1/swarm/compile-submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || resp.statusText);
+        status.style.color = 'var(--green)';
+        status.textContent = t('submittedMsg')(data.graph_id, data.compiled_units);
+        selectedGraphId = data.graph_id;
+        await refreshAll();
+      } catch (err) {
+        status.style.color = 'var(--red)';
+        status.textContent = `${t('errorPrefix')}${err.message}`;
+      }
+    };
+
+    // Init
+    applyTheme();
+    applyView();
+    applyReadOnly();
+    applyPollIcon();
+    applyStaticI18n();
+    syncAuthRole();
+    refreshAll();
+    connectLogStream();
+    setInterval(() => { if (polling) refreshAll(); }, 2000);
+  </script>
+</body>
+</html>

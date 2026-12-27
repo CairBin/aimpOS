@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aimp-proto",
+    "crates/aimp-runtime",
+    "crates/aimp-workspace",
+    "crates/aimp-model",
+    "crates/aimp-supervisor",
+    "crates/aimp-kernel",
+    "crates/aimp-node",
+    "crates/aimp-mcp",
+    "crates/aimp-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["AIMP Contributors"]
+repository = "https://github.com/local/all_in_my_power"
+
+[workspace.dependencies]
+aimp-proto = { path = "crates/aimp-proto" }
+aimp-runtime = { path = "crates/aimp-runtime" }
+aimp-workspace = { path = "crates/aimp-workspace" }
+aimp-model = { path = "crates/aimp-model" }
+aimp-supervisor = { path = "crates/aimp-supervisor" }
+aimp-kernel = { path = "crates/aimp-kernel" }
+aimp-node = { path = "crates/aimp-node" }
+aimp-mcp = { path = "crates/aimp-mcp" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["ws", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+portable-pty = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }

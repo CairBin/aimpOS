@@ -1,0 +1,339 @@
+use aimp_proto::{NodeInfo, ProcessId, ProcessRecord, TaskGraph, TaskUnit};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageRecord {
+    pub timestamp: DateTime<Utc>,
+    pub graph_id: Option<Uuid>,
+    pub task_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub tier: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub latency_ms: u64,
+    pub estimated_cost_usd: f64,
+}
+
+pub struct PersistedSnapshot {
+    pub graphs: HashMap<Uuid, TaskGraph>,
+    pub processes: HashMap<ProcessId, ProcessRecord>,
+    pub task_units: HashMap<ProcessId, TaskUnit>,
+    pub nodes_history: Vec<NodeInfo>,
+    pub usage_records: Vec<UsageRecord>,
+}
+
+/// WAL-backed SQLite persistence layer for the AIMP Kernel OS state machine & cost ledger.
+#[derive(Clone)]
+pub struct SqliteStateStore {
+    path_label: String,
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteStateStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path_buf: PathBuf = path.as_ref().to_path_buf();
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(&path_buf)?;
+        Self::init_schema(&conn)?;
+        Ok(Self {
+            path_label: path_buf.display().to_string(),
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_schema(&conn)?;
+        Ok(Self {
+            path_label: ":memory:".to_string(),
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn path_label(&self) -> &str {
+        &self.path_label
+    }
+
+    /// Returns total on-disk bytes of the SQLite database (+ WAL sidecar if present), or 0 for in-memory.
+    pub fn db_file_size_bytes(&self) -> u64 {
+        if self.path_label.contains("memory") {
+            return 0;
+        }
+        let main_sz = std::fs::metadata(&self.path_label)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let wal_sz = std::fs::metadata(format!("{}-wal", self.path_label))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        main_sz + wal_sz
+    }
+
+    /// Checkpoints WAL and runs SQLite VACUUM to physically reclaim disk pages after offloading outputs.
+    pub fn vacuum(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+
+    fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS graphs (
+                graph_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS processes (
+                process_id TEXT PRIMARY KEY,
+                graph_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                record_json TEXT NOT NULL,
+                task_unit_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_processes_graph ON processes(graph_id);
+
+            CREATE TABLE IF NOT EXISTS nodes_history (
+                node_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                info_json TEXT NOT NULL,
+                last_seen TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                graph_id TEXT,
+                task_id TEXT,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                estimated_cost_usd REAL NOT NULL
+            );
+
+            INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2');
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn save_graph(&self, graph: &TaskGraph) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(graph)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO graphs (graph_id, title, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                graph.graph_id.to_string(),
+                graph.title,
+                payload,
+                graph.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_process(
+        &self,
+        record: &ProcessRecord,
+        unit: &TaskUnit,
+    ) -> Result<(), StoreError> {
+        let record_json = serde_json::to_string(record)?;
+        let unit_json = serde_json::to_string(unit)?;
+        let state = format!("{:?}", record.state);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO processes
+             (process_id, graph_id, task_id, state, attempt, record_json, task_unit_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.process_id.to_string(),
+                record.graph_id.to_string(),
+                record.task_id,
+                state,
+                record.attempt,
+                record_json,
+                unit_json,
+                record.updated_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_process_record(&self, record: &ProcessRecord) -> Result<(), StoreError> {
+        let record_json = serde_json::to_string(record)?;
+        let state = format!("{:?}", record.state);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE processes
+             SET state = ?2, attempt = ?3, record_json = ?4, updated_at = ?5
+             WHERE process_id = ?1",
+            params![
+                record.process_id.to_string(),
+                state,
+                record.attempt,
+                record_json,
+                record.updated_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_node_snapshot(&self, info: &NodeInfo) -> Result<(), StoreError> {
+        let info_json = serde_json::to_string(info)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO nodes_history (node_id, name, info_json, last_seen)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                info.node_id,
+                info.name,
+                info_json,
+                info.last_heartbeat.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_usage(&self, rec: &UsageRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO usage_ledger
+             (timestamp, graph_id, task_id, provider, model, tier, prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rec.timestamp.to_rfc3339(),
+                rec.graph_id.map(|u| u.to_string()),
+                rec.task_id,
+                rec.provider,
+                rec.model,
+                rec.tier,
+                rec.prompt_tokens as i64,
+                rec.completion_tokens as i64,
+                rec.latency_ms as i64,
+                rec.estimated_cost_usd
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_all(&self) -> Result<PersistedSnapshot, StoreError> {
+        let conn = self.conn.lock().unwrap();
+
+        let mut graphs = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT payload_json FROM graphs")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let g: TaskGraph = serde_json::from_str(&raw)?;
+                graphs.insert(g.graph_id, g);
+            }
+        }
+
+        let mut processes = HashMap::new();
+        let mut task_units = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT record_json, task_unit_json FROM processes")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rec_raw, unit_raw) = row?;
+                let rec: ProcessRecord = serde_json::from_str(&rec_raw)?;
+                let unit: TaskUnit = serde_json::from_str(&unit_raw)?;
+                let pid = rec.process_id;
+                processes.insert(pid, rec);
+                task_units.insert(pid, unit);
+            }
+        }
+
+        let mut nodes_history = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT info_json FROM nodes_history")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let info: NodeInfo = serde_json::from_str(&raw)?;
+                nodes_history.push(info);
+            }
+        }
+
+        let mut usage_records = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT timestamp, graph_id, task_id, provider, model, tier, prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd
+                 FROM usage_ledger ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let ts_str: String = row.get(0)?;
+                let gid_str: Option<String> = row.get(1)?;
+                let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let graph_id = gid_str.and_then(|s| Uuid::parse_str(&s).ok());
+                Ok(UsageRecord {
+                    timestamp,
+                    graph_id,
+                    task_id: row.get(2)?,
+                    provider: row.get(3)?,
+                    model: row.get(4)?,
+                    tier: row.get(5)?,
+                    prompt_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                    completion_tokens: row.get::<_, i64>(7)?.max(0) as u64,
+                    latency_ms: row.get::<_, i64>(8)?.max(0) as u64,
+                    estimated_cost_usd: row.get(9)?,
+                })
+            })?;
+            for row in rows {
+                usage_records.push(row?);
+            }
+        }
+
+        Ok(PersistedSnapshot {
+            graphs,
+            processes,
+            task_units,
+            nodes_history,
+            usage_records,
+        })
+    }
+}

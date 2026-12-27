@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AIMP Cluster Monitor</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #f7f8fa);
+    --bg-card: var(--color-background-secondary, #ffffff);
+    --bg-sub: var(--color-background-tertiary, #f1f5f9);
+    --text: var(--color-text-primary, #0f172a);
+    --text-muted: var(--color-text-secondary, #475569);
+    --text-dim: var(--color-text-tertiary, #64748b);
+    --border: var(--color-border-primary, rgba(15, 23, 42, 0.1));
+    --ok: var(--color-text-success, #059669);
+    --warn: var(--color-text-warning, #d97706);
+    --err: var(--color-text-danger, #dc2626);
+    --accent: #2563eb;
+    --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
+  }
+  [data-theme="dark"] {
+    --bg: var(--color-background-primary, #0f172a);
+    --bg-card: var(--color-background-secondary, #1e293b);
+    --bg-sub: var(--color-background-tertiary, #0b1220);
+    --text: var(--color-text-primary, #f1f5f9);
+    --text-muted: var(--color-text-secondary, #cbd5e1);
+    --text-dim: var(--color-text-tertiary, #94a3b8);
+    --border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
+    --accent: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .actions { display: flex; gap: 6px; }
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: wait; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .kpi-label { font-size: 11px; color: var(--text-dim); margin-bottom: 3px; }
+  .kpi-val { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; word-break: break-all; }
+  .section-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-dim);
+    margin: 12px 0 6px;
+  }
+  .list { display: flex; flex-direction: column; gap: 6px; }
+  .row {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .row-title { font-weight: 600; font-size: 12.5px; }
+  .row-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--bg-sub);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .pill.ok { color: var(--ok); }
+  .pill.warn { color: var(--warn); }
+  .pill.err { color: var(--err); }
+  .empty {
+    text-align: center;
+    padding: 16px;
+    color: var(--text-dim);
+    border: 1px dashed var(--border);
+    border-radius: 9px;
+    font-size: 12px;
+  }
+  .footer {
+    margin-top: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <span id="status-dot" class="dot"></span>
+      <span>AIMP OS 集群监视器</span>
+    </div>
+    <div class="actions">
+      <button id="btn-refresh" type="button">刷新状态</button>
+      <button id="btn-console" type="button">打开工作台</button>
+    </div>
+  </div>
+
+  <div id="content">
+    <div class="empty">正在连接 AIMP Kernel 实时状态…</div>
+  </div>
+
+  <div class="footer">
+    <span id="meta-storage">Storage: -</span>
+    <span id="meta-updated">待同步</span>
+  </div>
+
+<script>
+(function () {
+  let reqId = 1;
+  const pending = new Map();
+  let lastKernelUrl = 'http://127.0.0.1:7070/';
+
+  function esc(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function applyTheme(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) {
+      document.documentElement.setAttribute('data-theme', ctx.theme);
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === 'object') {
+      const root = document.documentElement.style;
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof v === 'string') {
+          root.setProperty(k.startsWith('--') ? k : '--' + k, v);
+        }
+      }
+    }
+  }
+
+  function sendRequest(method, params) {
+    const id = reqId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+      setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error('MCP host request timed out: ' + method));
+        }
+      }, 15000);
+    });
+  }
+
+  function sendNotification(method, params) {
+    window.parent.postMessage({ jsonrpc: '2.0', method, params: params || {} }, '*');
+  }
+
+  function fmtBytes(n) {
+    if (!n || n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function fmtBalance(b) {
+    if (b.total_balance != null) {
+      const sym = b.currency === 'CNY' ? '¥' : (b.currency === 'USD' ? '$' : '');
+      return sym + Number(b.total_balance).toFixed(2) + (b.currency ? ' ' + b.currency : '');
+    }
+    return b.status || '-';
+  }
+
+  function renderData(data) {
+    if (!data || typeof data !== 'object') {
+      document.getElementById('content').innerHTML = '<div class="empty">暂无集群数据</div>';
+      return;
+    }
+    if (data.kernel_url) lastKernelUrl = data.kernel_url;
+    const ov = data.overview || {};
+    const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+    const graphs = Array.isArray(data.graphs) ? data.graphs : [];
+    const balances = Array.isArray(data.balances) ? data.balances : [];
+
+    const dot = document.getElementById('status-dot');
+    const hasLow = balances.some(b => b.status === 'low_balance' || b.status === 'depleted');
+    dot.className = 'dot' + (!ov.audit_verified ? ' err' : (hasLow || ov.nodes_online === 0 ? ' warn' : ''));
+
+    const balHtml = balances.length
+      ? balances.map(b => {
+          const cls = b.status === 'available' ? 'ok' : (b.status === 'low_balance' ? 'warn' : (b.status === 'depleted' || b.status === 'error' ? 'err' : ''));
+          return '<div class="row">'
+            + '<div><div class="row-title">' + esc(b.provider_label) + '</div>'
+            + '<div class="row-sub">' + esc((b.models || []).join(', ') || b.endpoint) + '</div></div>'
+            + '<span class="pill ' + cls + '">' + esc(fmtBalance(b)) + '</span>'
+            + '</div>';
+        }).join('')
+      : '<div class="empty">未检测到上游余额配置</div>';
+
+    const graphHtml = graphs.length
+      ? graphs.slice(0, 6).map(g => {
+          const done = g.completed_units || 0;
+          const total = g.total_units || 0;
+          const allDone = total > 0 && done >= total;
+          return '<div class="row">'
+            + '<div><div class="row-title">' + esc(g.title) + '</div>'
+            + '<div class="row-sub">' + esc(String(g.graph_id || '').slice(0, 8)) + ' · ' + esc(g.autonomy || 'full_auto') + '</div></div>'
+            + '<span class="pill ' + (allDone ? 'ok' : 'warn') + '">' + done + '/' + total + ' 小组</span>'
+            + '</div>';
+        }).join('')
+      : '<div class="empty">当前暂无运行中的任务图</div>';
+
+    const nodeHtml = nodes.length
+      ? nodes.map(n => {
+          return '<div class="row">'
+            + '<div><div class="row-title">' + esc(n.name || n.node_id) + '</div>'
+            + '<div class="row-sub">' + esc((n.capabilities && n.capabilities.runtimes || []).join(', ')) + '</div></div>'
+            + '<span class="pill ' + (n.online ? 'ok' : 'err') + '">' + (n.online ? '在线' : '离线') + '</span>'
+            + '</div>';
+        }).join('')
+      : '<div class="empty">暂无计算节点接入</div>';
+
+    document.getElementById('content').innerHTML =
+      '<div class="grid">'
+      + '<div class="card"><div class="kpi-label">在线节点 / 任务图</div><div class="kpi-val">' + (ov.nodes_online || 0) + ' / ' + (ov.graphs_total || 0) + '</div><div class="kpi-sub">监管模型: ' + esc(ov.supervisor_model || '-') + '</div></div>'
+      + '<div class="card"><div class="kpi-label">累计成本 / SQLite</div><div class="kpi-val">$' + Number(ov.total_estimated_cost_usd || 0).toFixed(4) + '</div><div class="kpi-sub">' + (ov.total_tokens || 0).toLocaleString() + ' tok · DB ' + fmtBytes(ov.db_size_bytes) + '</div></div>'
+      + '</div>'
+      + '<div class="section-title">上游账户实时余额</div><div class="list">' + balHtml + '</div>'
+      + '<div class="section-title">最近任务图（TaskGraphs）</div><div class="list">' + graphHtml + '</div>'
+      + '<div class="section-title">计算节点集群</div><div class="list">' + nodeHtml + '</div>';
+
+    document.getElementById('meta-storage').textContent = 'Storage: ' + (ov.storage_backend || 'local');
+    document.getElementById('meta-updated').textContent = '已同步 ' + new Date().toLocaleTimeString();
+  }
+
+  function extractResultPayload(res) {
+    if (!res) return null;
+    if (res.structuredContent && typeof res.structuredContent === 'object') {
+      return res.structuredContent;
+    }
+    if (Array.isArray(res.content) && res.content[0] && res.content[0].text) {
+      try { return JSON.parse(res.content[0].text); } catch (_) { return null; }
+    }
+    return null;
+  }
+
+  window.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.id != null && !msg.method && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message || 'RPC error'));
+      else resolve(msg.result);
+      return;
+    }
+    if (msg.method === 'ping' && msg.id != null) {
+      window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+      return;
+    }
+    if (msg.method === 'ui/notifications/host-context-changed') {
+      applyTheme(msg.params);
+      return;
+    }
+    if (msg.method === 'ui/notifications/tool-result') {
+      const payload = extractResultPayload(msg.params);
+      if (payload) renderData(payload);
+      return;
+    }
+  });
+
+  async function refreshFromServer() {
+    const btn = document.getElementById('btn-refresh');
+    btn.disabled = true;
+    try {
+      const res = await sendRequest('tools/call', {
+        name: 'aimp_open_monitor',
+        arguments: { refresh_balances: true }
+      });
+      const payload = extractResultPayload(res);
+      if (payload) renderData(payload);
+    } catch (err) {
+      document.getElementById('meta-updated').textContent = '刷新失败: ' + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  document.getElementById('btn-refresh').addEventListener('click', refreshFromServer);
+  document.getElementById('btn-console').addEventListener('click', async () => {
+    try {
+      await sendRequest('ui/open-link', { url: lastKernelUrl });
+    } catch (_) {
+      window.open(lastKernelUrl, '_blank', 'noopener');
+    }
+  });
+
+  (async function init() {
+    try {
+      const initRes = await sendRequest('ui/initialize', {
+        protocolVersion: '2026-01-26',
+        appInfo: { name: 'aimp-monitor', version: '0.1.0' },
+        appCapabilities: {}
+      });
+      if (initRes && initRes.hostContext) applyTheme(initRes.hostContext);
+      sendNotification('ui/notifications/initialized', {});
+    } catch (_) {
+      // Running standalone outside host frame
+    }
+  })();
+})();
+</script>
+</body>
+</html>

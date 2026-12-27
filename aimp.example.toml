@@ -1,0 +1,84 @@
+# AIMP (All In My Power) Configuration
+# Copy to `aimp.toml` (ignored by git) and fill in API keys or export env vars.
+
+[kernel]
+bind = "127.0.0.1:7070"
+db = "aimp-state.db"
+audit = "aimp-audit.jsonl"
+# Optional Multi-Role RBAC Bearer Tokens protecting /api/v1/* and /ws/node:
+# - auth_token:     Admin (full read/write, hot-config, approvals, kill, bench, /ws/node)
+# - readonly_token: Read-Only Observer (GET + /api/v1/assets/diff + /ws/logs only; writes return 403)
+# auth_token_env = "AIMP_AUTH_TOKEN"
+# auth_token = ""
+# readonly_token_env = "AIMP_READONLY_TOKEN"
+# readonly_token = ""
+
+[supervisor]
+# Provider options: "gemini" | "openai_compat" | "anthropic" | "mock"
+provider = "gemini"
+model = "gemini-2.5-pro"
+api_key_env = "GEMINI_API_KEY"
+# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# api_key = ""   # Optional inline override (prefer setting api_key_env!)
+
+[models.weak]
+# OpenAI-compatible works with OpenAI, DeepSeek, OpenRouter, Ollama, vLLM, SiliconFlow, etc.
+provider = "openai_compat"
+model = "gpt-4o-mini"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+max_rpm = 120
+
+[models.medium]
+provider = "anthropic"
+model = "claude-3-7-sonnet-latest"
+api_key_env = "ANTHROPIC_API_KEY"
+max_rpm = 60
+
+[models.strong]
+provider = "gemini"
+model = "gemini-2.5-pro"
+api_key_env = "GEMINI_API_KEY"
+max_rpm = 30
+
+[node]
+name = "local-node-1"
+kernel_ws_url = "ws://127.0.0.1:7070/ws/node"
+runtimes = ["host_process", "docker", "wsl", "mock"]
+max_processes = 8
+# Optional affinity labels for label-based scheduling (e.g. role = "gpu", env = "wsl")
+[node.labels]
+role = "primary"
+
+[notifications]
+# Optional outbound Webhook notifications on completion, failure, approval, or low balance
+# provider: "feishu" | "dingtalk" | "wecom" | "discord" | "telegram" | "generic"
+enabled = false
+provider = "feishu"
+webhook_url_env = "AIMP_WEBHOOK_URL"
+notify_on_complete = true
+notify_on_failure = true
+notify_on_approval = true
+notify_on_low_balance = true
+
+[storage]
+# Control-plane SQLite stores only lightweight metadata + <=240-char preview;
+# full deliverables (.md / .html) offload to Object Storage: "local" | "oss" | "hybrid"
+# - "local":  Local dir or mounted NAS SMB share (e.g. "Z:/aimp-deliverables")
+# - "oss":    Aliyun OSS / NAS MinIO / Garage / S3 / Cloudflare R2 / Tencent COS
+# - "hybrid": Dual-write mirror to BOTH OSS + local/NAS SMB, with automatic failover on read/write!
+backend = "local"
+local_dir = "deliverables"
+inline_preview_chars = 240
+# Uncomment below for Aliyun OSS or LAN NAS MinIO (use backend = "oss" or "hybrid"):
+# backend = "hybrid"
+# local_dir = "Z:/aimp-deliverables"
+# endpoint = "http://192.168.1.100:9000"   # or "https://oss-cn-hangzhou.aliyuncs.com"
+# bucket = "aimp-artifacts"
+# region = "us-east-1"                     # or "cn-hangzhou" for Aliyun OSS
+# prefix = "aimp/deliverables"
+# access_key_id_env = "AIMP_OSS_ACCESS_KEY_ID"
+# access_key_secret_env = "AIMP_OSS_ACCESS_KEY_SECRET"
+# auth_scheme = "auto"   # "auto" | "oss_v4" | "s3_v4"
+# path_style = true      # true for LAN MinIO / Garage; false for Aliyun OSS virtual-hosted
+# public_base_url = ""   # optional CDN / custom domain base URL
