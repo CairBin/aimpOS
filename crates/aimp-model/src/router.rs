@@ -1,4 +1,6 @@
-use crate::provider::{ChatMessage, LlmProvider, LlmRequest, LlmResponse, ModelError};
+use crate::provider::{
+    ChatMessage, LlmProvider, LlmRequest, LlmResponse, ModelError, StreamCallback,
+};
 use aimp_proto::ModelTier;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -150,6 +152,15 @@ impl ModelRouter {
         tier: ModelTier,
         messages: Vec<ChatMessage>,
     ) -> Result<(LlmResponse, bool), ModelError> {
+        self.complete_tier_stream(tier, messages, None).await
+    }
+
+    pub async fn complete_tier_stream(
+        &self,
+        tier: ModelTier,
+        messages: Vec<ChatMessage>,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<(LlmResponse, bool), ModelError> {
         let candidates = self.tier_endpoints(tier);
         if candidates.is_empty() {
             return Err(ModelError::TierUnavailable(tier));
@@ -179,7 +190,7 @@ impl ModelRouter {
                 temperature: if is_reasoning { None } else { Some(0.2) },
                 max_tokens: Some(max_tokens),
             };
-            match ep.provider.complete(&req).await {
+            match ep.provider.complete_stream(&req, on_delta.clone()).await {
                 Ok(resp) => return Ok((resp, idx > 0)),
                 Err(err) => {
                     warn!(?tier, idx, model = %ep.model_name, "provider failed ({err}); failing over");
@@ -198,7 +209,22 @@ impl ModelRouter {
         &self,
         initial_tier: ModelTier,
         allow_escalation: bool,
+        messages: Vec<ChatMessage>,
+        validator: F,
+    ) -> Result<RoutingOutcome, ModelError>
+    where
+        F: Fn(&LlmResponse) -> Result<(), String>,
+    {
+        self.execute_with_escalation_stream(initial_tier, allow_escalation, messages, None, validator)
+            .await
+    }
+
+    pub async fn execute_with_escalation_stream<F>(
+        &self,
+        initial_tier: ModelTier,
+        allow_escalation: bool,
         mut messages: Vec<ChatMessage>,
+        on_delta: Option<StreamCallback>,
         validator: F,
     ) -> Result<RoutingOutcome, ModelError>
     where
@@ -221,7 +247,10 @@ impl ModelRouter {
                 return Err(ModelError::TierUnavailable(current_tier));
             }
 
-            match self.complete_tier(current_tier, messages.clone()).await {
+            match self
+                .complete_tier_stream(current_tier, messages.clone(), on_delta.clone())
+                .await
+            {
                 Ok((resp, used_fallback)) => {
                     any_same_tier_failover |= used_fallback;
                     total_tokens += resp.prompt_tokens + resp.completion_tokens;

@@ -19,12 +19,13 @@ pub use bench::{
 pub use engine::{
     bump_iteration_title, compute_line_diff, split_version_family, AssetDiffRequest,
     AssetDiffResponse, AssetDiffStats, AssetItem, ClusterOverview, CostSummary, DiffLine,
-    DiffLineKind, DoctorCheck, DoctorReport, DoctorStatus, FollowUpRequest, GcReport, GraphSummary,
-    KernelEngine, KernelError, LiveLogEntry, MaskedModelSlotView, MaskedStorageConfigView,
-    ModelCostBreakdown, ModelProbeResult, ModelTierHotUpdateRequest, NodeJoinCommandInfo,
-    NotificationHotUpdateRequest, PendingHumanApproval, ProcessOutputResponse, RuntimeConfigView,
-    StorageHotUpdateRequest, StorageHotUpdateResponse, StorageMigrationReport,
-    SupervisorHotUpdateRequest, TaskUnitSummary,
+    DiffLineKind, DoctorCheck, DoctorReport, DoctorStatus, FallbackSlotInput, FollowUpRequest,
+    GcReport, GraphSummary, KernelEngine, KernelError, LiveLogEntry, MaskedModelSlotView,
+    MaskedStorageConfigView, ModelCostBreakdown, ModelProbeResult, ModelTestChatRequest,
+    ModelTestChatResponse, ModelTierHotUpdateRequest, NodeJoinCommandInfo,
+    NotificationHotUpdateRequest, PendingHumanApproval, ProcessFilesResponse,
+    ProcessOutputResponse, RuntimeConfigView, StorageHotUpdateRequest, StorageHotUpdateResponse,
+    StorageMigrationReport, SupervisorHotUpdateRequest, TaskUnitSummary,
 };
 pub use milestone::{MilestoneProject, MilestoneStage, MilestoneStartRequest, MilestoneStatus};
 pub use notifier::{

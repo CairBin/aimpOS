@@ -85,10 +85,60 @@ impl LlmResponse {
     }
 }
 
+pub type StreamCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
     async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse, ModelError>;
+
+    /// Streams incremental text deltas when supported; defaults to `complete()` + single callback.
+    async fn complete_stream(
+        &self,
+        req: &LlmRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<LlmResponse, ModelError> {
+        let resp = self.complete(req).await?;
+        if let Some(cb) = on_delta {
+            if !resp.content.is_empty() {
+                cb(&resp.content);
+            }
+        }
+        Ok(resp)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenAiSseEvent {
+    pub delta: Option<String>,
+    pub finish_reason: Option<String>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
+/// Parses a single OpenAI-compatible SSE `data: ...` line into an `OpenAiSseEvent`.
+pub fn parse_openai_sse_line(line: &str) -> Option<OpenAiSseEvent> {
+    let trimmed = line.trim();
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(data).ok()?;
+    let delta = body["choices"][0]["delta"]["content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let finish_reason = body["choices"][0]["finish_reason"]
+        .as_str()
+        .map(ToString::to_string);
+    let prompt_tokens = body["usage"]["prompt_tokens"].as_u64();
+    let completion_tokens = body["usage"]["completion_tokens"].as_u64();
+    Some(OpenAiSseEvent {
+        delta,
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+    })
 }
 
 /// OpenAI-compatible client (supports OpenAI, DeepSeek, OpenRouter, Ollama, vLLM, etc.).
@@ -177,6 +227,146 @@ impl LlmProvider for OpenAiCompatProvider {
             finish_reason,
             prompt_tokens: body["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
             completion_tokens: body["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            latency_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn complete_stream(
+        &self,
+        req: &LlmRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<LlmResponse, ModelError> {
+        let Some(cb) = on_delta else {
+            return self.complete(req).await;
+        };
+
+        let start = Instant::now();
+        let url = format!("{}/chat/completions", self.base_url);
+        let lower_model = req.model.to_ascii_lowercase();
+        let is_reasoning = lower_model.contains("reasoner")
+            || lower_model.contains("r1")
+            || lower_model.starts_with("o1")
+            || lower_model.starts_with("o3");
+        let requested_max = req.max_tokens.unwrap_or(if is_reasoning { 32_768 } else { 8_192 });
+        let effective_max = if is_reasoning {
+            requested_max.max(16_384)
+        } else {
+            requested_max
+        };
+        let mut payload = json!({
+            "model": req.model,
+            "messages": req.messages,
+            "max_tokens": effective_max,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if !is_reasoning {
+            payload["temperature"] = json!(req.temperature.unwrap_or(0.2));
+        }
+
+        let mut resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&payload)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ModelError::ApiError {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Fallback gracefully if an OpenAI-compat proxy ignored `stream: true` and returned JSON.
+        if content_type.contains("application/json") {
+            let text = resp.text().await?;
+            let body: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| ModelError::ParseError(e.to_string()))?;
+            let content = body["choices"][0]["message"]["content"]
+                .as_str()
+                .ok_or_else(|| ModelError::ParseError("missing choices[0].message.content".into()))?
+                .to_string();
+            if !content.is_empty() {
+                cb(&content);
+            }
+            return Ok(LlmResponse {
+                provider: self.provider_name.clone(),
+                model: req.model.clone(),
+                tier: req.tier,
+                content,
+                finish_reason: body["choices"][0]["finish_reason"]
+                    .as_str()
+                    .map(ToString::to_string),
+                prompt_tokens: body["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                completion_tokens: body["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                latency_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
+        let mut assembled = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens: u64 = 0;
+        let mut completion_tokens: u64 = 0;
+        let mut line_buf = String::new();
+
+        while let Some(chunk) = resp.chunk().await? {
+            let piece = String::from_utf8_lossy(&chunk);
+            line_buf.push_str(&piece);
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].to_string();
+                line_buf.drain(..=pos);
+                if let Some(ev) = parse_openai_sse_line(&line) {
+                    if let Some(d) = ev.delta {
+                        cb(&d);
+                        assembled.push_str(&d);
+                    }
+                    if ev.finish_reason.is_some() {
+                        finish_reason = ev.finish_reason;
+                    }
+                    if let Some(p) = ev.prompt_tokens {
+                        prompt_tokens = p;
+                    }
+                    if let Some(c) = ev.completion_tokens {
+                        completion_tokens = c;
+                    }
+                }
+            }
+        }
+        if let Some(ev) = parse_openai_sse_line(&line_buf) {
+            if let Some(d) = ev.delta {
+                cb(&d);
+                assembled.push_str(&d);
+            }
+            if ev.finish_reason.is_some() {
+                finish_reason = ev.finish_reason;
+            }
+            if let Some(p) = ev.prompt_tokens {
+                prompt_tokens = p;
+            }
+            if let Some(c) = ev.completion_tokens {
+                completion_tokens = c;
+            }
+        }
+
+        Ok(LlmResponse {
+            provider: self.provider_name.clone(),
+            model: req.model.clone(),
+            tier: req.tier,
+            content: assembled,
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
             latency_ms: start.elapsed().as_millis() as u64,
         })
     }

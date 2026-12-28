@@ -2,6 +2,12 @@
 /target
 /deliverables
 /plugins/aimp/bin
+/web/node_modules
+/web/dist
+
+# Windows hot-swap binary backups
+*.prev*
+*.old
 
 # Local configuration & secrets (NEVER commit real API keys or OSS credentials)
 aimp.toml
@@ -14,6 +20,7 @@ aimp.toml
 *.db-shm
 *.jsonl
 aimp-schedules.json
+aimp.overrides.json
 
 # Windows hot-swap binary backups
 *.prev

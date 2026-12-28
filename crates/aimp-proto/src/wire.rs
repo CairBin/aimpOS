@@ -1,6 +1,9 @@
 use crate::ir::{ModelTier, TaskUnit};
-use crate::process::{Checkpoint, NodeCapabilities, NodeId, NodeMetrics, ProcessId, ProcessState};
+use crate::process::{
+    ArtifactFilePayload, Checkpoint, NodeCapabilities, NodeId, NodeMetrics, ProcessId, ProcessState,
+};
 use crate::supervision::{SupervisionRequest, SupervisionVerdict};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -28,6 +31,12 @@ pub enum NodeToKernel {
         /// Optional unified git patch produced by a remote node for kernel-side merge.
         #[serde(default)]
         patch: Option<String>,
+        /// Optional earliest auto-resume timestamp when reporting `ProcessState::PausedQuota`.
+        #[serde(default)]
+        resume_after: Option<DateTime<Utc>>,
+        /// Optional real files created/modified in the task workspace, captured before cleanup.
+        #[serde(default)]
+        artifact_files: Vec<ArtifactFilePayload>,
     },
     ProcessLog {
         process_id: ProcessId,

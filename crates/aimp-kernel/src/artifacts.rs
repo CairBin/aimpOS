@@ -202,6 +202,123 @@ pub fn read_graph_deliverable(
     Ok((content, content_type))
 }
 
+/// Computes standard IEEE 802.3 CRC-32 checksum (used by PKZIP 2.0 headers).
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn sanitize_zip_entry_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." {
+            continue;
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Builds a standard PKZIP 2.0 archive (Store method, IEEE CRC-32, UTF-8 filename flag `0x0800`)
+/// with zero external crate dependencies so Windows Explorer, macOS, and Linux `unzip` extract
+/// both ASCII and Chinese filenames cleanly.
+pub fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central_dir = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut count: u16 = 0;
+
+    for (raw_path, data) in entries {
+        let Some(clean_path) = sanitize_zip_entry_path(raw_path) else {
+            continue;
+        };
+        if !seen.insert(clean_path.clone()) {
+            continue;
+        }
+        if count == u16::MAX {
+            break;
+        }
+        let name_bytes = clean_path.as_bytes();
+        let Ok(name_len) = u16::try_from(name_bytes.len()) else {
+            continue;
+        };
+        let Ok(data_len) = u32::try_from(data.len()) else {
+            continue;
+        };
+        let Ok(local_offset) = u32::try_from(out.len()) else {
+            break;
+        };
+        let crc = crc32_ieee(data);
+        let flags: u16 = 0x0800; // UTF-8 filename encoding
+
+        // Local File Header (30 bytes + filename + data)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression: Store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date (2024-01-01)
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central Directory File Header (46 bytes + filename)
+        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central_dir.extend_from_slice(&flags.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // compression: Store
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central_dir.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&data_len.to_le_bytes());
+        central_dir.extend_from_slice(&data_len.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+
+        count += 1;
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    out.extend_from_slice(&central_dir);
+
+    // End of Central Directory Record (22 bytes)
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +340,21 @@ mod tests {
         let (html, ct) = read_graph_deliverable(tmp.path(), gid, "Pixel Town", "04_final_delivery.html").unwrap();
         assert!(ct.starts_with("text/html"));
         assert_eq!(html, "<!DOCTYPE html><html><body>OK</body></html>");
+    }
+
+    #[test]
+    fn builds_valid_utf8_zip_archive_with_crc32() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        let zip = build_zip_archive(&[
+            ("src/main.rs".into(), b"fn main() {}\n".to_vec()),
+            ("文档/说明.md".into(), "# 中文文档\n".as_bytes().to_vec()),
+            ("assets/icon.bin".into(), vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF]),
+        ]);
+        assert!(zip.starts_with(&[0x50, 0x4B, 0x03, 0x04]));
+        // EOCD signature near end
+        let eocd_pos = zip.len() - 22;
+        assert_eq!(&zip[eocd_pos..eocd_pos + 4], &[0x50, 0x4B, 0x05, 0x06]);
+        let total_entries = u16::from_le_bytes([zip[eocd_pos + 10], zip[eocd_pos + 11]]);
+        assert_eq!(total_entries, 3);
     }
 }

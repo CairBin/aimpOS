@@ -22,6 +22,52 @@
           · 同样受 Worktree 隔离、`verify_commands` 失败自动返工与 Silo OSS 归档保护
 ```
 
+### 1.1 先分清两件常被混淆的事（必读）
+
+#### ① 「Gemini 指挥 + Codex/DeepSeek 干活」和「多机/Docker 容器部署」是什么关系？
+它们是**上下解耦的两层**，不是二选一，可以按需自由组合：
+- **智能协同层（Gemini + Codex + DeepSeek）** 决定 **「谁是大脑、谁是员工」**，解决智商分工与成本优化，**完全不强制要求装 Docker 或准备多台机器**；
+- **算力与隔离层（Host / WSL2 / Docker / 多台机器）** 决定 **「给每个员工分配哪间独立办公室」**，解决并发写文件冲突、环境污染与单机 CPU 瓶颈。
+
+| 组合档位 | 怎么搭 | 适合场景 |
+| :--- | :--- | :--- |
+| **档位 1：单机轻装版（推荐先上手）** | 本机 Windows 跑 AIMP (`Host` + Git Worktree) + 本机 Codex CLI + DeepSeek | 日常开发最省心，零容器开销，靠 Worktree + 文件锁防并发冲突 |
+| **档位 2：单机安全隔离版** | Codex/DeepSeek 写代码，编译/单测/危险脚本派给本机 **WSL2** 或 **Docker** 沙箱 | 怕 AI 误改宿主机环境，或不同项目需要独立 Linux/Python/Rust 镜像 |
+| **档位 3：多机满血集群版** | 主力机跑 Gemini + Codex；局域网 NAS / 闲置机用 Docker Compose 起 4 个容器节点给 DeepSeek 并发跑测试、构建和夜跑，成果统一归档 NAS Silo | 多项目高并发、7×24 无人值守夜跑，随时加减机器而无需改动上层指令 |
+
+#### ② `aimp.toml` 里配的密钥有什么用？各自花哪份额度？
+三方账号/密钥**彼此独立、互不混用**：
+
+| 密钥 / 账号来源 | 具体用途 | 计费归属 |
+| :--- | :--- | :--- |
+| **Gemini Antigravity 登录账号** | 担任总架构师、生成 `SPEC.md`、调用 MCP 编排与终审 | 走 Antigravity 客户端自身配额，**不花 `aimp.toml` 的密钥** |
+| **Codex CLI（`codex login`）** | 被 AIMP 在 ConPTY 中托管执行核心编码任务 | 走 OpenAI / ChatGPT 订阅（或单独 `OPENAI_API_KEY`），**不花 `aimp.toml` 里的 DeepSeek 密钥** |
+| **`aimp.toml` → `[supervisor]`** | 驱动 AIMP `00` 总控拆组、`v2` 迭代规划、**24 小时自动审核 Codex 弹窗与 Git 合并代码**、查询真实账户余额 | 走 `aimp.toml` 中配置的 API Key（如 DeepSeek） |
+| **`aimp.toml` → `[models.*]`** | 驱动 AIMP 内置的 DeepSeek 并发工人（`CodingAgent` / `LlmApi`）写单测、文档、原型与自动升级 | 走 `aimp.toml` 中配置的 API Key（同厂商自动继承 `[supervisor]`） |
+| **`aimp.toml` → `[storage]`** | 向局域网 NAS Silo / MinIO / 阿里云 OSS 签名存取大体积成品（给 SQLite 瘦身 + 资产库 Diff） | 私有 NAS 免费 / 公有云按对象存储计费 |
+| **`aimp.toml` → `[kernel]` / `[notifications]`** | `auth_token`（管理员/节点接入密码）、`readonly_token`（只读观察者密码）、`webhook_url`（飞书/钉钉/企微推送） | 本地安全门禁与免费机器人 Webhook |
+
+### 1.2 让 Gemini 当监工的 3 种模式（无人值守细节对比）
+
+AIMP 原生设计支持 **Gemini 担任监工**，具体有 3 种落地模式，按你是否有独立 `GEMINI_API_KEY` 与是否需要「关电脑夜跑」灵活选择：
+
+| 对比维度 | 模式 A：Antigravity（Gemini）直接无人值守监工 | 模式 B：`aimp.toml` `[supervisor]` 配 Gemini API | 模式 C（推荐）：双层混合监工 |
+| :--- | :--- | :--- | :--- |
+| **工作原理** | 在 Antigravity 用 `/goal` 下发任务并挂后台定时器（每 30～60s 唤醒），自动调 `aimp_list_approvals` 审 Diff/命令并调 `aimp_decide_approval` 批复，直至全图完工；也可用 `/schedule` 定时巡检 | 在 `aimp.toml` 把 `[supervisor]` 设为 `provider = "gemini"`，由 AIMP 内核直接实时调用 Gemini API 裁决每一次 PTY 弹窗与 Git Merge | **`[supervisor]` 配低成本 DeepSeek** 负责毫秒级值班（秒回 Codex PTY 确认防超时、拦截硬危险）；**Antigravity（Gemini）** 通过 `/goal` 负责架构 `SPEC.md`、巡检关键合并门禁与终审/发起 `v2` 迭代 |
+| **能否关电脑 / 关客户端** | 不能（需保持主力机不休眠、Antigravity 桌面端常开） | **可以**（内核放 NAS/服务器，关机也能 7×24 跑） | 需保持 Antigravity 在线做终审；关机时底层自动无缝退化为模式 B（DeepSeek 独立夜跑） |
+| **审批响应速度** | 几十秒级（定时轮询；若外部 CLI 弹窗超时极短可能等待） | **~1 秒级实时拦截响应**，零超时 | **~1 秒级**（日常由内核秒回）+ 关键节点 Gemini 深度把关 |
+| **长跑上下文压力** | 连续几十轮审批会消耗对话上下文（建议长跑适时 `/compact`），受客户端配额约束 | **无状态独立请求**，无上下文膨胀，可无限夜跑 | 琐碎确认不占 Antigravity 上下文，极省配额 |
+| **额外 API 费用** | **0 额外 Gemini API 费**（直接复用 Antigravity 订阅） | 需单独的 `GEMINI_API_KEY`（或中转站额度） | **0 额外 Gemini API 费** + 极低 DeepSeek API 消耗 |
+
+**模式 B 的 `aimp.toml` 片段示例（7×24 纯 Gemini 后台监工）：**
+```toml
+[supervisor]
+provider = "gemini"
+model = "gemini-2.5-pro"         # 也可换 gemini-2.5-flash，或用 openai_compat 接中转站
+api_key_env = "GEMINI_API_KEY"   # 或直接填 api_key = "AIza..."
+```
+> 也可在 Web 控制台 `内核运维页` 的「模型热管理」中随时把 `supervisor` 档位免重启热切换为 `gemini` 或 `deepseek`。
+
 ---
 
 ## 2. 3 分钟前置准备
@@ -125,5 +171,81 @@ aimp kernel serve --config aimp.toml --bind 127.0.0.1:7070 --with-local-node
 ## 5. 成果对比与 `v2+` 增量演进
 
 1. 每一轮任务完成后，完整交付物自动归档至 Silo OSS / Local ObjectStore；
-2. 打开 Web 工作台 `http://127.0.0.1:7070/` → **`团队指挥页`** 点击 **「基于当前成果继续迭代」**（或让 Antigravity 调用 `aimp_follow_up_graph`），自动以 v1 干净产物为基线派生 `· v2`；
-3. 切到顶部 **`成果资产库`** 页签，一键点击 **「自动配对最新两版」**，即可直接查看 `v1 vs v2` 的 **行级红绿代码 Diff** 与 **双沙箱并排实时预览**。
+2. 打开 Web 工作台 `http://127.0.0.1:7070/` → **`团队指挥`** 点击 **「继续迭代 (v2)」**（或让 Antigravity 调用 `aimp_follow_up_graph`），自动以 v1 干净产物为基线派生 `· v2`；
+3. 切到顶部 **`产物中心`** → **`版本对比 (v1 vs v2)`**，一键点击 **「自动配对最新两版」**，即可直接查看 `v1 vs v2` 的 **行级红绿代码 Diff** 与 **双沙箱并排实时预览**。
+
+---
+
+## 6. 额度撞墙无缝接力与全线耗尽自动休眠复活（`PausedQuota`）
+
+当 Codex / Claude / Gemini CLI 遇到 5 小时 / 周配额限制，或 DeepSeek API 余额见底时，AIMP 内核提供两级内置防线：
+
+1. **一级防线：CLI 撞墙原地交棒（Zero-Waste Worktree Handoff）**
+   - 当 `CliAgent`（如 `codex` / `claude`）在隔离 Git Worktree 中输出配额耗尽信号（如 `usage limit`、`try again in 3 hours`、`HTTP 429`、`quota exceeded`）时，NodeAgent **保留 Worktree 中已经写好的全部半成品代码**，立即原地切换为 `AgenticCodingWorker`（背后由 `ModelRouter` 驱动 DeepSeek / Ollama），继续读取现有文件、补完剩余代码、通过 `verify_commands` 并合入主分支。
+2. **二级防线：全线额度耗尽 → `PausedQuota` 休眠 → 自动原地复活**
+   - 若所有云端主模型与备用模型全部耗尽（如 `HTTP 402 Insufficient Balance`），进程自动转入非终态 `ProcessState::PausedQuota` 并记录预计冷却时间 `resume_after`：
+     - **立即回收**临时容器与分布式租约锁（不占资源、不死锁其他任务）；
+     - 若配置了飞书/钉钉/企业微信/Discord Webhook，立即推送额度休眠通知；
+     - 内核后台 15 秒调度循环持续监听：**冷却倒计时一到** 或 **每 60 秒轮询发现任意上游模型余额恢复为 `Available`** 时，全自动将休眠任务唤醒为 `Pending` 并原地续跑；
+     - 也可随时在 Web 控制台点击 **「立即恢复休眠任务」**（或调用 `POST /api/v1/quota/resume-all`）手动一键唤醒。
+
+---
+
+## 7. 非 HTML 通用多文件产物获取与新版 Web 工作台使用指引
+
+不管你让 AIMP 跑的是 **Rust 引擎重写、Python 数据分析、脚本工具、游戏资源还是文档企划**：
+
+1. **快速定位任务**：点击 Web 顶栏的 **任务切换胶囊**，可在弹出浮层中实时搜索任务名/ID、按「进行中 / 已完成 / 含真实文件」筛选，并一键勾选 **「隐藏测试图」**，不再在杂乱的下拉表里翻找。
+2. **一键拿整套产物**：
+   - 在 **「团队指挥」** 阶段栏直接点击 **`下载整套产物 (.zip)`**，即可把该任务图全部小组生成的源码、配置、图片、二进制构建产物与总结报告打成一个标准 UTF-8 `.zip` 下载到本地（Windows/macOS/Linux 解压中文文件名均无乱码）。
+   - 若绑定了本地 Git 仓库（`git_worktree`），真实代码改动同时已通过单测门禁自动合入主分支。
+3. **文件树浏览与单文件下载**：
+   - 切到顶部 **「产物中心」** → 默认进入 **「文件产物浏览器」**：左侧按任务包列出所有真实文件数与格式标签（`.rs` / `.toml` / `.py` / `.json` / `.png` / `.bin` 等），右侧展开完整文件树，支持在线阅读代码/文档/图片、下载单个文件，或切换到 **「版本对比 (v1 vs v2)」** 查看行级代码 Diff。
+   - 任何任务在远程 NAS Docker / WSL2 节点运行时，Node 都会在临时容器销毁前自动把新生成与修改的真实文件打包回传至主控机和你的 **NAS Silo OSS**，确保零丢失。
+
+---
+
+## 8. 与 Swarm、工作流（Workflow）和子代理（Subagents）的结合方式
+
+一句话定位：**Antigravity 的 Swarm / Workflow / Subagent 是上层的「大脑与编译器」，AIMP 是下层的「分布式算力操作系统」**——两者通过 AIMP 插件暴露的 **15 个标准 MCP 工具**（`crates/aimp-mcp/src/server.rs`）和 HTTP/WebSocket 协议打通。
+
+```mermaid
+flowchart LR
+  subgraph Top["上层：Antigravity（思考 · 规划 · 编排）"]
+    SW["/swarm 多智能体协作"]
+    WF["/run-workflow 批处理工作流"]
+    SA["Subagents 子代理\n(research · browser · 自定义)"]
+  end
+
+  Top -->|"MCP 15 工具\n(compile_and_submit · goal_plan_and_run · get_graph_status)"| K["AIMP Kernel 操作系统内核\nDAG 调度 · 分布式锁 · 监管审计 · 额度自愈"]
+
+  subgraph Bottom["下层：多机/容器执行集群（真正干活）"]
+    W1["CodingAgent / CliAgent\n(Codex CLI → 撞墙自动交棒 DeepSeek)"]
+    W2["WSL2 / Docker 隔离容器\n(按 --label 亲和调度)"]
+    SUP["独立 TaskSupervisor\n自动审批 · 单测门禁 · SHA-256 审计"]
+  end
+
+  K <--> W1 & W2
+  SUP -.->|"全程监督 & 拦截高危"| W1 & W2
+```
+
+### 8.1 与 Swarm 结合（`aimp_compile_and_submit` / `POST /api/v1/swarm/compile-submit`）
+- **外部 Swarm 编译下发**：在 Antigravity 开启 `/swarm` 时，Coordinator 或各 Lane 成员负责需求拆解与架构设计；需要真正并发写代码、编译或压测时，将带 `depends_on`、`model_tier`、`required_labels`、`lock_paths`/`read_paths` 与 `wsl/docker/host` 隔离声明的草稿编译为标准 `TaskGraph IR` 发给 `aimp-kernel`。AIMP 自动处理跨机负载均衡、Git Worktree 防冲突、TTL 分布式锁与断线迁移。
+- **内置「00 总控」无人值守 Swarm**：直接调用 `aimp_goal_plan_and_run`（或在 Web 一句话下达目标），由内核内置规划器自动拆成 2～6 个专业小组 DAG 后台全自动推进，关闭 Antigravity 会话后依然 7×24 持续执行。
+
+### 8.2 与工作流（Workflow）结合
+AIMP 内置持久化状态机工作流引擎，并可与外部 `/run-workflow` 双向联动：
+1. **DAG 拓扑流水线**：通过 `depends_on` 串联 `架构设计 → 多模块并行开发 → 联调单测 → 打包归档`，上游产出自动做 SPEC 浓缩传给下游。
+2. **多里程碑滚动流（`aimp_milestone_start`）**：把超大型项目拆分为 `M1 → M2 → M3` 滚动推进，前一段验收通过自动触发下一段并回收旧监管者内存。
+3. **版本演进流（`aimp_follow_up_graph`）**：基于 NAS Silo OSS 中的 v1 成品追加修改意见直接派生 v2 任务图，并在「产物中心」做行级 Diff。
+4. **7×24 定时自治流（`aimp-schedules.json`）**：后台 15 秒巡检器按周期触发巡检/编译/日报工作流，完成后推飞书/钉钉/企微 Webhook。
+5. **对接 `/run-workflow` 批量扇出**：Python 工作流脚本可将批量重活通过 MCP 扇出到局域网 NAS Docker / GPU / WSL2 集群并发执行，再由 `aimp_get_graph_status` 与 `/bundle.zip` 统一汇总交付。
+
+### 8.3 与子代理（Subagents）结合（两层协同）
+
+| 层级 | 代表角色 | 核心职责 |
+| :--- | :--- | :--- |
+| **上层对话子代理**<br>（Antigravity Subagents） | `research`（只读代码/文档调研）<br>`browser`（真机浏览器 UI 验收）<br>自定义规划/评审子代理 | 在主力机完成本地调研、GUI/页面可视化检查、拟定接口规格（SPEC），并通过 AIMP MCP 工具下发任务、查询状态、审批介入与审计核验。 |
+| **底层执行子代理**<br>（AIMP Worker 进程） | `CodingAgent`（多轮自主写码与返工）<br>`CliAgent`（PTY 托管 Codex/Claude/Gemini CLI，撞配额自动交棒 DeepSeek）<br>`LlmApi`（文档/方案，弱→强自动升级）<br>`ShellCommand`（受控构建/测试） | 在多台机器的 WSL2 / Docker / Git Worktree 隔离环境中执行重活；**每个执行子代理均绑定独立监管者 `TaskSupervisor`**，全自动审批安全动作、拦截高危命令、把关 `verify_commands` 测试门禁并写入 SHA-256 防篡改审计链。 |
+
+> **推荐实战分工**：在 Antigravity 主会话 / `/swarm` / 子代理里做**需求澄清、架构拍板与最终验收**；把**耗时、并行、需隔离容器或 7×24 无人值守的执行任务**通过 MCP 交给 AIMP 集群，结束后直接去 Git 仓库或 Web「产物中心」下载真实文件与 `.zip` 整包。

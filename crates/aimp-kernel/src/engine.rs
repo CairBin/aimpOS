@@ -1,5 +1,5 @@
 use crate::artifacts::{
-    archive_task_deliverable, extract_html_document, graph_deliverable_dir,
+    archive_task_deliverable, build_zip_archive, extract_html_document, graph_deliverable_dir,
     list_graph_deliverables, read_graph_deliverable, strip_node_prefix, GraphDeliverables,
 };
 use crate::milestone::{
@@ -18,14 +18,16 @@ use crate::planner::{
 use crate::scheduler::{CreateScheduleRequest, ScheduleRegistry, ScheduledJob};
 use crate::store::{SqliteStateStore, StoreError, UsageRecord};
 use aimp_model::{
-    estimate_cost_usd, extract_origin, fetch_provider_balances, mask_secret, AimpConfig,
-    ApprovalHandler, BalanceStatus, LlmProvider, ModelSlotConfig, NotificationProviderKind,
+    builtin_model_presets, estimate_cost_usd, extract_origin, fetch_provider_balances, mask_secret,
+    save_config_to_toml, AimpConfig, ApprovalHandler, BalanceStatus, ChatMessage, LlmProvider,
+    LlmRequest, ModelProviderPreset, ModelSlotConfig, NotificationProviderKind,
     ProviderBalanceInfo, ProviderKind, StorageBackendKind,
 };
 use aimp_proto::{
-    ActionKind, AuditEvent, AutonomyMode, Checkpoint, IrValidationError, KernelToNode, ModelTier,
-    NodeCapabilities, NodeId, NodeInfo, NodeMetrics, ProcessId, ProcessRecord, ProcessState,
-    SupervisionRequest, SupervisionVerdict, TaskGraph, TaskUnit, WorkerKind,
+    decode_base64, ActionKind, ArtifactFileEntry, ArtifactFilePayload, AuditEvent, AutonomyMode,
+    Checkpoint, IrValidationError, KernelToNode, ModelTier, NodeCapabilities, NodeId, NodeInfo,
+    NodeMetrics, ProcessId, ProcessRecord, ProcessState, SupervisionRequest, SupervisionVerdict,
+    TaskGraph, TaskUnit, WorkerKind,
 };
 use aimp_supervisor::{AuditLedger, PolicyConfig, TaskSupervisor, GENESIS_HASH};
 use aimp_workspace::{GitWorktreeManager, LeaseManager, MergeCheckResult};
@@ -119,6 +121,8 @@ pub struct ClusterOverview {
     pub graphs_total: usize,
     pub processes_total: usize,
     pub processes_by_state: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub paused_quota_processes: usize,
     pub active_leases: usize,
     pub pending_approvals: usize,
     pub total_tokens: u64,
@@ -215,9 +219,13 @@ pub struct MaskedModelSlotView {
     pub provider: String,
     pub model: String,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
     pub key_configured: bool,
     pub key_masked: Option<String>,
     pub max_rpm: usize,
+    #[serde(default)]
+    pub fallbacks: Vec<MaskedModelSlotView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +332,18 @@ pub struct NodeJoinCommandInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackSlotInput {
+    pub provider: ProviderKind,
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub max_rpm: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelTierHotUpdateRequest {
     /// One of: "supervisor" | "weak" | "medium" | "strong"
     pub tier: String,
@@ -335,6 +355,32 @@ pub struct ModelTierHotUpdateRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub max_rpm: Option<usize>,
+    /// Optional ordered list of fallback models for this tier (weak/medium/strong).
+    #[serde(default)]
+    pub fallbacks: Option<Vec<FallbackSlotInput>>,
+    /// When true and a real `.toml` config file is loaded, persists changes back to disk.
+    #[serde(default)]
+    pub persist_to_toml: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelTestChatRequest {
+    pub tier: String,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelTestChatResponse {
+    pub ok: bool,
+    pub tier: String,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub reply_preview: Option<String>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,6 +411,60 @@ pub struct NotificationHotUpdateRequest {
     pub notify_on_low_balance: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageOverride {
+    pub backend: StorageBackendKind,
+    pub local_dir: String,
+    pub inline_preview_chars: usize,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    pub prefix: String,
+    #[serde(default)]
+    pub auth_scheme: Option<String>,
+    pub path_style: bool,
+    #[serde(default)]
+    pub public_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSlotOverride {
+    pub provider: ProviderKind,
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    pub max_rpm: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationOverride {
+    pub enabled: bool,
+    pub provider: NotificationProviderKind,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    pub notify_on_complete: bool,
+    pub notify_on_failure: bool,
+    pub notify_on_approval: bool,
+    pub notify_on_low_balance: bool,
+}
+
+/// Secret-safe persistent runtime hot-config overrides (`aimp.overrides.json`).
+/// Never writes `aimp.toml` API keys or OSS credentials to disk and never mutates `aimp.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeOverrides {
+    #[serde(default)]
+    pub supervisor_model: Option<String>,
+    #[serde(default)]
+    pub storage: Option<StorageOverride>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelSlotOverride>,
+    #[serde(default)]
+    pub notifications: Option<NotificationOverride>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetItem {
     pub process_id: ProcessId,
@@ -377,10 +477,28 @@ pub struct AssetItem {
     pub state: ProcessState,
     pub artifact_uri: Option<String>,
     pub html_artifact_uri: Option<String>,
+    #[serde(default)]
+    pub artifact_bundle_uri: Option<String>,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub file_extensions: Vec<String>,
+    #[serde(default)]
+    pub artifact_files: Vec<ArtifactFileEntry>,
     pub output_bytes: Option<u64>,
     pub has_html: bool,
     pub preview: String,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessFilesResponse {
+    pub process_id: ProcessId,
+    pub graph_id: Uuid,
+    pub task_id: String,
+    pub bundle_uri: Option<String>,
+    pub storage_backend: String,
+    pub files: Vec<ArtifactFileEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,6 +577,8 @@ struct KernelInner {
     auth_enabled: RwLock<bool>,
     balance_cache: RwLock<Option<(DateTime<Utc>, Vec<ProviderBalanceInfo>)>>,
     schedules: ScheduleRegistry,
+    overrides_path: RwLock<Option<PathBuf>>,
+    overrides: RwLock<RuntimeOverrides>,
 }
 
 /// Distributed AI OS Control Plane:
@@ -512,6 +632,8 @@ impl KernelEngine {
                 auth_enabled: RwLock::new(false),
                 balance_cache: RwLock::new(None),
                 schedules: ScheduleRegistry::in_memory(),
+                overrides_path: RwLock::new(None),
+                overrides: RwLock::new(RuntimeOverrides::default()),
             }),
         }
     }
@@ -540,6 +662,8 @@ impl KernelEngine {
         let mut recovered_orphans = 0usize;
 
         for (pid, proc) in processes.iter_mut() {
+            // Note: ProcessState::PausedQuota is intentionally preserved across kernel restarts
+            // so the background scheduler can auto-resurrect hibernated tasks when quota recovers.
             if matches!(
                 proc.state,
                 ProcessState::Scheduled
@@ -622,8 +746,120 @@ impl KernelEngine {
                 auth_enabled: RwLock::new(false),
                 balance_cache: RwLock::new(None),
                 schedules,
+                overrides_path: RwLock::new(None),
+                overrides: RwLock::new(RuntimeOverrides::default()),
             }),
         })
+    }
+
+    /// Enables persistent hot-config overrides at `path` (e.g. `aimp.overrides.json`) and
+    /// immediately applies any previously saved overrides on top of the loaded `AimpConfig`.
+    pub fn load_overrides_file(&self, path: impl AsRef<Path>) -> bool {
+        let p = path.as_ref().to_path_buf();
+        *self.inner.overrides_path.write().unwrap() = Some(p.clone());
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            return false;
+        };
+        let Ok(ov) = serde_json::from_str::<RuntimeOverrides>(&raw) else {
+            warn!(path = %p.display(), "failed to parse overrides file; ignoring");
+            return false;
+        };
+
+        let mut rebuilt_sup_provider = None;
+        let mut rebuilt_storage: Option<(Arc<dyn ObjectStore>, usize)> = None;
+        {
+            let mut cfg = self.inner.runtime_config.write().unwrap();
+            if let Some(ref sm) = ov.supervisor_model {
+                *self.inner.supervisor_model.write().unwrap() = sm.clone();
+                if let Some(slot) = cfg.supervisor.as_mut() {
+                    slot.model = sm.clone();
+                }
+            }
+            for (tier_key, m_ov) in &ov.models {
+                let target_slot = match tier_key.as_str() {
+                    "supervisor" => &mut cfg.supervisor,
+                    "weak" => &mut cfg.models.weak,
+                    "medium" => &mut cfg.models.medium,
+                    "strong" => &mut cfg.models.strong,
+                    _ => continue,
+                };
+                let existing_key = target_slot.as_ref().and_then(|s| s.api_key.clone());
+                let existing_env = target_slot.as_ref().and_then(|s| s.api_key_env.clone());
+                let next_slot = ModelSlotConfig {
+                    provider: m_ov.provider,
+                    model: m_ov.model.clone(),
+                    base_url: m_ov.base_url.clone(),
+                    api_key_env: existing_env,
+                    api_key: existing_key,
+                    max_rpm: m_ov.max_rpm.max(1),
+                };
+                if tier_key == "supervisor" {
+                    *self.inner.supervisor_model.write().unwrap() = next_slot.model.clone();
+                    rebuilt_sup_provider = Some(next_slot.build_provider());
+                }
+                *target_slot = Some(next_slot);
+            }
+            if let Some(ref st_ov) = ov.storage {
+                cfg.storage.backend = st_ov.backend;
+                cfg.storage.local_dir = st_ov.local_dir.clone();
+                cfg.storage.inline_preview_chars = st_ov.inline_preview_chars.max(64);
+                cfg.storage.endpoint = st_ov.endpoint.clone();
+                cfg.storage.bucket = st_ov.bucket.clone();
+                cfg.storage.region = st_ov.region.clone();
+                cfg.storage.prefix = st_ov.prefix.clone();
+                cfg.storage.auth_scheme = st_ov.auth_scheme.clone();
+                cfg.storage.path_style = st_ov.path_style;
+                cfg.storage.public_base_url = st_ov.public_base_url.clone();
+                if let Ok(store) = build_object_store(&cfg.storage) {
+                    rebuilt_storage = Some((store, cfg.storage.inline_preview_chars));
+                }
+            }
+            if let Some(ref n_ov) = ov.notifications {
+                cfg.notifications.enabled = n_ov.enabled;
+                cfg.notifications.provider = n_ov.provider;
+                if n_ov.webhook_url.is_some() {
+                    cfg.notifications.webhook_url = n_ov.webhook_url.clone();
+                }
+                cfg.notifications.notify_on_complete = n_ov.notify_on_complete;
+                cfg.notifications.notify_on_failure = n_ov.notify_on_failure;
+                cfg.notifications.notify_on_approval = n_ov.notify_on_approval;
+                cfg.notifications.notify_on_low_balance = n_ov.notify_on_low_balance;
+            }
+        }
+        if let Some(sup_p) = rebuilt_sup_provider {
+            *self.inner.strong_provider.write().unwrap() = sup_p;
+        }
+        if let Some((store, preview)) = rebuilt_storage {
+            self.set_object_store(store, preview);
+        }
+        *self.inner.overrides.write().unwrap() = ov;
+        true
+    }
+
+    fn persist_overrides(&self) {
+        let Some(path) = self.inner.overrides_path.read().unwrap().clone() else {
+            return;
+        };
+        let snap = self.inner.overrides.read().unwrap().clone();
+        if let Ok(json) = serde_json::to_string_pretty(&snap) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, &json);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    /// Removes persisted runtime overrides so the next restart uses pure `aimp.toml` defaults.
+    pub fn clear_overrides(&self) -> bool {
+        *self.inner.overrides.write().unwrap() = RuntimeOverrides::default();
+        if let Some(path) = self.inner.overrides_path.read().unwrap().clone() {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_runtime_endpoint_info(&self, bind_addr: impl Into<String>, auth_enabled: bool) {
@@ -976,8 +1212,11 @@ impl KernelEngine {
                 output: None,
                 artifact_uri: None,
                 html_artifact_uri: None,
+                artifact_bundle_uri: None,
+                artifact_files: Vec::new(),
                 output_bytes: None,
                 error: None,
+                resume_after: None,
                 created_at: now,
                 updated_at: now,
             };
@@ -1089,6 +1328,141 @@ impl KernelEngine {
 
         self.schedule_ready_tasks();
         Ok(updated)
+    }
+
+    /// Manually (or automatically) resumes a `PausedQuota`, `Failed`, `Orphaned`, or `Killed`
+    /// process back to `Pending` so the scheduler immediately re-dispatches it.
+    pub fn resume_process(&self, process_id: ProcessId) -> Result<ProcessRecord, KernelError> {
+        let (updated, needs_supervisor) = {
+            let mut procs = self.inner.processes.write().unwrap();
+            let proc = procs
+                .get_mut(&process_id)
+                .ok_or(KernelError::ProcessNotFound(process_id))?;
+            if matches!(
+                proc.state,
+                ProcessState::Running
+                    | ProcessState::Scheduled
+                    | ProcessState::Migrating
+                    | ProcessState::Completed
+            ) {
+                return Ok(proc.clone());
+            }
+            let was_terminal = proc.state.is_terminal();
+            proc.state = ProcessState::Pending;
+            proc.node_id = None;
+            proc.container_id = None;
+            proc.error = None;
+            proc.resume_after = None;
+            proc.updated_at = Utc::now();
+            (proc.clone(), was_terminal)
+        };
+
+        if needs_supervisor {
+            if let Some(unit) = self.inner.task_units.read().unwrap().get(&process_id).cloned() {
+                let sup_key = format!("{}:{}", updated.graph_id, unit.id);
+                if !self.inner.supervisors.read().unwrap().contains_key(&sup_key) {
+                    let policy_cfg = PolicyConfig {
+                        budget: unit.budget.clone(),
+                        ..PolicyConfig::default()
+                    };
+                    if let Ok(sup) = TaskSupervisor::new(
+                        unit.id.clone(),
+                        unit.description.clone(),
+                        unit.acceptance.clone(),
+                        policy_cfg,
+                        self.current_strong_provider(),
+                        self.current_supervisor_model(),
+                        self.inner.audit.clone(),
+                    ) {
+                        self.inner.supervisors.write().unwrap().insert(sup_key, sup);
+                    }
+                }
+            }
+        }
+
+        self.persist_process_update(&updated);
+        self.push_log(
+            Some(process_id),
+            Some(updated.task_id.clone()),
+            "quota",
+            "resumed hibernated/failed process -> Pending",
+        );
+        self.schedule_ready_tasks();
+        Ok(updated)
+    }
+
+    /// Resumes every process currently hibernating in `ProcessState::PausedQuota`.
+    pub fn resume_all_paused_quota(&self, reason: &str) -> Vec<ProcessId> {
+        let pids: Vec<ProcessId> = {
+            let procs = self.inner.processes.read().unwrap();
+            procs
+                .values()
+                .filter(|p| p.state == ProcessState::PausedQuota)
+                .map(|p| p.process_id)
+                .collect()
+        };
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        let mut resumed = Vec::with_capacity(pids.len());
+        for pid in pids {
+            if self.resume_process(pid).is_ok() {
+                resumed.push(pid);
+            }
+        }
+        if !resumed.is_empty() {
+            self.push_log(
+                None,
+                None,
+                "quota",
+                format!("resumed {} PausedQuota process(es): {reason}", resumed.len()),
+            );
+        }
+        resumed
+    }
+
+    /// Checks all `PausedQuota` processes and automatically resurrects any whose cooldown timer
+    /// has expired (`resume_after <= now`) OR when upstream provider balance recovers to `Available`.
+    pub async fn try_auto_resume_paused_quota(&self, check_balances: bool) -> usize {
+        let paused: Vec<(ProcessId, Option<DateTime<Utc>>)> = {
+            let procs = self.inner.processes.read().unwrap();
+            procs
+                .values()
+                .filter(|p| p.state == ProcessState::PausedQuota)
+                .map(|p| (p.process_id, p.resume_after))
+                .collect()
+        };
+        if paused.is_empty() {
+            return 0;
+        }
+
+        let now = Utc::now();
+        let mut resumed_count = 0usize;
+        let mut still_waiting = 0usize;
+
+        for (pid, resume_after) in paused {
+            if resume_after.map(|t| t <= now).unwrap_or(false) {
+                if self.resume_process(pid).is_ok() {
+                    resumed_count += 1;
+                }
+            } else {
+                still_waiting += 1;
+            }
+        }
+
+        if still_waiting > 0 && check_balances {
+            let balances = self.provider_balances(true).await;
+            let any_available = balances
+                .iter()
+                .any(|b| b.status == BalanceStatus::Available);
+            if any_available {
+                let extra =
+                    self.resume_all_paused_quota("upstream provider balance recovered to Available");
+                resumed_count += extra.len();
+            }
+        }
+
+        resumed_count
     }
 
     pub fn schedule_ready_tasks(&self) {
@@ -1304,13 +1678,39 @@ impl KernelEngine {
         output: Option<String>,
         error: Option<String>,
     ) {
+        self.handle_process_update_with_resume(
+            node_id,
+            process_id,
+            state,
+            container_id,
+            checkpoint,
+            output,
+            error,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_process_update_with_resume(
+        &self,
+        node_id: &str,
+        process_id: ProcessId,
+        state: ProcessState,
+        container_id: Option<String>,
+        checkpoint: Option<Checkpoint>,
+        output: Option<String>,
+        error: Option<String>,
+        resume_after: Option<DateTime<Utc>>,
+    ) {
         let mut updated_record = None;
         let mut became_terminal = false;
+        let mut became_paused_quota = false;
 
         {
             let mut procs = self.inner.processes.write().unwrap();
             if let Some(proc) = procs.get_mut(&process_id) {
                 let was_terminal = proc.state.is_terminal();
+                let was_paused_quota = proc.state == ProcessState::PausedQuota;
                 proc.state = state;
                 if let Some(cid) = container_id.clone() {
                     proc.container_id = Some(cid);
@@ -1340,10 +1740,18 @@ impl KernelEngine {
                 if error.is_some() {
                     proc.error = error.clone();
                 }
+                proc.resume_after = if state == ProcessState::PausedQuota {
+                    Some(resume_after.unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(5)))
+                } else {
+                    None
+                };
                 proc.updated_at = Utc::now();
                 updated_record = Some(proc.clone());
                 if !was_terminal && state.is_terminal() {
                     became_terminal = true;
+                }
+                if !was_paused_quota && state == ProcessState::PausedQuota {
+                    became_paused_quota = true;
                 }
             }
         }
@@ -1352,6 +1760,7 @@ impl KernelEngine {
             self.persist_process_update(&rec);
             let graph_id = rec.graph_id;
             let task_id = rec.task_id;
+            let rec_resume_after = rec.resume_after;
 
             if let Some(cid) = container_id {
                 if state == ProcessState::Running {
@@ -1366,6 +1775,40 @@ impl KernelEngine {
                         },
                     );
                 }
+            }
+
+            if became_paused_quota {
+                if let Some(node) = self.inner.nodes.write().unwrap().get_mut(node_id) {
+                    node.info.metrics.active_processes =
+                        node.info.metrics.active_processes.saturating_sub(1);
+                }
+                let owner = format!("proc:{process_id}");
+                for lease in self.inner.leases.release_owner(&owner) {
+                    let _ = self.inner.audit.append(
+                        Some(graph_id),
+                        Some(task_id.clone()),
+                        "kernel",
+                        AuditEvent::LeaseReleased {
+                            lease_id: lease.lease_id,
+                            owner: lease.owner,
+                        },
+                    );
+                }
+                let resume_str = rec_resume_after
+                    .map(|t| t.format("%H:%M:%S UTC").to_string())
+                    .unwrap_or_else(|| "cooldown".into());
+                let reason_text = error
+                    .clone()
+                    .unwrap_or_else(|| "all model quotas exhausted".into());
+                self.push_log(
+                    Some(process_id),
+                    Some(task_id.clone()),
+                    "quota",
+                    format!("hibernated (PausedQuota) until {resume_str}; leases released: {reason_text}"),
+                );
+                self.maybe_notify_quota_paused(&task_id, &reason_text, rec_resume_after);
+                self.schedule_ready_tasks();
+                return;
             }
 
             if became_terminal {
@@ -1462,12 +1905,68 @@ impl KernelEngine {
         &self,
         node_id: &str,
         process_id: ProcessId,
+        state: ProcessState,
+        container_id: Option<String>,
+        checkpoint: Option<Checkpoint>,
+        output: Option<String>,
+        error: Option<String>,
+        patch: Option<String>,
+    ) {
+        self.handle_process_update_with_patch_and_resume(
+            node_id,
+            process_id,
+            state,
+            container_id,
+            checkpoint,
+            output,
+            error,
+            patch,
+            None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_process_update_with_patch_and_resume(
+        &self,
+        node_id: &str,
+        process_id: ProcessId,
+        state: ProcessState,
+        container_id: Option<String>,
+        checkpoint: Option<Checkpoint>,
+        output: Option<String>,
+        error: Option<String>,
+        patch: Option<String>,
+        resume_after: Option<DateTime<Utc>>,
+    ) {
+        self.handle_process_update_full(
+            node_id,
+            process_id,
+            state,
+            container_id,
+            checkpoint,
+            output,
+            error,
+            patch,
+            resume_after,
+            Vec::new(),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_process_update_full(
+        &self,
+        node_id: &str,
+        process_id: ProcessId,
         mut state: ProcessState,
         container_id: Option<String>,
         checkpoint: Option<Checkpoint>,
         mut output: Option<String>,
         mut error: Option<String>,
         patch: Option<String>,
+        resume_after: Option<DateTime<Utc>>,
+        artifact_files: Vec<ArtifactFilePayload>,
     ) {
         if state == ProcessState::Completed {
             if let Some(patch_str) = patch.filter(|p| !p.trim().is_empty()) {
@@ -1543,6 +2042,33 @@ impl KernelEngine {
             }
         }
 
+        // Archive any captured real workspace files (source code, configs, images, binaries)
+        // to ObjectStore + build a universal UTF-8 ZIP bundle BEFORE finalizing the process record.
+        if state == ProcessState::Completed && !artifact_files.is_empty() {
+            if let Some((archived_entries, zip_uri)) = self
+                .archive_real_artifact_files(process_id, output.as_deref(), &artifact_files)
+                .await
+            {
+                let count = archived_entries.len();
+                {
+                    let mut procs = self.inner.processes.write().unwrap();
+                    if let Some(p) = procs.get_mut(&process_id) {
+                        p.artifact_files = archived_entries;
+                        p.artifact_bundle_uri = zip_uri.clone();
+                    }
+                }
+                self.push_log(
+                    Some(process_id),
+                    None,
+                    "artifacts",
+                    format!(
+                        "archived {count} real file(s) -> {}",
+                        zip_uri.as_deref().unwrap_or("object_store")
+                    ),
+                );
+            }
+        }
+
         // Offload bulky completed deliverables to ObjectStore (OSS / S3 / Local) BEFORE
         // persisting to SQLite so the control-plane DB only retains a compact preview + URI.
         if state == ProcessState::Completed {
@@ -1581,7 +2107,7 @@ impl KernelEngine {
             }
         }
 
-        self.handle_process_update(
+        self.handle_process_update_with_resume(
             node_id,
             process_id,
             state,
@@ -1589,6 +2115,7 @@ impl KernelEngine {
             checkpoint,
             output,
             error,
+            resume_after,
         );
     }
 
@@ -1646,17 +2173,386 @@ impl KernelEngine {
             }
         };
 
-        let mut html_uri = None;
-        if let Some(html_doc) = extract_html_document(clean_body) {
-            let html_key = format!("{folder}/{:02}_{safe_task}.html", unit_idx + 1);
-            if let Ok(uri) = store
-                .put_object(&html_key, html_doc.as_bytes(), "text/html; charset=utf-8")
-                .await
-            {
-                html_uri = Some(uri);
+        let Some(html_doc) = extract_html_document(clean_body) else {
+            return Some((art_uri, None, byte_len));
+        };
+        let html_key = format!("{folder}/{:02}_{safe_task}.html", unit_idx + 1);
+        let html_uri = store
+            .put_object(&html_key, html_doc.as_bytes(), "text/html; charset=utf-8")
+            .await
+            .ok();
+        Some((art_uri, html_uri, byte_len))
+    }
+
+    async fn archive_real_artifact_files(
+        &self,
+        process_id: ProcessId,
+        raw_output: Option<&str>,
+        payloads: &[ArtifactFilePayload],
+    ) -> Option<(Vec<ArtifactFileEntry>, Option<String>)> {
+        let (graph_id, task_id, graph_title, unit_idx) = {
+            let procs = self.inner.processes.read().unwrap();
+            let p = procs.get(&process_id)?;
+            let graphs = self.inner.graphs.read().unwrap();
+            let (title, idx) = graphs
+                .get(&p.graph_id)
+                .map(|g| {
+                    let i = g
+                        .units
+                        .iter()
+                        .position(|u| u.id == p.task_id)
+                        .unwrap_or(0);
+                    (g.title.clone(), i)
+                })
+                .unwrap_or_else(|| ("graph".into(), 0));
+            (p.graph_id, p.task_id.clone(), title, idx)
+        };
+
+        let store = self.object_store();
+        let short = &graph_id.simple().to_string()[..8];
+        let safe_task: String = task_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe_title: String = graph_title
+            .chars()
+            .filter(|c| {
+                c.is_ascii_alphanumeric()
+                    || *c == '_'
+                    || *c == '-'
+                    || ('\u{4E00}'..='\u{9FFF}').contains(c)
+            })
+            .take(28)
+            .collect();
+        let folder = if safe_title.is_empty() {
+            short.to_string()
+        } else {
+            format!("{short}_{safe_title}")
+        };
+        let task_prefix = format!("{folder}/{:02}_{safe_task}", unit_idx + 1);
+
+        let mut archived = Vec::with_capacity(payloads.len());
+        let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(payloads.len() + 1);
+
+        for item in payloads {
+            let clean_rel = item
+                .path
+                .replace('\\', "/")
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .collect::<Vec<_>>()
+                .join("/");
+            if clean_rel.is_empty() {
+                continue;
+            }
+            let Ok(bytes) = decode_base64(&item.content_base64) else {
+                continue;
+            };
+            let key = format!("{task_prefix}/files/{clean_rel}");
+            let uri = match store.put_object(&key, &bytes, &item.content_type).await {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    warn!(%process_id, path = %clean_rel, %err, "failed to upload artifact file");
+                    None
+                }
+            };
+            zip_entries.push((clean_rel.clone(), bytes));
+            archived.push(ArtifactFileEntry {
+                path: clean_rel,
+                size_bytes: item.size_bytes,
+                sha256: item.sha256.clone(),
+                content_type: item.content_type.clone(),
+                is_binary: item.is_binary,
+                uri,
+            });
+        }
+
+        if let Some(out) = raw_output {
+            let clean_body = strip_node_prefix(out);
+            if !clean_body.trim().is_empty() {
+                zip_entries.push(("_REPORT.md".into(), clean_body.as_bytes().to_vec()));
             }
         }
-        Some((art_uri, html_uri, byte_len))
+
+        let zip_uri = if !zip_entries.is_empty() {
+            let zip_bytes = build_zip_archive(&zip_entries);
+            let zip_key = format!("{task_prefix}_bundle.zip");
+            store
+                .put_object(&zip_key, &zip_bytes, "application/zip")
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        Some((archived, zip_uri))
+    }
+
+    /// Lists all real archived files for a process (synthesizing virtual `output.md` / `preview.html`
+    /// entries for text-only tasks so the universal Artifact Explorer handles every task uniformly).
+    pub fn process_files(&self, process_id: ProcessId) -> Result<ProcessFilesResponse, KernelError> {
+        let proc = self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .get(&process_id)
+            .cloned()
+            .ok_or(KernelError::ProcessNotFound(process_id))?;
+
+        let mut files = proc.artifact_files.clone();
+        if files.is_empty() {
+            if let Some(ref out) = proc.output {
+                if !out.trim().is_empty() {
+                    files.push(ArtifactFileEntry {
+                        path: "output.md".into(),
+                        size_bytes: proc.output_bytes.unwrap_or(out.len() as u64),
+                        sha256: String::new(),
+                        content_type: "text/markdown; charset=utf-8".into(),
+                        is_binary: false,
+                        uri: proc.artifact_uri.clone(),
+                    });
+                    if proc.html_artifact_uri.is_some() || extract_html_document(out).is_some() {
+                        files.push(ArtifactFileEntry {
+                            path: "preview.html".into(),
+                            size_bytes: 0,
+                            sha256: String::new(),
+                            content_type: "text/html; charset=utf-8".into(),
+                            is_binary: false,
+                            uri: proc.html_artifact_uri.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(ProcessFilesResponse {
+            process_id,
+            graph_id: proc.graph_id,
+            task_id: proc.task_id,
+            bundle_uri: proc.artifact_bundle_uri,
+            storage_backend: self.object_store().backend_label(),
+            files,
+        })
+    }
+
+    /// Reads raw bytes of a single archived file for preview or download (with path traversal checks).
+    pub async fn read_process_file(
+        &self,
+        process_id: ProcessId,
+        rel_path: &str,
+    ) -> Result<(Vec<u8>, String, String), KernelError> {
+        let clean_rel = rel_path
+            .replace('\\', "/")
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        if clean_rel.is_empty() || clean_rel.split('/').any(|s| s == "..") {
+            return Err(KernelError::SupervisorInit(
+                "invalid artifact file path".into(),
+            ));
+        }
+
+        let proc = self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .get(&process_id)
+            .cloned()
+            .ok_or(KernelError::ProcessNotFound(process_id))?;
+
+        let store = self.object_store();
+        if let Some(entry) = proc.artifact_files.iter().find(|f| f.path == clean_rel) {
+            if let Some(ref uri) = entry.uri {
+                if let Some(key) = store.key_from_uri(uri) {
+                    if let Ok(bytes) = store.get_object(&key).await {
+                        let fname = clean_rel
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("artifact.bin")
+                            .to_string();
+                        return Ok((bytes, entry.content_type.clone(), fname));
+                    }
+                }
+            }
+        }
+
+        if clean_rel == "output.md" {
+            let full = self.fetch_process_output(process_id).await?;
+            let clean = strip_node_prefix(&full.output).as_bytes().to_vec();
+            return Ok((
+                clean,
+                "text/markdown; charset=utf-8".into(),
+                format!("{}.md", proc.task_id),
+            ));
+        }
+        if clean_rel == "preview.html" {
+            if let Some(ref uri) = proc.html_artifact_uri {
+                if let Some(key) = store.key_from_uri(uri) {
+                    if let Ok(bytes) = store.get_object(&key).await {
+                        return Ok((
+                            bytes,
+                            "text/html; charset=utf-8".into(),
+                            format!("{}.html", proc.task_id),
+                        ));
+                    }
+                }
+            }
+            let full = self.fetch_process_output(process_id).await?;
+            if let Some(html) = extract_html_document(&full.output) {
+                return Ok((
+                    html.into_bytes(),
+                    "text/html; charset=utf-8".into(),
+                    format!("{}.html", proc.task_id),
+                ));
+            }
+        }
+
+        Err(KernelError::SupervisorInit(format!(
+            "artifact file not found: {clean_rel}"
+        )))
+    }
+
+    /// Returns a complete `.zip` bundle for a single process (reading cached OSS zip or building on-the-fly).
+    pub async fn build_process_zip(
+        &self,
+        process_id: ProcessId,
+    ) -> Result<(Vec<u8>, String), KernelError> {
+        let proc = self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .get(&process_id)
+            .cloned()
+            .ok_or(KernelError::ProcessNotFound(process_id))?;
+
+        let safe_name: String = proc
+            .task_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let filename = format!("{safe_name}_artifacts.zip");
+
+        let store = self.object_store();
+        if let Some(ref uri) = proc.artifact_bundle_uri {
+            if let Some(key) = store.key_from_uri(uri) {
+                if let Ok(bytes) = store.get_object(&key).await {
+                    return Ok((bytes, filename));
+                }
+            }
+        }
+
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for f in &proc.artifact_files {
+            if let Some(ref uri) = f.uri {
+                if let Some(key) = store.key_from_uri(uri) {
+                    if let Ok(bytes) = store.get_object(&key).await {
+                        entries.push((f.path.clone(), bytes));
+                    }
+                }
+            }
+        }
+        if let Ok(full) = self.fetch_process_output(process_id).await {
+            let clean = strip_node_prefix(&full.output);
+            if !clean.trim().is_empty() {
+                entries.push((format!("{safe_name}.md"), clean.as_bytes().to_vec()));
+                if let Some(html) = extract_html_document(clean) {
+                    entries.push((format!("{safe_name}.html"), html.into_bytes()));
+                }
+            }
+        }
+
+        Ok((build_zip_archive(&entries), filename))
+    }
+
+    /// Packs every squad's real files and deliverable reports for a TaskGraph into one `.zip`.
+    pub async fn build_graph_zip(&self, graph_id: Uuid) -> Result<(Vec<u8>, String), KernelError> {
+        let graph = self
+            .inner
+            .graphs
+            .read()
+            .unwrap()
+            .get(&graph_id)
+            .cloned()
+            .ok_or_else(|| KernelError::SupervisorInit(format!("graph {graph_id} not found")))?;
+
+        let procs = self.graph_processes(graph_id);
+        let store = self.object_store();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut readme = format!(
+            "# {}\n\n- Graph ID: `{}`\n- Storage: `{}`\n\n## Squads & Files\n\n",
+            graph.title,
+            graph_id,
+            store.backend_label()
+        );
+
+        for (idx, p) in procs.iter().enumerate() {
+            let safe_task: String = p
+                .task_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let prefix = format!("{:02}_{safe_task}", idx + 1);
+            readme.push_str(&format!(
+                "### {:02}. `{}` ({:?})\n",
+                idx + 1,
+                p.task_id,
+                p.state
+            ));
+
+            for f in &p.artifact_files {
+                if let Some(ref uri) = f.uri {
+                    if let Some(key) = store.key_from_uri(uri) {
+                        if let Ok(bytes) = store.get_object(&key).await {
+                            let zp = format!("{prefix}/{}", f.path);
+                            readme.push_str(&format!("- `{zp}` ({} bytes)\n", bytes.len()));
+                            entries.push((zp, bytes));
+                        }
+                    }
+                }
+            }
+
+            if let Ok(full) = self.fetch_process_output(p.process_id).await {
+                let clean = strip_node_prefix(&full.output);
+                if !clean.trim().is_empty() {
+                    let md_path = format!("{prefix}/report.md");
+                    readme.push_str(&format!("- `{md_path}`\n"));
+                    entries.push((md_path, clean.as_bytes().to_vec()));
+                    if let Some(html) = extract_html_document(clean) {
+                        let html_path = format!("{prefix}/preview.html");
+                        readme.push_str(&format!("- `{html_path}`\n"));
+                        entries.push((html_path, html.into_bytes()));
+                    }
+                }
+            }
+            readme.push('\n');
+        }
+
+        entries.insert(0, ("README.md".into(), readme.into_bytes()));
+        let short = &graph_id.simple().to_string()[..8];
+        let filename = format!("aimp_{short}_deliverables.zip");
+        Ok((build_zip_archive(&entries), filename))
     }
 
     /// Loads full deliverable output on demand from ObjectStore (OSS / S3 / Local) when offloaded,
@@ -2664,7 +3560,11 @@ impl KernelEngine {
         let graphs_total = self.inner.graphs.read().unwrap().len();
         let procs = self.inner.processes.read().unwrap();
         let mut processes_by_state = BTreeMap::new();
+        let mut paused_quota_processes = 0usize;
         for p in procs.values() {
+            if p.state == ProcessState::PausedQuota {
+                paused_quota_processes += 1;
+            }
             *processes_by_state
                 .entry(format!("{:?}", p.state).to_lowercase())
                 .or_insert(0) += 1;
@@ -2697,6 +3597,7 @@ impl KernelEngine {
             graphs_total,
             processes_total: procs.len(),
             processes_by_state,
+            paused_quota_processes,
             active_leases: self.inner.leases.active_leases().len(),
             pending_approvals: self.inner.pending_approvals.read().unwrap().len(),
             total_tokens: costs.total_tokens,
@@ -2829,36 +3730,78 @@ impl KernelEngine {
                 .map(|k| (s.provider, s.base_url.clone(), k))
         });
 
-        let mut models = Vec::new();
-        for (tier_label, slot_opt) in [
-            ("supervisor", cfg.supervisor.as_ref()),
-            ("weak", cfg.models.weak.as_ref()),
-            ("medium", cfg.models.medium.as_ref()),
-            ("strong", cfg.models.strong.as_ref()),
-        ] {
-            if let Some(slot) = slot_opt {
+        let empty_fbs: Vec<ModelSlotConfig> = Vec::new();
+        let build_masked = |tier_label: &str,
+                            slot: &ModelSlotConfig,
+                            override_model: Option<String>,
+                            fbs: &[ModelSlotConfig]|
+         -> MaskedModelSlotView {
+            let resolve_for = |s: &ModelSlotConfig| {
                 let inherited = sup_fallback.as_ref().and_then(|(p, b, k)| {
-                    if *p == slot.provider && *b == slot.base_url {
+                    if *p == s.provider && *b == s.base_url {
                         Some(k.clone())
                     } else {
                         None
                     }
                 });
-                let resolved = slot.resolve_api_key().or(inherited);
-                models.push(MaskedModelSlotView {
-                    tier: tier_label.to_string(),
-                    provider: format!("{:?}", slot.provider).to_lowercase(),
-                    model: if tier_label == "supervisor" {
-                        sup_model.clone()
-                    } else {
-                        slot.model.clone()
-                    },
-                    base_url: slot.base_url.clone(),
-                    key_configured: resolved.is_some()
-                        || slot.provider == aimp_model::ProviderKind::Mock,
-                    key_masked: resolved.as_deref().map(mask_secret),
-                    max_rpm: slot.max_rpm,
-                });
+                s.resolve_api_key().or(inherited)
+            };
+            let resolved = resolve_for(slot);
+            let fb_views = fbs
+                .iter()
+                .enumerate()
+                .map(|(i, fb)| {
+                    let fb_res = resolve_for(fb);
+                    MaskedModelSlotView {
+                        tier: format!("{tier_label}_fallback_{}", i + 1),
+                        provider: format!("{:?}", fb.provider).to_lowercase(),
+                        model: fb.model.clone(),
+                        base_url: fb.base_url.clone(),
+                        api_key_env: fb.api_key_env.clone(),
+                        key_configured: fb_res.is_some()
+                            || fb.provider == aimp_model::ProviderKind::Mock,
+                        key_masked: fb_res.as_deref().map(mask_secret),
+                        max_rpm: fb.max_rpm,
+                        fallbacks: Vec::new(),
+                    }
+                })
+                .collect();
+            MaskedModelSlotView {
+                tier: tier_label.to_string(),
+                provider: format!("{:?}", slot.provider).to_lowercase(),
+                model: override_model.unwrap_or_else(|| slot.model.clone()),
+                base_url: slot.base_url.clone(),
+                api_key_env: slot.api_key_env.clone(),
+                key_configured: resolved.is_some()
+                    || slot.provider == aimp_model::ProviderKind::Mock,
+                key_masked: resolved.as_deref().map(mask_secret),
+                max_rpm: slot.max_rpm,
+                fallbacks: fb_views,
+            }
+        };
+
+        let mut models = Vec::new();
+        for (tier_label, slot_opt, fbs) in [
+            ("supervisor", cfg.supervisor.as_ref(), &empty_fbs),
+            ("weak", cfg.models.weak.as_ref(), &cfg.models.weak_fallbacks),
+            (
+                "medium",
+                cfg.models.medium.as_ref(),
+                &cfg.models.medium_fallbacks,
+            ),
+            (
+                "strong",
+                cfg.models.strong.as_ref(),
+                &cfg.models.strong_fallbacks,
+            ),
+        ] {
+            if let Some(slot) = slot_opt {
+                let ov_model = if tier_label == "supervisor" {
+                    Some(sup_model.clone())
+                } else {
+                    None
+                };
+                models.push(build_masked(tier_label, slot, ov_model, fbs));
             }
         }
 
@@ -2947,7 +3890,23 @@ impl KernelEngine {
         let probe = probe_object_store(new_store.as_ref()).await;
 
         self.set_object_store(new_store, next.inline_preview_chars);
-        self.inner.runtime_config.write().unwrap().storage = next;
+        self.inner.runtime_config.write().unwrap().storage = next.clone();
+        {
+            let mut ov = self.inner.overrides.write().unwrap();
+            ov.storage = Some(StorageOverride {
+                backend: next.backend,
+                local_dir: next.local_dir.clone(),
+                inline_preview_chars: next.inline_preview_chars,
+                endpoint: next.endpoint.clone(),
+                bucket: next.bucket.clone(),
+                region: next.region.clone(),
+                prefix: next.prefix.clone(),
+                auth_scheme: next.auth_scheme.clone(),
+                path_style: next.path_style,
+                public_base_url: next.public_base_url.clone(),
+            });
+        }
+        self.persist_overrides();
 
         self.push_log(
             None,
@@ -2981,6 +3940,8 @@ impl KernelEngine {
             if let Some(slot) = self.inner.runtime_config.write().unwrap().supervisor.as_mut() {
                 slot.model = trimmed.clone();
             }
+            self.inner.overrides.write().unwrap().supervisor_model = Some(trimmed.clone());
+            self.persist_overrides();
             self.push_log(
                 None,
                 None,
@@ -3188,6 +4149,48 @@ impl KernelEngine {
             };
             *target_slot = Some(next_slot.clone());
 
+            if let Some(fb_inputs) = req.fallbacks.as_ref() {
+                let target_fbs_opt = match tier_key.as_str() {
+                    "weak" => Some(&mut cfg.models.weak_fallbacks),
+                    "medium" => Some(&mut cfg.models.medium_fallbacks),
+                    "strong" => Some(&mut cfg.models.strong_fallbacks),
+                    _ => None,
+                };
+                if let Some(target_fbs) = target_fbs_opt {
+                    let existing_fbs = target_fbs.clone();
+                    let mut next_fbs = Vec::with_capacity(fb_inputs.len());
+                    for (idx, fb) in fb_inputs.iter().enumerate() {
+                        let m = fb.model.trim();
+                        if m.is_empty() {
+                            continue;
+                        }
+                        let prev_key = existing_fbs
+                            .get(idx)
+                            .and_then(|s| s.resolve_api_key())
+                            .or_else(|| effective_key.clone());
+                        let fb_key = fb
+                            .api_key
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(prev_key);
+                        next_fbs.push(ModelSlotConfig {
+                            provider: fb.provider,
+                            model: m.to_string(),
+                            base_url: fb
+                                .base_url
+                                .clone()
+                                .filter(|s| !s.trim().is_empty()),
+                            api_key_env: existing_fbs
+                                .get(idx)
+                                .and_then(|s| s.api_key_env.clone()),
+                            api_key: fb_key,
+                            max_rpm: fb.max_rpm.unwrap_or(60).max(1),
+                        });
+                    }
+                    *target_fbs = next_fbs;
+                }
+            }
+
             let bt = match tier_key.as_str() {
                 "weak" => Some(ModelTier::Weak),
                 "medium" => Some(ModelTier::Medium),
@@ -3196,6 +4199,18 @@ impl KernelEngine {
             };
             (effective_key, next_slot, bt)
         };
+
+        if req.persist_to_toml {
+            let source = self.inner.config_source.read().unwrap().clone();
+            if source != "<defaults>" && !source.trim().is_empty() {
+                let cfg_snap = self.inner.runtime_config.read().unwrap().clone();
+                if let Err(err) = save_config_to_toml(&source, &cfg_snap) {
+                    return Err(KernelError::InvalidConfig(format!(
+                        "failed to persist config to '{source}': {err}"
+                    )));
+                }
+            }
+        }
 
         if tier_key == "supervisor" {
             *self.inner.supervisor_model.write().unwrap() = model_name.clone();
@@ -3222,6 +4237,22 @@ impl KernelEngine {
         }
 
         *self.inner.balance_cache.write().unwrap() = None;
+        {
+            let mut ov = self.inner.overrides.write().unwrap();
+            ov.models.insert(
+                tier_key.clone(),
+                ModelSlotOverride {
+                    provider: final_slot.provider,
+                    model: final_slot.model.clone(),
+                    base_url: final_slot.base_url.clone(),
+                    max_rpm: final_slot.max_rpm,
+                },
+            );
+            if tier_key == "supervisor" {
+                ov.supervisor_model = Some(final_slot.model.clone());
+            }
+        }
+        self.persist_overrides();
         self.push_log(
             None,
             None,
@@ -3232,6 +4263,121 @@ impl KernelEngine {
             ),
         );
         Ok(self.runtime_config_view())
+    }
+
+    /// Returns built-in provider presets for one-click setup in the Web Model Management Center.
+    pub fn model_presets(&self) -> Vec<ModelProviderPreset> {
+        builtin_model_presets()
+    }
+
+    /// Runs a live 1-turn smoke-test completion against a configured tier (`supervisor|weak|medium|strong`)
+    /// so operators can verify credentials, latency, and response quality directly from the Web UI.
+    pub async fn test_model_chat(&self, req: ModelTestChatRequest) -> ModelTestChatResponse {
+        let tier_key = req.tier.trim().to_lowercase();
+        let cfg = self.inner.runtime_config.read().unwrap().clone();
+        let sup_key = cfg.supervisor.as_ref().and_then(|s| s.resolve_api_key());
+        let (slot_opt, tier_enum) = match tier_key.as_str() {
+            "supervisor" => (cfg.supervisor.clone(), ModelTier::Strong),
+            "weak" => (cfg.models.weak.clone(), ModelTier::Weak),
+            "medium" => (cfg.models.medium.clone(), ModelTier::Medium),
+            "strong" => (cfg.models.strong.clone(), ModelTier::Strong),
+            _ => {
+                return ModelTestChatResponse {
+                    ok: false,
+                    tier: tier_key,
+                    provider: "-".into(),
+                    model: "-".into(),
+                    latency_ms: 0,
+                    reply_preview: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    error: Some("unknown tier (expected supervisor|weak|medium|strong)".into()),
+                };
+            }
+        };
+
+        let Some(slot) = slot_opt else {
+            return ModelTestChatResponse {
+                ok: false,
+                tier: tier_key,
+                provider: "-".into(),
+                model: "-".into(),
+                latency_ms: 0,
+                reply_preview: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                error: Some("该档位尚未配置任何模型".into()),
+            };
+        };
+
+        let provider_label = format!("{:?}", slot.provider).to_lowercase();
+        let Some(provider) = slot.build_provider_with_fallback(sup_key.as_deref()) else {
+            return ModelTestChatResponse {
+                ok: false,
+                tier: tier_key,
+                provider: provider_label,
+                model: slot.model,
+                latency_ms: 0,
+                reply_preview: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                error: Some("未配置 API Key（请填写密钥或检查环境变量）".into()),
+            };
+        };
+
+        let prompt_text = req
+            .prompt
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Reply with OK and your model name in one concise sentence.".into());
+
+        let llm_req = LlmRequest {
+            model: slot.model.clone(),
+            tier: tier_enum,
+            messages: vec![
+                ChatMessage::system("You are a connectivity test assistant. Keep reply under 25 words."),
+                ChatMessage::user(prompt_text),
+            ],
+            temperature: Some(0.1),
+            max_tokens: Some(64),
+        };
+
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(20);
+        match tokio::time::timeout(timeout, provider.complete(&llm_req)).await {
+            Ok(Ok(resp)) => ModelTestChatResponse {
+                ok: true,
+                tier: tier_key,
+                provider: provider_label,
+                model: slot.model,
+                latency_ms: start.elapsed().as_millis() as u64,
+                reply_preview: Some(resp.content.trim().chars().take(240).collect()),
+                prompt_tokens: resp.prompt_tokens,
+                completion_tokens: resp.completion_tokens,
+                error: None,
+            },
+            Ok(Err(err)) => ModelTestChatResponse {
+                ok: false,
+                tier: tier_key,
+                provider: provider_label,
+                model: slot.model,
+                latency_ms: start.elapsed().as_millis() as u64,
+                reply_preview: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                error: Some(err.to_string()),
+            },
+            Err(_) => ModelTestChatResponse {
+                ok: false,
+                tier: tier_key,
+                provider: provider_label,
+                model: slot.model,
+                latency_ms: start.elapsed().as_millis() as u64,
+                reply_preview: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                error: Some("请求超时（20s）".into()),
+            },
+        }
     }
 
     /// Probes live endpoint reachability & latency for every configured model slot.
@@ -3408,13 +4554,16 @@ impl KernelEngine {
         res
     }
 
-    /// Spawns a lightweight 15-second background loop driving scheduled unattended jobs.
+    /// Spawns a lightweight 15-second background loop driving scheduled unattended jobs
+    /// and automatic `PausedQuota` task resurrection (when cooldown expires or balance recovers).
     pub fn spawn_background_scheduler(&self) -> tokio::task::JoinHandle<()> {
         let engine = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
+                tick_count = tick_count.wrapping_add(1);
                 let due = engine.inner.schedules.due_jobs(Utc::now());
                 for job in due {
                     engine.push_log(
@@ -3425,6 +4574,9 @@ impl KernelEngine {
                     );
                     let _ = engine.run_schedule_now(job.id).await;
                 }
+                // Check cooldown expirations every 15s; probe remote balance APIs every 60s
+                // (only when at least one process is currently in PausedQuota).
+                let _ = engine.try_auto_resume_paused_quota(tick_count.is_multiple_of(4)).await;
             }
         })
     }
@@ -3440,11 +4592,15 @@ impl KernelEngine {
         &self,
         req: NotificationHotUpdateRequest,
     ) -> MaskedNotificationConfigView {
+        let updated_webhook = req
+            .webhook_url
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
         let mut cfg = self.inner.runtime_config.write().unwrap();
         cfg.notifications.enabled = req.enabled;
         cfg.notifications.provider = req.provider;
-        if let Some(url) = req.webhook_url.filter(|s| !s.trim().is_empty()) {
-            cfg.notifications.webhook_url = Some(url.trim().to_string());
+        if let Some(ref url) = updated_webhook {
+            cfg.notifications.webhook_url = Some(url.clone());
         }
         if let Some(v) = req.notify_on_complete {
             cfg.notifications.notify_on_complete = v;
@@ -3458,7 +4614,20 @@ impl KernelEngine {
         if let Some(v) = req.notify_on_low_balance {
             cfg.notifications.notify_on_low_balance = v;
         }
-        MaskedNotificationConfigView::from_section(&cfg.notifications)
+        let view = MaskedNotificationConfigView::from_section(&cfg.notifications);
+        let notif_snap = NotificationOverride {
+            enabled: cfg.notifications.enabled,
+            provider: cfg.notifications.provider,
+            webhook_url: updated_webhook,
+            notify_on_complete: cfg.notifications.notify_on_complete,
+            notify_on_failure: cfg.notifications.notify_on_failure,
+            notify_on_approval: cfg.notifications.notify_on_approval,
+            notify_on_low_balance: cfg.notifications.notify_on_low_balance,
+        };
+        drop(cfg);
+        self.inner.overrides.write().unwrap().notifications = Some(notif_snap);
+        self.persist_overrides();
+        view
     }
 
     pub async fn test_notification(&self) -> NotificationDeliveryResult {
@@ -3555,6 +4724,47 @@ impl KernelEngine {
         });
     }
 
+    fn maybe_notify_quota_paused(
+        &self,
+        task_id: &str,
+        reason: &str,
+        resume_after: Option<DateTime<Utc>>,
+    ) {
+        let notif_cfg = self
+            .inner
+            .runtime_config
+            .read()
+            .unwrap()
+            .notifications
+            .clone();
+        if !notif_cfg.enabled || !notif_cfg.notify_on_low_balance {
+            return;
+        }
+        let bind = self.inner.public_bind_addr.read().unwrap().clone();
+        let resume_desc = resume_after
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .unwrap_or_else(|| "待余额恢复".into());
+        let payload = NotificationPayload {
+            event: NotificationEventKind::LowBalance,
+            title: format!("任务因全线额度耗尽进入休眠：{task_id}"),
+            body: format!(
+                "原因：{reason} | 预计自动恢复：{resume_desc}（已自动释放分布式锁与临时容器）"
+            ),
+            link: Some(format!("http://{bind}/")),
+            timestamp: Utc::now(),
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let res = send_webhook_notification(&notif_cfg, &payload).await;
+            engine.push_log(
+                None,
+                None,
+                "notify",
+                format!("quota webhook {:?} ok={} ({})", res.provider, res.ok, res.detail),
+            );
+        });
+    }
+
     // ---- Asset Library & v1 vs v2 Side-by-Side Diff ----
 
     /// Lists deliverables across all TaskGraphs (including archived graphs) with version-family
@@ -3573,8 +4783,13 @@ impl KernelEngine {
         let mut items: Vec<AssetItem> = procs
             .values()
             .filter(|p| {
-                p.artifact_uri.is_some()
-                    || p.output.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                !p.artifact_files.is_empty()
+                    || p.artifact_bundle_uri.is_some()
+                    || p.artifact_uri.is_some()
+                    || p.output
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
             })
             .filter_map(|p| {
                 let g = graphs.get(&p.graph_id)?;
@@ -3589,6 +4804,9 @@ impl KernelEngine {
                     .map(|s| make_inline_preview(s, 180))
                     .unwrap_or_default();
                 let has_html = p.html_artifact_uri.is_some()
+                    || p.artifact_files
+                        .iter()
+                        .any(|f| f.path.to_ascii_lowercase().ends_with(".html"))
                     || p.output
                         .as_deref()
                         .map(|s| extract_html_document(s).is_some())
@@ -3596,14 +4814,42 @@ impl KernelEngine {
                 if only_html && !has_html {
                     return None;
                 }
+                let mut exts: Vec<String> = p
+                    .artifact_files
+                    .iter()
+                    .filter_map(|f| {
+                        f.path
+                            .rsplit('.')
+                            .next()
+                            .filter(|e| *e != f.path && e.len() <= 8)
+                            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                    })
+                    .collect();
+                exts.sort();
+                exts.dedup();
+                let file_count = if !p.artifact_files.is_empty() {
+                    p.artifact_files.len()
+                } else {
+                    usize::from(
+                        p.artifact_uri.is_some()
+                            || p.output.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+                    ) + usize::from(has_html)
+                };
                 if let Some(ref needle) = q {
+                    let files_joined: String = p
+                        .artifact_files
+                        .iter()
+                        .map(|f| f.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let hay = format!(
-                        "{} {} {} {} {} {}",
+                        "{} {} {} {} {} {} {}",
                         g.title,
                         family,
                         p.task_id,
                         task_name,
                         p.artifact_uri.as_deref().unwrap_or(""),
+                        files_joined,
                         preview
                     )
                     .to_lowercase();
@@ -3622,6 +4868,10 @@ impl KernelEngine {
                     state: p.state,
                     artifact_uri: p.artifact_uri.clone(),
                     html_artifact_uri: p.html_artifact_uri.clone(),
+                    artifact_bundle_uri: p.artifact_bundle_uri.clone(),
+                    file_count,
+                    file_extensions: exts,
+                    artifact_files: p.artifact_files.clone(),
                     output_bytes: p.output_bytes,
                     has_html,
                     preview,
@@ -4609,6 +5859,8 @@ mod tests {
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 api_key: None,
                 max_rpm: Some(120),
+                fallbacks: None,
+                persist_to_toml: false,
             })
             .unwrap();
         assert!(view
@@ -4752,5 +6004,190 @@ mod tests {
         assert!(res.left_html.is_some() && res.right_html.is_some());
         assert_eq!(res.stats.added_lines, 1);
         assert_eq!(res.stats.removed_lines, 1);
+    }
+
+    #[tokio::test]
+    async fn phase14_hot_config_overrides_persist_without_leaking_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ov_path = dir.path().join("aimp.overrides.json");
+        let raw_api_key = "sk-DO_NOT_WRITE_TO_OVERRIDES_999";
+
+        let make_base_cfg = || AimpConfig {
+            supervisor: Some(ModelSlotConfig {
+                provider: ProviderKind::Mock,
+                model: "deepseek-chat".into(),
+                base_url: None,
+                api_key_env: None,
+                api_key: Some(raw_api_key.into()),
+                max_rpm: 60,
+            }),
+            ..Default::default()
+        };
+
+        let e1 = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        e1.attach_runtime_config(make_base_cfg(), Some("base.toml".into()));
+        assert!(!e1.load_overrides_file(&ov_path));
+
+        e1.hot_update_model_tier(ModelTierHotUpdateRequest {
+            tier: "supervisor".into(),
+            provider: ProviderKind::Mock,
+            model: "gemini-2.5-pro".into(),
+            base_url: None,
+            api_key: None,
+            max_rpm: Some(45),
+            fallbacks: None,
+            persist_to_toml: false,
+        })
+        .unwrap();
+        assert!(ov_path.exists());
+        let on_disk = std::fs::read_to_string(&ov_path).unwrap();
+        assert!(on_disk.contains("gemini-2.5-pro"));
+        assert!(!on_disk.contains(raw_api_key));
+
+        // Simulate kernel restart: fresh engine reloads overrides automatically.
+        let e2 = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        e2.attach_runtime_config(make_base_cfg(), Some("base.toml".into()));
+        assert!(e2.load_overrides_file(&ov_path));
+        assert_eq!(e2.overview().supervisor_model, "gemini-2.5-pro");
+
+        assert!(e2.clear_overrides());
+        assert!(!ov_path.exists());
+    }
+
+    #[tokio::test]
+    async fn phase15_paused_quota_releases_leases_and_auto_resumes() {
+        let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        engine.register_node(
+            "node-q".into(),
+            "Quota Node".into(),
+            NodeCapabilities {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu_cores: 4,
+                memory_mb: 16384,
+                gpu_count: 0,
+                runtimes: vec![RuntimeKind::Mock],
+                labels: BTreeMap::new(),
+            },
+            NodeMetrics {
+                cpu_usage_pct: 5.0,
+                free_memory_mb: 8192,
+                active_processes: 0,
+                max_processes: 4,
+            },
+            tx,
+        );
+
+        let graph = TaskGraph::new(
+            "quota-hibernation-test",
+            vec![TaskUnit {
+                id: "q-task".into(),
+                name: "Quota Task".into(),
+                description: "Hibernates on quota exhaustion and auto-resumes".into(),
+                depends_on: vec![],
+                model_tier: ModelTier::Weak,
+                allow_escalation: false,
+                runtime: RuntimeSpec::Mock,
+                worker: WorkerKind::ShellCommand {
+                    command: "echo ok".into(),
+                },
+                resource_claims: vec![aimp_proto::ResourceClaim {
+                    kind: aimp_proto::ResourceKind::FilePath,
+                    key: "repo/src/main.rs".into(),
+                    mode: aimp_proto::LockMode::Exclusive,
+                    ttl_secs: 120,
+                }],
+                budget: BudgetLimit::default(),
+                acceptance: AcceptanceSpec::default(),
+                git_worktree: None,
+                required_labels: BTreeMap::new(),
+            }],
+        );
+        let gid = graph.graph_id;
+        let pid = engine.submit_graph(graph).unwrap()[0].process_id;
+        let _ = rx.try_recv().unwrap();
+        assert_eq!(engine.leases().active_leases().len(), 1);
+
+        // Node reports PausedQuota with an already-expired cooldown (1s in the past)
+        engine
+            .handle_process_update_with_patch_and_resume(
+                "node-q",
+                pid,
+                ProcessState::PausedQuota,
+                None,
+                None,
+                None,
+                Some("HTTP 402 Insufficient Balance".into()),
+                None,
+                Some(Utc::now() - chrono::Duration::seconds(1)),
+            )
+            .await;
+
+        let procs = engine.graph_processes(gid);
+        assert_eq!(procs[0].state, ProcessState::PausedQuota);
+        assert!(procs[0].resume_after.is_some());
+        assert_eq!(engine.overview().paused_quota_processes, 1);
+        // Leases MUST be released immediately upon entering PausedQuota!
+        assert!(engine.leases().active_leases().is_empty());
+
+        // Background auto-resurrection wakes expired PausedQuota and re-dispatches to node!
+        let resumed = engine.try_auto_resume_paused_quota(false).await;
+        assert_eq!(resumed, 1);
+        let procs_after = engine.graph_processes(gid);
+        assert_eq!(procs_after[0].state, ProcessState::Scheduled);
+        assert!(procs_after[0].resume_after.is_none());
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn phase17_model_presets_fallbacks_and_test_chat_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("aimp.test.toml");
+        std::fs::write(&toml_path, aimp_model::EXAMPLE_CONFIG_TOML).unwrap();
+
+        let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        let base_cfg = AimpConfig::load_file(&toml_path).unwrap();
+        engine.attach_runtime_config(base_cfg, Some(toml_path.display().to_string()));
+
+        assert!(engine.model_presets().len() >= 6);
+
+        let updated = engine
+            .hot_update_model_tier(ModelTierHotUpdateRequest {
+                tier: "weak".into(),
+                provider: ProviderKind::Mock,
+                model: "mock-primary-weak".into(),
+                base_url: None,
+                api_key: None,
+                max_rpm: Some(90),
+                fallbacks: Some(vec![FallbackSlotInput {
+                    provider: ProviderKind::Mock,
+                    model: "mock-fallback-ollama".into(),
+                    base_url: Some("http://127.0.0.1:11434/v1".into()),
+                    api_key: None,
+                    max_rpm: Some(120),
+                }]),
+                persist_to_toml: true,
+            })
+            .unwrap();
+        let weak_view = updated.models.iter().find(|m| m.tier == "weak").unwrap();
+        assert_eq!(weak_view.model, "mock-primary-weak");
+        assert_eq!(weak_view.fallbacks.len(), 1);
+        assert_eq!(weak_view.fallbacks[0].model, "mock-fallback-ollama");
+
+        // Persisted TOML round-trips cleanly with fallback intact!
+        let reloaded = AimpConfig::load_file(&toml_path).unwrap();
+        assert_eq!(reloaded.models.weak.unwrap().model, "mock-primary-weak");
+        assert_eq!(reloaded.models.weak_fallbacks.len(), 1);
+
+        // Smoke-test chat against Mock tier succeeds cleanly!
+        let chat = engine
+            .test_model_chat(ModelTestChatRequest {
+                tier: "weak".into(),
+                prompt: Some("Say hello".into()),
+            })
+            .await;
+        assert!(chat.ok);
+        assert!(chat.reply_preview.unwrap().contains("mock-primary-weak"));
     }
 }

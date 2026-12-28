@@ -3,10 +3,10 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>AIMP Cluster Monitor</title>
+<title>AIMP OS Cluster Monitor</title>
 <style>
   :root {
-    --bg: var(--color-background-primary, #f7f8fa);
+    --bg: var(--color-background-primary, #f8fafc);
     --bg-card: var(--color-background-secondary, #ffffff);
     --bg-sub: var(--color-background-tertiary, #f1f5f9);
     --text: var(--color-text-primary, #0f172a);
@@ -17,7 +17,9 @@
     --warn: var(--color-text-warning, #d97706);
     --err: var(--color-text-danger, #dc2626);
     --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.12);
     --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   [data-theme="dark"] {
     --bg: var(--color-background-primary, #0f172a);
@@ -28,6 +30,7 @@
     --text-dim: var(--color-text-tertiary, #94a3b8);
     --border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
     --accent: #60a5fa;
+    --accent-soft: rgba(96, 165, 250, 0.16);
   }
   * { box-sizing: border-box; }
   body {
@@ -36,7 +39,7 @@
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
-    font-size: 13px;
+    font-size: 12.5px;
     line-height: 1.45;
   }
   .header {
@@ -44,14 +47,14 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 8px;
     font-weight: 700;
-    font-size: 14px;
+    font-size: 13.5px;
   }
   .dot {
     width: 8px;
@@ -70,12 +73,39 @@
     color: var(--text);
     padding: 5px 10px;
     border-radius: 7px;
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 11.5px;
+    font-weight: 600;
     cursor: pointer;
   }
   button:hover { border-color: var(--accent); color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { opacity: 0.92; color: #fff; }
+  button.danger { border-color: var(--err); color: var(--err); }
   button:disabled { opacity: 0.5; cursor: wait; }
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    background: var(--bg-sub);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    margin-bottom: 12px;
+  }
+  .tab {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    padding: 5px 6px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .tab.active {
+    background: var(--bg-card);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
   .grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -86,18 +116,21 @@
     background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 10px 12px;
+    padding: 9px 11px;
   }
-  .kpi-label { font-size: 11px; color: var(--text-dim); margin-bottom: 3px; }
-  .kpi-val { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
-  .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; word-break: break-all; }
+  .kpi-label { font-size: 10.5px; color: var(--text-dim); margin-bottom: 2px; }
+  .kpi-val { font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 10.5px; color: var(--text-muted); margin-top: 2px; word-break: break-all; }
   .section-title {
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-dim);
     margin: 12px 0 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
   }
   .list { display: flex; flex-direction: column; gap: 6px; }
   .row {
@@ -110,14 +143,23 @@
     align-items: center;
     gap: 8px;
   }
-  .row-title { font-weight: 600; font-size: 12.5px; }
-  .row-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+  .row-col {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .row-title { font-weight: 600; font-size: 12px; }
+  .row-sub { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; font-family: var(--mono); }
   .pill {
     display: inline-flex;
     align-items: center;
     padding: 2px 7px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
     background: var(--bg-sub);
     color: var(--text-muted);
@@ -126,20 +168,52 @@
   .pill.ok { color: var(--ok); }
   .pill.warn { color: var(--warn); }
   .pill.err { color: var(--err); }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); }
   .empty {
     text-align: center;
     padding: 16px;
     color: var(--text-dim);
     border: 1px dashed var(--border);
     border-radius: 9px;
-    font-size: 12px;
+    font-size: 11.5px;
   }
-  .footer {
-    margin-top: 12px;
+  textarea, select, input {
+    width: 100%;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-family: var(--font);
+    font-size: 12px;
+    outline: none;
+  }
+  textarea:focus, select:focus, input:focus { border-color: var(--accent); }
+  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .banner {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    border-radius: 9px;
+    padding: 8px 10px;
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .status-bar {
     font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 6px;
+  }
+  .footer {
+    margin-top: 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10.5px;
     color: var(--text-dim);
   }
 </style>
@@ -151,9 +225,15 @@
       <span>AIMP OS 集群监视器</span>
     </div>
     <div class="actions">
-      <button id="btn-refresh" type="button">刷新状态</button>
-      <button id="btn-console" type="button">打开工作台</button>
+      <button id="btn-refresh" type="button">刷新</button>
+      <button id="btn-console" class="primary" type="button">打开工作台</button>
     </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" type="button">集群总览</button>
+    <button class="tab" data-tab="ops" type="button" id="tab-ops-btn">审批与休眠</button>
+    <button class="tab" data-tab="dispatch" type="button">快捷下发</button>
   </div>
 
   <div id="content">
@@ -170,6 +250,9 @@
   let reqId = 1;
   const pending = new Map();
   let lastKernelUrl = 'http://127.0.0.1:7070/';
+  let lastPayload = null;
+  let activeTab = 'overview';
+  let dispatchMsg = '';
 
   function esc(v) {
     return String(v == null ? '' : v)
@@ -181,16 +264,12 @@
 
   function applyTheme(ctx) {
     if (!ctx) return;
-    if (ctx.theme) {
-      document.documentElement.setAttribute('data-theme', ctx.theme);
-    }
+    if (ctx.theme) document.documentElement.setAttribute('data-theme', ctx.theme);
     const vars = ctx.styles && ctx.styles.variables;
     if (vars && typeof vars === 'object') {
       const root = document.documentElement.style;
       for (const [k, v] of Object.entries(vars)) {
-        if (typeof v === 'string') {
-          root.setProperty(k.startsWith('--') ? k : '--' + k, v);
-        }
+        if (typeof v === 'string') root.setProperty(k.startsWith('--') ? k : '--' + k, v);
       }
     }
   }
@@ -205,7 +284,7 @@
           pending.delete(id);
           reject(new Error('MCP host request timed out: ' + method));
         }
-      }, 15000);
+      }, 20000);
     });
   }
 
@@ -228,9 +307,15 @@
     return b.status || '-';
   }
 
-  function renderData(data) {
+  function callTool(name, args) {
+    return sendRequest('tools/call', { name, arguments: args || {} });
+  }
+
+  function render() {
+    const root = document.getElementById('content');
+    const data = lastPayload;
     if (!data || typeof data !== 'object') {
-      document.getElementById('content').innerHTML = '<div class="empty">暂无集群数据</div>';
+      root.innerHTML = '<div class="empty">暂无集群数据，请确认 aimp kernel serve 已启动。</div>';
       return;
     }
     if (data.kernel_url) lastKernelUrl = data.kernel_url;
@@ -238,133 +323,245 @@
     const nodes = Array.isArray(data.nodes) ? data.nodes : [];
     const graphs = Array.isArray(data.graphs) ? data.graphs : [];
     const balances = Array.isArray(data.balances) ? data.balances : [];
+    const approvals = Array.isArray(data.approvals) ? data.approvals : [];
+    const pausedCnt = ov.paused_quota_processes || 0;
+
+    const opsCount = approvals.length + pausedCnt;
+    document.getElementById('tab-ops-btn').textContent = opsCount > 0 ? '审批与休眠 (' + opsCount + ')' : '审批与休眠';
 
     const dot = document.getElementById('status-dot');
     const hasLow = balances.some(b => b.status === 'low_balance' || b.status === 'depleted');
-    dot.className = 'dot' + (!ov.audit_verified ? ' err' : (hasLow || ov.nodes_online === 0 ? ' warn' : ''));
-
-    const balHtml = balances.length
-      ? balances.map(b => {
-          const cls = b.status === 'available' ? 'ok' : (b.status === 'low_balance' ? 'warn' : (b.status === 'depleted' || b.status === 'error' ? 'err' : ''));
-          return '<div class="row">'
-            + '<div><div class="row-title">' + esc(b.provider_label) + '</div>'
-            + '<div class="row-sub">' + esc((b.models || []).join(', ') || b.endpoint) + '</div></div>'
-            + '<span class="pill ' + cls + '">' + esc(fmtBalance(b)) + '</span>'
-            + '</div>';
-        }).join('')
-      : '<div class="empty">未检测到上游余额配置</div>';
-
-    const graphHtml = graphs.length
-      ? graphs.slice(0, 6).map(g => {
-          const done = g.completed_units || 0;
-          const total = g.total_units || 0;
-          const allDone = total > 0 && done >= total;
-          return '<div class="row">'
-            + '<div><div class="row-title">' + esc(g.title) + '</div>'
-            + '<div class="row-sub">' + esc(String(g.graph_id || '').slice(0, 8)) + ' · ' + esc(g.autonomy || 'full_auto') + '</div></div>'
-            + '<span class="pill ' + (allDone ? 'ok' : 'warn') + '">' + done + '/' + total + ' 小组</span>'
-            + '</div>';
-        }).join('')
-      : '<div class="empty">当前暂无运行中的任务图</div>';
-
-    const nodeHtml = nodes.length
-      ? nodes.map(n => {
-          return '<div class="row">'
-            + '<div><div class="row-title">' + esc(n.name || n.node_id) + '</div>'
-            + '<div class="row-sub">' + esc((n.capabilities && n.capabilities.runtimes || []).join(', ')) + '</div></div>'
-            + '<span class="pill ' + (n.online ? 'ok' : 'err') + '">' + (n.online ? '在线' : '离线') + '</span>'
-            + '</div>';
-        }).join('')
-      : '<div class="empty">暂无计算节点接入</div>';
-
-    document.getElementById('content').innerHTML =
-      '<div class="grid">'
-      + '<div class="card"><div class="kpi-label">在线节点 / 任务图</div><div class="kpi-val">' + (ov.nodes_online || 0) + ' / ' + (ov.graphs_total || 0) + '</div><div class="kpi-sub">监管模型: ' + esc(ov.supervisor_model || '-') + '</div></div>'
-      + '<div class="card"><div class="kpi-label">累计成本 / SQLite</div><div class="kpi-val">$' + Number(ov.total_estimated_cost_usd || 0).toFixed(4) + '</div><div class="kpi-sub">' + (ov.total_tokens || 0).toLocaleString() + ' tok · DB ' + fmtBytes(ov.db_size_bytes) + '</div></div>'
-      + '</div>'
-      + '<div class="section-title">上游账户实时余额</div><div class="list">' + balHtml + '</div>'
-      + '<div class="section-title">最近任务图（TaskGraphs）</div><div class="list">' + graphHtml + '</div>'
-      + '<div class="section-title">计算节点集群</div><div class="list">' + nodeHtml + '</div>';
+    dot.className = 'dot' + (!ov.audit_verified ? ' err' : (hasLow || ov.nodes_online === 0 || opsCount > 0 ? ' warn' : ''));
 
     document.getElementById('meta-storage').textContent = 'Storage: ' + (ov.storage_backend || 'local');
     document.getElementById('meta-updated').textContent = '已同步 ' + new Date().toLocaleTimeString();
+
+    if (activeTab === 'overview') {
+      const balHtml = balances.length
+        ? balances.map(b => {
+            const cls = b.status === 'available' ? 'ok' : (b.status === 'low_balance' ? 'warn' : (b.status === 'depleted' || b.status === 'error' ? 'err' : ''));
+            return '<div class="row">'
+              + '<div><div class="row-title">' + esc(b.provider_label) + '</div>'
+              + '<div class="row-sub">' + esc((b.models || []).join(', ') || b.endpoint) + '</div></div>'
+              + '<span class="pill ' + cls + '">' + esc(fmtBalance(b)) + '</span>'
+              + '</div>';
+          }).join('')
+        : '<div class="empty">未检测到上游余额配置</div>';
+
+      const graphHtml = graphs.length
+        ? graphs.slice(0, 6).map(g => {
+            const done = g.completed_units || 0;
+            const total = g.total_units || 0;
+            const files = (g.processes || []).reduce((acc, p) => acc + ((p.artifact_files && p.artifact_files.length) || 0), 0);
+            const allDone = total > 0 && done >= total;
+            return '<div class="row">'
+              + '<div style="min-width:0;"><div class="row-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(g.title) + '</div>'
+              + '<div class="row-sub">' + esc(String(g.graph_id || '').slice(0, 8)) + ' · ' + esc(g.autonomy || 'full_auto') + (files > 0 ? ' · ' + files + ' 文件' : '') + '</div></div>'
+              + '<span class="pill ' + (allDone ? 'ok' : 'warn') + '">' + done + '/' + total + '</span>'
+              + '</div>';
+          }).join('')
+        : '<div class="empty">暂无运行中的任务图</div>';
+
+      const nodeHtml = nodes.length
+        ? nodes.map(n => {
+            const m = n.metrics || {};
+            const cpu = m.cpu_usage_pct != null ? Number(m.cpu_usage_pct).toFixed(1) + '%' : '-';
+            const ram = m.free_memory_mb != null ? (m.free_memory_mb / 1024).toFixed(1) + 'GB 空闲' : '-';
+            return '<div class="row">'
+              + '<div><div class="row-title">' + esc(n.name || n.node_id) + '</div>'
+              + '<div class="row-sub">CPU ' + cpu + ' · ' + ram + ' · ' + esc((n.capabilities && n.capabilities.runtimes || []).join('/')) + '</div></div>'
+              + '<span class="pill ' + (n.online ? 'ok' : 'err') + '">' + (n.online ? '在线' : '离线') + '</span>'
+              + '</div>';
+          }).join('')
+        : '<div class="empty">暂无计算节点接入</div>';
+
+      root.innerHTML =
+        (pausedCnt > 0 ? '<div class="banner"><span>' + pausedCnt + ' 个任务因额度休眠 (PausedQuota)</span><button type="button" class="primary" id="btn-wake-inline">一键唤醒</button></div>' : '')
+        + '<div class="grid">'
+        + '<div class="card"><div class="kpi-label">在线节点 / 任务图</div><div class="kpi-val">' + (ov.nodes_online || 0) + ' / ' + (ov.graphs_total || 0) + '</div><div class="kpi-sub">监工: ' + esc(ov.supervisor_model || '-') + '</div></div>'
+        + '<div class="card"><div class="kpi-label">累计成本 / DB</div><div class="kpi-val">$' + Number(ov.total_estimated_cost_usd || 0).toFixed(4) + '</div><div class="kpi-sub">' + (ov.total_tokens || 0).toLocaleString() + ' tok · ' + fmtBytes(ov.db_size_bytes) + '</div></div>'
+        + '</div>'
+        + '<div class="section-title"><span>上游账户余额</span></div><div class="list">' + balHtml + '</div>'
+        + '<div class="section-title"><span>最近任务图</span></div><div class="list">' + graphHtml + '</div>'
+        + '<div class="section-title"><span>计算节点</span></div><div class="list">' + nodeHtml + '</div>';
+
+      const wakeBtn = document.getElementById('btn-wake-inline');
+      if (wakeBtn) wakeBtn.onclick = wakePausedQuota;
+      return;
+    }
+
+    if (activeTab === 'ops') {
+      const appHtml = approvals.length
+        ? approvals.map(a => {
+            return '<div class="row-col">'
+              + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">'
+              + '<span class="row-title">' + esc(a.task_id) + ' · ' + esc(a.action_kind) + '</span>'
+              + '<span class="pill warn">待审批</span>'
+              + '</div>'
+              + '<div class="row-sub">' + esc(a.reason || '') + '</div>'
+              + '<div class="row-sub" style="white-space:pre-wrap;max-height:70px;overflow:auto;">' + esc((a.payload || '').slice(0, 260)) + '</div>'
+              + '<div style="display:flex;gap:6px;">'
+              + '<button type="button" class="primary" data-approve="' + esc(a.request_id) + '">批准继续</button>'
+              + '<button type="button" class="danger" data-reject="' + esc(a.request_id) + '">驳回返工</button>'
+              + '</div>'
+              + '</div>';
+          }).join('')
+        : '<div class="empty">当前没有待人工确认的审批请求</div>';
+
+      root.innerHTML =
+        '<div class="section-title"><span>额度休眠队列 (PausedQuota)</span><span class="pill ' + (pausedCnt > 0 ? 'warn' : 'ok') + '">' + pausedCnt + ' 个休眠</span></div>'
+        + '<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">'
+        + '<span style="font-size:11.5px;color:var(--text-muted);">冷却到期或余额恢复时内核会自动续跑，也可立即手动唤醒。</span>'
+        + '<button type="button" class="primary" id="btn-wake-ops"' + (pausedCnt === 0 ? ' disabled' : '') + '>立即唤醒</button>'
+        + '</div>'
+        + '<div class="section-title"><span>待人工介入审批</span></div>'
+        + '<div class="list">' + appHtml + '</div>';
+
+      const wakeOps = document.getElementById('btn-wake-ops');
+      if (wakeOps) wakeOps.onclick = wakePausedQuota;
+      root.querySelectorAll('[data-approve]').forEach(btn => {
+        btn.onclick = () => decideApproval(btn.getAttribute('data-approve'), 'approve');
+      });
+      root.querySelectorAll('[data-reject]').forEach(btn => {
+        btn.onclick = () => decideApproval(btn.getAttribute('data-reject'), 'reject');
+      });
+      return;
+    }
+
+    // Tab 3: Quick Goal Dispatch
+    root.innerHTML =
+      '<div class="card" style="display:flex;flex-direction:column;gap:8px;">'
+      + '<div class="row-title">一句话下达目标给 AIMP 集群（00 总控自动拆组）</div>'
+      + '<textarea id="quick-goal" rows="4" placeholder="例如：用 Rust 编写一个支持音频混音的最小 crate，包含 Cargo.toml、src/lib.rs 与单元测试..."></textarea>'
+      + '<input id="quick-workdir" placeholder="可选：本地产出目录（如 E:/work/my-app）" />'
+      + '<div class="form-row">'
+      + '<select id="quick-autonomy"><option value="full_auto">全自动免确认（推荐）</option><option value="supervised">关键节点人工审批</option></select>'
+      + '<select id="quick-squads"><option value="2">2 个小组</option><option value="4" selected>4 个小组</option><option value="6">6 个小组</option></select>'
+      + '</div>'
+      + '<button type="button" class="primary" id="btn-quick-send">提交并启动集群执行</button>'
+      + (dispatchMsg ? '<div class="status-bar">' + esc(dispatchMsg) + '</div>' : '')
+      + '</div>';
+
+    document.getElementById('btn-quick-send').onclick = async () => {
+      const goal = (document.getElementById('quick-goal').value || '').trim();
+      const workdir = (document.getElementById('quick-workdir').value || '').trim();
+      const autonomy = document.getElementById('quick-autonomy').value;
+      const max_squads = Number(document.getElementById('quick-squads').value || 4);
+      if (!goal) {
+        dispatchMsg = '请先输入目标描述。';
+        render();
+        return;
+      }
+      const btn = document.getElementById('btn-quick-send');
+      btn.disabled = true;
+      btn.textContent = '00 总控规划中…';
+      try {
+        const args = { goal, autonomy, max_squads, auto_dispatch: true };
+        if (workdir) args.workspace_dir = workdir;
+        const res = await callTool('aimp_goal_plan_and_run', args);
+        const p = extractResultPayload(res);
+        dispatchMsg = p && p.graph_id
+          ? '已启动「' + (p.title || '') + '」（' + (p.compiled_units || 0) + ' 组，ID: ' + String(p.graph_id).slice(0, 8) + '）'
+          : '任务已提交，请切回「集群总览」查看进度。';
+        await refreshMonitor(false);
+      } catch (e) {
+        dispatchMsg = '下发失败：' + e.message;
+        render();
+      }
+    };
+  }
+
+  async function wakePausedQuota() {
+    try {
+      await callTool('aimp_resume_paused_quota', { reason: 'woken from Antigravity Side Pane' });
+      await refreshMonitor(true);
+    } catch (_) {}
+  }
+
+  async function decideApproval(reqId, kind) {
+    try {
+      const verdict = kind === 'approve'
+        ? { decision: 'approve', reason: 'approved from Antigravity Side Pane', stdin_response: 'y' }
+        : { decision: 'reject', reason: 'rejected from Antigravity Side Pane', feedback: 'please revise and retry safely' };
+      await callTool('aimp_decide_approval', { request_id: reqId, verdict });
+      await refreshMonitor(false);
+    } catch (_) {}
   }
 
   function extractResultPayload(res) {
     if (!res) return null;
-    if (res.structuredContent && typeof res.structuredContent === 'object') {
-      return res.structuredContent;
-    }
+    if (res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent;
     if (Array.isArray(res.content) && res.content[0] && res.content[0].text) {
       try { return JSON.parse(res.content[0].text); } catch (_) { return null; }
     }
     return null;
   }
 
+  async function refreshMonitor(forceBalances) {
+    const btn = document.getElementById('btn-refresh');
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    try {
+      const res = await callTool('aimp_open_monitor', { refresh_balances: !!forceBalances });
+      const payload = extractResultPayload(res);
+      if (payload) {
+        lastPayload = payload;
+        render();
+      }
+    } catch (e) {
+      document.getElementById('content').innerHTML = '<div class="empty">刷新失败：' + esc(e.message) + '</div>';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '刷新';
+    }
+  }
+
   window.addEventListener('message', (event) => {
     const msg = event.data;
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.id != null && !msg.method && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
+    if (!msg || msg.jsonrpc !== '2.0') return;
+    if (msg.id != null && pending.has(msg.id)) {
+      const h = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message || 'RPC error'));
-      else resolve(msg.result);
-      return;
-    }
-    if (msg.method === 'ping' && msg.id != null) {
-      window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
-      return;
-    }
-    if (msg.method === 'ui/notifications/host-context-changed') {
-      applyTheme(msg.params);
+      if (msg.error) h.reject(new Error(msg.error.message || 'RPC error'));
+      else h.resolve(msg.result);
       return;
     }
     if (msg.method === 'ui/notifications/tool-result') {
       const payload = extractResultPayload(msg.params);
-      if (payload) renderData(payload);
-      return;
+      if (payload) { lastPayload = payload; render(); }
+    } else if (msg.method === 'ui/notifications/host-context-changed') {
+      applyTheme(msg.params);
     }
   });
 
-  async function refreshFromServer() {
-    const btn = document.getElementById('btn-refresh');
-    btn.disabled = true;
-    try {
-      const res = await sendRequest('tools/call', {
-        name: 'aimp_open_monitor',
-        arguments: { refresh_balances: true }
-      });
-      const payload = extractResultPayload(res);
-      if (payload) renderData(payload);
-    } catch (err) {
-      document.getElementById('meta-updated').textContent = '刷新失败: ' + err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  }
+  document.querySelectorAll('.tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeTab = btn.getAttribute('data-tab') || 'overview';
+      document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+      render();
+    });
+  });
 
-  document.getElementById('btn-refresh').addEventListener('click', refreshFromServer);
+  document.getElementById('btn-refresh').addEventListener('click', () => refreshMonitor(true));
   document.getElementById('btn-console').addEventListener('click', async () => {
     try {
-      await sendRequest('ui/open-link', { url: lastKernelUrl });
-    } catch (_) {
-      window.open(lastKernelUrl, '_blank', 'noopener');
-    }
+      const res = await sendRequest('com.google.antigravity/toggle-aux-pane', {
+        tabType: 'browserView',
+        uri: lastKernelUrl
+      });
+      if (!res || !res.isError) return;
+    } catch (_) {}
+    sendRequest('ui/open-link', { url: lastKernelUrl }).catch(() => {});
   });
 
-  (async function init() {
-    try {
-      const initRes = await sendRequest('ui/initialize', {
-        protocolVersion: '2026-01-26',
-        appInfo: { name: 'aimp-monitor', version: '0.1.0' },
-        appCapabilities: {}
-      });
-      if (initRes && initRes.hostContext) applyTheme(initRes.hostContext);
-      sendNotification('ui/notifications/initialized', {});
-    } catch (_) {
-      // Running standalone outside host frame
-    }
-  })();
+  sendRequest('ui/initialize', {
+    protocolVersion: '2026-01-26',
+    appInfo: { name: 'AIMP Cluster Monitor', version: '0.2.0' },
+    appCapabilities: {}
+  }).then((res) => {
+    if (res && res.hostContext) applyTheme(res.hostContext);
+    sendNotification('ui/notifications/initialized', {});
+  }).catch(() => {});
 })();
 </script>
 </body>

@@ -9,6 +9,23 @@
 - **1 台主控机（Kernel）**：运行 `aimp kernel serve`，负责 DAG 调度、SQLite 状态机、Web 工作台、Silo/OSS 归档与监管审计，监听 `0.0.0.0:7070`。
 - **N 台计算节点（Node）**：运行 `aimp node join`，通过 **反向 WebSocket（`ws://<Kernel_IP>:7070/ws/node`）** 主动连回主控机。**子节点无需公网 IP，无需配置入站端口映射。**
 
+### 1.1 各类计算节点的区别与 Docker 的两种用法
+
+**所有计算节点运行的都是同一个 `aimp node join` 程序，没有主次等级之分**；区别仅在于它们各自所处的隔离环境、硬件能力、代码同步方式与 `--label` 标签：
+
+| 节点类型 | 隔离强度 | 代码同步方式 | 最适合承担的任务 |
+| :--- | :--- | :--- | :--- |
+| **主力机 Host 节点**（含 `--with-local-node`） | 较弱（靠目录边界 + 监管者 + Worktree） | 本地 `git worktree` 零拷贝（最快） | 调用本机已装的 **Codex CLI**、IDE 工具链与本地项目直接开发 |
+| **WSL2 节点** | 中（独立 Linux 内核 + `ulimit` 内存限额，温启动 ~330ms） | 本地挂载目录或独立克隆 | Linux 工具链构建、Python/Rust 测试、防污染 Windows 宿主机 |
+| **Docker 容器节点** | **最强**（独立文件系统 + CPU/内存/GPU 硬配额） | 挂载 Worktree 或远程 `repo_url` 克隆 | 固定镜像环境（`rust:1.85`/`node:22`/`python:3.12`）、隔离压测、NAS 并发扩容 |
+| **局域网 NAS / 云主机远程节点** | 物理级隔离（独立机器） | 克隆 `repo_url` → WS Relay 回传 `git diff` Patch 合流 | 7×24 夜跑 Cron、独立 GPU 跑本地 Ollama、海外机直连外网依赖 |
+
+> **Docker 的两种对等用法（和 WSL2 一样灵活）**：
+> 1. **宿主机托管模式**：在装有 Docker 的机器上跑 `aimp node join --runtime docker,host`，每个 `runtime_kind: "docker"` 任务自动 `docker run` 现拉现跑，完工即毁（适合按任务切不同镜像）。
+> 2. **容器常驻节点模式（推荐用于 NAS）**：直接用仓库里的 `docker-compose.yml` 把 `aimp node join --runtime host` 跑进常驻容器内部——**零冷启动、无需 Docker 套娃**，容器本身就提供独立环境与 CPU/内存上限。
+
+> **关于模型协同与容器部署的关系**：如果你只想先在一台电脑上跑「Gemini 指挥 + Codex 写核心 + DeepSeek 并发写测试」，**无需安装 Docker 或部署多台机器**，直接单机 `Host` 模式即可上手；后续需要更强隔离或借用 NAS/闲置机算力时，再按本文第 3 节随时把新节点加入同一个集群。
+
 ---
 
 ## 2. 主控机（Kernel）部署步骤
@@ -28,6 +45,13 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 ```
 
 ### 2.2 填写主控机 `aimp.toml`（已被 `.gitignore` 忽略，绝不提交到 Git）
+
+先明确 `aimp.toml` 中 **4 类密钥各自的作用**（与 Antigravity 登录账号、Codex CLI 订阅账号完全独立）：
+- **`[supervisor]` 密钥**：给 AIMP 的 `00` 总控规划器、`v2` 迭代规划、**自动审批监管者（替你审核 Codex 弹窗与代码合并）** 以及实时余额查询使用；
+- **`[models.weak / medium / strong]` 密钥**：给 AIMP 内置的并发 AI 工人（如 DeepSeek `CodingAgent` / `LlmApi`）使用；与 `[supervisor]` 同厂商同 BaseURL 时自动继承，不必重复填写；
+- **`[storage]` 密钥**：给局域网 NAS Silo / MinIO / 阿里云 OSS 做签名读写使用，用于大体积成品落盘与资产库 Diff；
+- **`[kernel]` `auth_token` / `readonly_token` 与 `[notifications]` `webhook_url`（可选）**：分别用于多机集群 RBAC 门禁鉴权（管理员 vs 只读观察者）与飞书/钉钉/企微推送通知。
+
 基于 [aimp.example.toml](../aimp.example.toml) 编辑 `aimp.toml`：
 
 ```toml
@@ -40,6 +64,11 @@ auth_token = "请替换为管理员与节点接入强密码"
 readonly_token = "可选：给团队只读围观网页的密码"
 
 [supervisor]
+# 推荐：有独立 Gemini API Key 且需要关电脑 7×24 后台监工时，可改为：
+# provider = "gemini"
+# model = "gemini-2.5-pro"
+# api_key_env = "GEMINI_API_KEY"
+# 若复用 Antigravity (Gemini) 做总监工 + DeepSeek 做毫秒级一线值班（详见 AGENT_HARNESS.md §1.2）：
 provider = "openai_compat"
 model = "deepseek-chat"
 base_url = "https://api.deepseek.com/v1"
@@ -189,7 +218,42 @@ notify_on_low_balance = true
 
 ---
 
-## 5. 上线验收清单
+## 5. Web 控制台管理密码登录门禁（防局域网/公网未授权访问）
+
+在 `aimp.toml` 的 `[kernel]` 段配置 `admin_password`（或环境变量 `AIMP_ADMIN_PASSWORD`，也可用 CLI `--admin-password`）：
+```toml
+[kernel]
+admin_password = "你的强管理密码"       # 或 admin_password_env = "AIMP_ADMIN_PASSWORD"
+readonly_token = "只读访客口令"         # 可选：输入此口令仅能查看，写接口返回 403
+```
+开启后：
+- 浏览器访问 `http://<IP>:7070/` 将立即弹出 **全屏登录验证门禁**，未登录前所有 `/api/v1/*` 返回 `401`，不泄露任何集群数据；
+- 验证通过后内核下发 **派生 SHA-256 的 `HttpOnly; SameSite=Lax` Cookie（`aimp_session`）**，Cookie 中绝不保存明文密码；
+- 顶部栏自动显示 **「退出登录」** 按钮，一键注销会话并重新锁屏；
+- 远程计算节点 (`aimp node join --auth-token`) 与 MCP Server 仍复用同一个管理员口令；
+- 登录后的 Web 工作台采用 **React + TypeScript + Tailwind 左侧导航多页面架构**（8 个独立页面：`团队指挥`、`任务中心`、`产物中心`、`模型管理`、`节点与压测`、`定时与通知`、`存储与体检`、`日志与审计`）；
+- 在 **「模型管理」** 页可一键套用 DeepSeek / OpenAI / Anthropic / Gemini / OpenRouter / 硅基流动 / Ollama / vLLM 预设、管理各档位主备容灾链、安全更新 API Key（可选同步写回本地 `aimp.toml`），并直接执行单模型实时对话测速；
+- Antigravity 插件 (`aimp mcp serve`) 自动读取 `aimp.toml` 的 `admin_password` 或环境变量 `AIMP_ADMIN_PASSWORD`，无需手动重复配置密钥即可在 3 页签侧边栏实时监控、审批与快捷下发任务。
+
+---
+
+## 6. 通用产物在 NAS Silo OSS / 本地目录的存放结构
+
+当任务生成真实文件（`.rs`、`.toml`、`.py`、`.json`、`.png`、`.exe` 等）或总结报告时，内核自动按以下结构归档到你配置的 ObjectStore（如 `oss://testaimp/aimp/deliverables`）：
+```text
+<prefix>/<graph短ID>_<项目名>/
+  ├── 01_<task_id>.md                # 任务总结文档
+  ├── 01_<task_id>_bundle.zip        # 该小组完整 UTF-8 ZIP 产物包
+  └── 01_<task_id>/files/            # 真实目录树（保持原相对路径）
+      ├── Cargo.toml
+      ├── src/lib.rs
+      └── assets/sprite.bin
+```
+除了直接从 NAS 对象存储浏览器或 `rclone`/`mc` 拉取外，也可随时通过 Web **产物中心** 或 `GET /api/v1/graphs/{graph_id}/bundle.zip` 一键打包下载整张任务图。
+
+---
+
+## 6. 上线验收清单
 
 在每台新部署的机器上依次执行：
 ```bash

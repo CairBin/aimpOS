@@ -27,8 +27,8 @@ AIMP 是一个用**纯 Rust** 构建的分布式多模型 AI 操作系统内核�
 ```mermaid
 flowchart TB
   subgraph Compiler["编译与交互层"]
-    AGY["Gemini Antigravity\n(MCP 15 工具 + SEP-1865 侧边栏)"]
-    Web["三视图 Web 工作台\n团队指挥页 · 成果资产库 · 内核运维页"]
+    AGY["Gemini Antigravity\n(插件 v0.2 · 16 MCP 工具 + 3页签交互侧边栏)"]
+    Web["React+TS+Tailwind 8页后台\n指挥 · 任务 · 产物 · 模型 · 节点 · 定时 · 存储 · 审计"]
     CLI["aimp CLI\ndoctor · bench · audit · serve"]
   end
 
@@ -74,17 +74,25 @@ flowchart TB
 3. **`CliPtyWorker`（`portable-pty`）**：在真实 Windows ConPTY / POSIX PTY 中托管外部 Coding Agent CLI（如 **Codex CLI** / Claude Code / Gemini CLI），自动捕获审批提示并提交 Supervisor 裁决。
 4. **`verify_commands` 前置测试门禁**：进入 Git Merge Gate 之前，自动在隔离 Worktree / 容器中执行验收命令（如 `cargo test`、`pytest`、`npm test`）；任一失败自动把完整 `stdout/stderr` 注入下一轮返工提示，驱动 `CodingAgent` 自愈重跑，全部通过后附带 `[verify_gate PASS]` 凭证才放行合并。
 
-### 3.3 控制面 / 数据面分离与成果资产库 (`object_store.rs` + `engine.rs`)
+### 3.3 控制面 / 数据面分离、通用多文件打包与产物中心 (`object_store.rs` + `artifacts.rs` + `engine.rs`)
 - **纯 Rust 签名对象存储**：内置 RFC 2104 `HMAC-SHA256`，原生同时支持 **S3/MinIO/NAS Silo/R2 (`AWS4-HMAC-SHA256`)**、**阿里云 OSS (`OSS4-HMAC-SHA256`)**、本地/SMB 目录，以及 **`hybrid` 双写容灾模式**（任一端临时失联自动读写降级）。
-- **SQLite 极致瘦身**：完成产物自动落盘对象存储，SQLite 仅存 URI 与 `<=240` 字预览；提供 `POST /api/v1/storage/migrate-db` 一键迁移历史大字段并执行 `VACUUM`。
-- **成果资产库与版本对比**：`GET /api/v1/assets` 跨全历史任务图自动归一化 `v1 / v2 / v3` 版本家族；`POST /api/v1/assets/diff` 按需从 OSS 拉取双版完整成品计算精确行级 LCS Diff，并支持双沙箱 `<iframe>` 并排网页对比与 `v2+` 增量续跑（`POST /api/v1/graphs/:id/follow-up`）。
+- **通用多文件 / 二进制跨机采集与纯 Rust UTF-8 ZIP 归档**：
+  - NodeAgent 在任务执行前拍下工作目录轻量快照，任务成功且临时容器/Worktree 回收前，自动采集所有新增/修改的真实文件（源码、配置、图片、二进制构建产物，自动过滤 `.git/`、`target/`、`node_modules/` 等噪音目录）并随 `ProcessUpdate` 回传内核。
+  - Kernel 端将每个真实文件按相对路径写入 `ObjectStore`（`<folder>/files/<rel_path>`），并用零依赖纯 Rust **PKZIP 2.0 归档器**（IEEE CRC-32 + UTF-8 文件名标志 `0x0800`）生成 `<task>_bundle.zip` 存入 OSS；同时开放 `GET /api/v1/processes/:id/files`、`/files/raw`、`/bundle.zip` 与整张任务图 `GET /api/v1/graphs/:id/bundle.zip` 一键下载接口。
+- **SQLite 极致瘦身**：完成产物自动落盘对象存储，SQLite 仅存元数据、文件清单与 `<=240` 字预览；提供 `POST /api/v1/storage/migrate-db` 一键迁移历史大字段并执行 `VACUUM`。
+- **产物中心与版本对比**：Web「产物中心」提供 **文件产物浏览器**（支持任意文件在线源码/图片/Markdown 预览、单文件下载与 `.zip` 打包）和 **版本对比工作台**（`GET /api/v1/assets` 自动归一化 `v1 / v2 / v3`，`POST /api/v1/assets/diff` 按需拉取计算行级 LCS Diff 并支持 `v2+` 增量续跑）。
 
-### 3.4 多角色 RBAC 鉴权与防篡改审计 (`api.rs` + `aimp-supervisor`)
-- **双角色 RBAC**：
-  - `auth_token`（管理员）：全部读写 API、节点接入 `/ws/node`、审批裁决、热改配置与压测。
-  - `readonly_token`（只读观察者）：仅允许 `GET` 查询、`/api/v1/assets/diff` 与 `/ws/logs`，任何写操作与 `/ws/node` 严格返回 `403 Forbidden`，Web 控制台根据 `/api/v1/auth/whoami` 自动锁定只读观察者态。
+### 3.4 额度自愈（CLI 原地交棒 + `PausedQuota` 休眠复活）
+- **一级防线（CLI 撞墙原地交棒）**：`CliPtyWorker` 输出中检测到配额上限（经 ANSI 清理后匹配 `usage limit`、`HTTP 429`、`HTTP 402` 等）时，保留当前 Git Worktree 内已写入的半成品代码，原地切换为 `AgenticCodingWorker`（背后由 DeepSeek / Ollama 接力完成剩余工作并合并）。
+- **二级防线（`PausedQuota` 休眠与自动复活）**：全线模型均耗尽时转入非终态 `ProcessState::PausedQuota`（跨重启持久化），立即释放租约锁与临时容器并推送 Webhook；15 秒后台调度器在冷却到期或 60 秒余额探针检测到上游恢复 `Available` 时全自动唤醒续跑。
+
+### 3.5 Web 管理密码门禁、多角色 RBAC 与防篡改审计 (`api.rs` + `aimp-supervisor`)
+- **Web 全屏登录门禁与双角色 RBAC**：
+  - `admin_password` / `auth_token`（管理员）：解锁 Web 全屏登录门禁（`POST /api/v1/auth/login` 下发 SHA-256 派生 `HttpOnly; SameSite=Lax` Cookie，不存明文），并拥有全部读写 API、节点接入 `/ws/node`、审批裁决、热改配置与压测权限。
+  - `readonly_token`（只读观察者）：仅允许 `GET` 查询（含产物文件浏览与 `.zip` 下载）、`/api/v1/assets/diff` 与 `/ws/logs`，任何写操作与 `/ws/node` 严格返回 `403 Forbidden`，Web 控制台自动锁定只读观察者态。
 - **SHA-256 哈希链**：所有调度、锁获取、监管裁决、模型调用与进程终态事件串联写入 `aimp-audit.jsonl`，可通过 `aimp audit verify` 离线校验防篡改。
 
-### 3.5 Antigravity 原生插件与 SEP-1865 MCP App (`aimp-mcp` + `plugins/aimp/`)
-- `aimp mcp serve` 暴露 **15 个标准 MCP 工具** 与 **3 个资源**（含 `ui://aimp/monitor.html`，MIME `text/html;profile=mcp-app`）。
-- `aimp_open_monitor` 声明 `aux_pane`（右侧边栏）与 `global`（左侧全局栏）入口，遵循严格默认 CSP，通过 `postMessage` JSON-RPC 2.0 实时同步集群状态、任务图进度与 DeepSeek 真实余额。
+### 3.6 Antigravity 原生插件 v0.2 与 SEP-1865 三页签交互侧边栏 (`aimp-mcp` + `plugins/aimp/`)
+- `aimp mcp serve` 自动解析 `--auth-token` / `AIMP_ADMIN_PASSWORD` / `AIMP_AUTH_TOKEN` 及本地 `aimp.toml` 的 `[kernel] admin_password`，在开启 Web 密码门禁后依旧零配置直连内核。
+- 暴露 **16 个标准 MCP 工具**（含 `aimp_resume_paused_quota`）与 **3 个资源**（含 `ui://aimp/monitor.html`，MIME `text/html;profile=mcp-app`，`hideFloatingComposer: true`）。
+- 侧边栏升级为 **3 页签交互应用**（`集群总览` / `审批与休眠` / `快捷下发`），支持在 Antigravity 内直接批准/驳回待审请求、一键唤醒 `PausedQuota` 休眠任务、一句话快捷下发多小组任务，以及通过 `com.google.antigravity/toggle-aux-pane` 一键在侧边栏打开完整 Web 工作台。

@@ -227,6 +227,11 @@ pub struct KernelSection {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub auth_token_env: Option<String>,
+    /// Friendly alias for `auth_token` used as the Web Console Admin Login Password.
+    #[serde(default)]
+    pub admin_password: Option<String>,
+    #[serde(default)]
+    pub admin_password_env: Option<String>,
     #[serde(default)]
     pub readonly_token: Option<String>,
     #[serde(default)]
@@ -262,12 +267,21 @@ fn resolve_optional_secret(
 }
 
 impl KernelSection {
+    /// Resolves the Admin Password / Bearer Token (checks `admin_password`, `AIMP_ADMIN_PASSWORD`,
+    /// `auth_token`, and `AIMP_AUTH_TOKEN` in priority order).
     pub fn resolve_auth_token(&self) -> Option<String> {
         resolve_optional_secret(
-            self.auth_token.as_deref(),
-            self.auth_token_env.as_deref(),
-            "AIMP_AUTH_TOKEN",
+            self.admin_password.as_deref(),
+            self.admin_password_env.as_deref(),
+            "AIMP_ADMIN_PASSWORD",
         )
+        .or_else(|| {
+            resolve_optional_secret(
+                self.auth_token.as_deref(),
+                self.auth_token_env.as_deref(),
+                "AIMP_AUTH_TOKEN",
+            )
+        })
     }
 
     pub fn resolve_readonly_token(&self) -> Option<String> {
@@ -297,6 +311,8 @@ impl Default for KernelSection {
             audit: default_audit(),
             auth_token: None,
             auth_token_env: None,
+            admin_password: None,
+            admin_password_env: None,
             readonly_token: None,
             readonly_token_env: None,
         }
@@ -547,6 +563,130 @@ pub struct AimpConfig {
     pub storage: StorageSection,
     #[serde(default)]
     pub notifications: NotificationSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderPreset {
+    pub id: String,
+    pub label: String,
+    pub provider: ProviderKind,
+    pub default_base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub recommended_models: Vec<String>,
+    pub notes: String,
+}
+
+/// Built-in provider presets powering one-click model setup in the Web Model Management Center.
+pub fn builtin_model_presets() -> Vec<ModelProviderPreset> {
+    vec![
+        ModelProviderPreset {
+            id: "deepseek".into(),
+            label: "DeepSeek".into(),
+            provider: ProviderKind::OpenaiCompat,
+            default_base_url: Some("https://api.deepseek.com/v1".into()),
+            api_key_env: Some("DEEPSEEK_API_KEY".into()),
+            recommended_models: vec!["deepseek-chat".into(), "deepseek-reasoner".into()],
+            notes: "高性价比中文/代码主力模型，支持实时余额查询与 SSE 流式输出".into(),
+        },
+        ModelProviderPreset {
+            id: "openai".into(),
+            label: "OpenAI".into(),
+            provider: ProviderKind::OpenaiCompat,
+            default_base_url: Some("https://api.openai.com/v1".into()),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            recommended_models: vec![
+                "gpt-4.1".into(),
+                "gpt-4.1-mini".into(),
+                "o4-mini".into(),
+                "gpt-4o-mini".into(),
+            ],
+            notes: "标准 OpenAI Chat Completions 协议".into(),
+        },
+        ModelProviderPreset {
+            id: "anthropic".into(),
+            label: "Anthropic Claude".into(),
+            provider: ProviderKind::Anthropic,
+            default_base_url: Some("https://api.anthropic.com".into()),
+            api_key_env: Some("ANTHROPIC_API_KEY".into()),
+            recommended_models: vec![
+                "claude-sonnet-4-20250514".into(),
+                "claude-3-7-sonnet-latest".into(),
+                "claude-3-5-haiku-latest".into(),
+            ],
+            notes: "Anthropic Messages API，适合代码重构与长文推理".into(),
+        },
+        ModelProviderPreset {
+            id: "gemini".into(),
+            label: "Google Gemini".into(),
+            provider: ProviderKind::Gemini,
+            default_base_url: Some("https://generativelanguage.googleapis.com/v1beta".into()),
+            api_key_env: Some("GEMINI_API_KEY".into()),
+            recommended_models: vec![
+                "gemini-2.5-pro".into(),
+                "gemini-2.5-flash".into(),
+            ],
+            notes: "适合 00 总控规划、架构监工与超长上下文审查".into(),
+        },
+        ModelProviderPreset {
+            id: "openrouter".into(),
+            label: "OpenRouter 聚合".into(),
+            provider: ProviderKind::OpenaiCompat,
+            default_base_url: Some("https://openrouter.ai/api/v1".into()),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            recommended_models: vec![
+                "deepseek/deepseek-chat-v3-0324".into(),
+                "anthropic/claude-3.7-sonnet".into(),
+                "google/gemini-2.5-pro-preview".into(),
+                "openai/gpt-4.1-mini".into(),
+            ],
+            notes: "单 Key 路由全球多模型，支持自动余额监控".into(),
+        },
+        ModelProviderPreset {
+            id: "siliconflow".into(),
+            label: "硅基流动 SiliconFlow".into(),
+            provider: ProviderKind::OpenaiCompat,
+            default_base_url: Some("https://api.siliconflow.cn/v1".into()),
+            api_key_env: Some("SILICONFLOW_API_KEY".into()),
+            recommended_models: vec![
+                "deepseek-ai/DeepSeek-V3".into(),
+                "deepseek-ai/DeepSeek-R1".into(),
+                "Qwen/Qwen2.5-Coder-32B-Instruct".into(),
+            ],
+            notes: "国内高速 OpenAI 兼容聚合端点".into(),
+        },
+        ModelProviderPreset {
+            id: "ollama".into(),
+            label: "本地 Ollama（零费用兜底）".into(),
+            provider: ProviderKind::OpenaiCompat,
+            default_base_url: Some("http://127.0.0.1:11434/v1".into()),
+            api_key_env: None,
+            recommended_models: vec![
+                "qwen2.5-coder:7b".into(),
+                "qwen2.5-coder:14b".into(),
+                "deepseek-r1:8b".into(),
+            ],
+            notes: "本机/局域网 GPU 免费算力，API Key 可填任意占位符如 ollama".into(),
+        },
+        ModelProviderPreset {
+            id: "vllm".into(),
+            label: "局域网 vLLM / SGLang".into(),
+            provider: ProviderKind::OpenaiCompat,
+            default_base_url: Some("http://127.0.0.1:8000/v1".into()),
+            api_key_env: None,
+            recommended_models: vec!["Qwen2.5-Coder-32B-Instruct".into()],
+            notes: "自建高吞吐私有推理服务".into(),
+        },
+    ]
+}
+
+/// Safely serializes and persists `AimpConfig` back to a `.toml` file after verifying round-trip parse.
+pub fn save_config_to_toml(path: impl AsRef<Path>, cfg: &AimpConfig) -> Result<(), ConfigError> {
+    let serialized = toml::to_string_pretty(cfg)
+        .map_err(|e| ConfigError::Io(std::io::Error::other(e.to_string())))?;
+    // Verify round-trip parse before touching the file on disk.
+    let _check: AimpConfig = toml::from_str(&serialized)?;
+    std::fs::write(path, serialized)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

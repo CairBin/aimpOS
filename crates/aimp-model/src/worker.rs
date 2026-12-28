@@ -1,4 +1,4 @@
-use crate::provider::{ChatMessage, ModelError};
+use crate::provider::{ChatMessage, ModelError, StreamCallback};
 use crate::router::ModelRouter;
 use aimp_proto::{ActionKind, ModelTier, ProcessId, SupervisionRequest, SupervisionVerdict};
 use async_trait::async_trait;
@@ -94,6 +94,18 @@ impl LlmApiWorker {
         prompt: &str,
         supervisor: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<WorkerOutput, ModelError> {
+        self.run_with_stream(ctx, system_prompt, prompt, supervisor, None)
+            .await
+    }
+
+    pub async fn run_with_stream(
+        &self,
+        ctx: &WorkerContext,
+        system_prompt: &str,
+        prompt: &str,
+        supervisor: Option<Arc<dyn ApprovalHandler>>,
+        on_stream_line: Option<StreamCallback>,
+    ) -> Result<WorkerOutput, ModelError> {
         let start = Instant::now();
         let mut messages = vec![ChatMessage::system(system_prompt), ChatMessage::user(prompt)];
         let mut current_tier = ctx.model_tier;
@@ -104,16 +116,46 @@ impl LlmApiWorker {
         const MAX_REWORK_ROUNDS: usize = 2;
         const MAX_CONTINUATIONS: usize = 3;
 
+        // Batch raw SSE token deltas into readable log chunks (~72 chars or newline).
+        let delta_cb: Option<StreamCallback> = on_stream_line.map(|line_cb| {
+            let buf = Arc::new(std::sync::Mutex::new(String::new()));
+            let cb: StreamCallback = Arc::new(move |delta: &str| {
+                let mut guard = buf.lock().unwrap();
+                guard.push_str(delta);
+                while let Some(nl) = guard.find('\n') {
+                    let line = guard[..nl].trim().to_string();
+                    guard.drain(..=nl);
+                    if !line.is_empty() {
+                        line_cb(&line);
+                    }
+                }
+                if guard.chars().count() >= 72 {
+                    let flushed = std::mem::take(&mut *guard);
+                    let trimmed = flushed.trim();
+                    if !trimmed.is_empty() {
+                        line_cb(trimmed);
+                    }
+                }
+            });
+            cb
+        });
+
         for round in 0..=MAX_REWORK_ROUNDS {
             let outcome = self
                 .router
-                .execute_with_escalation(current_tier, ctx.allow_escalation, messages.clone(), |resp| {
-                    if resp.content.trim().is_empty() {
-                        Err("empty model output".into())
-                    } else {
-                        Ok(())
-                    }
-                })
+                .execute_with_escalation_stream(
+                    current_tier,
+                    ctx.allow_escalation,
+                    messages.clone(),
+                    delta_cb.clone(),
+                    |resp| {
+                        if resp.content.trim().is_empty() {
+                            Err("empty model output".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
                 .await?;
 
             total_tokens += outcome.total_tokens;
@@ -164,7 +206,11 @@ impl LlmApiWorker {
                         "Your previous output was truncated due to max_tokens. Continue seamlessly from the EXACT next character after the snippet above to complete the deliverable (including closing code fences/tags like </html>). Do NOT repeat text already written.",
                     ),
                 ];
-                match self.router.complete_tier(current_tier, cont_messages).await {
+                match self
+                    .router
+                    .complete_tier_stream(current_tier, cont_messages, delta_cb.clone())
+                    .await
+                {
                     Ok((cont_resp, _)) => {
                         let cont_tokens = cont_resp.prompt_tokens + cont_resp.completion_tokens;
                         total_tokens += cont_tokens;
@@ -320,6 +366,134 @@ impl LlmApiWorker {
 /// queries the Supervisor, and writes the approved/intervened response back into the PTY.
 pub struct CliPtyWorker {
     patterns: Vec<Regex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaExhaustedInfo {
+    pub retry_after_secs: u64,
+    pub reason: String,
+}
+
+/// Detects upstream API or CLI subscription quota/rate-limit exhaustion (e.g. Codex 5h/1w
+/// usage limit, Gemini/OpenAI 429, DeepSeek 402 insufficient balance) and extracts a
+/// recommended cooldown duration in seconds (default 1800s when no duration is stated).
+pub fn detect_quota_exhaustion(text: &str) -> Option<QuotaExhaustedInfo> {
+    let clean = strip_ansi_codes(text);
+    let lower = clean.to_ascii_lowercase();
+    let markers = [
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "quota exceeded",
+        "insufficient_quota",
+        "insufficient balance",
+        "balance is insufficient",
+        "credit balance is too low",
+        "too many requests",
+        "status: 429",
+        "error (429)",
+        "http 429",
+        "status: 402",
+        "error (402)",
+        "http 402",
+        "you've hit your",
+        "hit your limit",
+        "try again in",
+        "tierunavailable",
+        "no endpoint registered",
+    ];
+    let matched = markers.iter().find(|&&m| lower.contains(m))?;
+    let retry_after_secs = parse_retry_after_secs(&lower).unwrap_or(1800);
+    let snippet: String = clean
+        .lines()
+        .find(|l| {
+            let ll = l.to_ascii_lowercase();
+            markers.iter().any(|m| ll.contains(m))
+        })
+        .unwrap_or(&clean)
+        .trim()
+        .chars()
+        .take(180)
+        .collect();
+    Some(QuotaExhaustedInfo {
+        retry_after_secs,
+        reason: if snippet.is_empty() {
+            format!("quota/rate limit detected ({matched})")
+        } else {
+            snippet
+        },
+    })
+}
+
+fn parse_retry_after_secs(lower: &str) -> Option<u64> {
+    // Match patterns like "in 3 hours", "in 45 minutes", "in 120 seconds", "3h", "5h", "30m".
+    let re = Regex::new(
+        r"(?i)(?:in|after|wait)\s+(\d+)\s*(hours?|hrs?|h\b|minutes?|mins?|m\b|seconds?|secs?|s\b)",
+    )
+    .ok()?;
+    if let Some(caps) = re.captures(lower) {
+        let num = caps.get(1)?.as_str().parse::<u64>().ok()?;
+        let unit = caps.get(2)?.as_str();
+        let secs = if unit.starts_with('h') {
+            num.saturating_mul(3600)
+        } else if unit.starts_with('m') {
+            num.saturating_mul(60)
+        } else {
+            num
+        };
+        return Some(secs.clamp(30, 7 * 86_400));
+    }
+    let re_compact = Regex::new(r"(?i)\b(\d+)\s*(hours?|hrs?|minutes?|mins?)\b").ok()?;
+    if let Some(caps) = re_compact.captures(lower) {
+        let num = caps.get(1)?.as_str().parse::<u64>().ok()?;
+        let unit = caps.get(2)?.as_str();
+        let secs = if unit.starts_with('h') {
+            num.saturating_mul(3600)
+        } else {
+            num.saturating_mul(60)
+        };
+        return Some(secs.clamp(30, 7 * 86_400));
+    }
+    None
+}
+
+/// Resolves a CLI executable for PTY / piped launch.
+/// On Windows, npm-installed CLIs (e.g. `codex`, `claude`, `gemini`) ship as `.cmd`/`.bat` shims;
+/// this helper detects `.cmd`/`.bat` files in `PATH` and wraps them via `cmd.exe /C` automatically.
+pub fn resolve_cli_program_for_pty(program: &str, args: &[String]) -> (String, Vec<String>) {
+    let trimmed = program.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        let mut wrapped = vec!["/C".to_string(), trimmed.to_string()];
+        wrapped.extend(args.iter().cloned());
+        return ("cmd.exe".to_string(), wrapped);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if !trimmed.contains('\\') && !trimmed.contains('/') && !lower.ends_with(".exe") {
+            if let Ok(path_var) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    if dir.join(format!("{trimmed}.exe")).is_file() {
+                        return (trimmed.to_string(), args.to_vec());
+                    }
+                    for ext in [".cmd", ".bat"] {
+                        let candidate = dir.join(format!("{trimmed}{ext}"));
+                        if candidate.is_file() {
+                            let mut wrapped = vec![
+                                "/C".to_string(),
+                                candidate.to_string_lossy().into_owned(),
+                            ];
+                            wrapped.extend(args.iter().cloned());
+                            return ("cmd.exe".to_string(), wrapped);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (trimmed.to_string(), args.to_vec())
 }
 
 impl CliPtyWorker {
@@ -490,8 +664,9 @@ impl CliPtyWorker {
             })
             .map_err(|e| ModelError::Io(std::io::Error::other(e.to_string())))?;
 
-        let mut cmd = CommandBuilder::new(program);
-        for a in args {
+        let (resolved_bin, resolved_args) = resolve_cli_program_for_pty(program, args);
+        let mut cmd = CommandBuilder::new(&resolved_bin);
+        for a in &resolved_args {
             cmd.arg(a);
         }
         if let Some(wd) = &ctx.workdir {
@@ -588,8 +763,9 @@ impl CliPtyWorker {
         initial_prompt: Option<&str>,
         supervisor: Arc<dyn ApprovalHandler>,
     ) -> Result<WorkerOutput, ModelError> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
+        let (resolved_bin, resolved_args) = resolve_cli_program_for_pty(program, args);
+        let mut cmd = Command::new(&resolved_bin);
+        cmd.args(&resolved_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -830,5 +1006,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("hard token budget exhausted"));
+    }
+
+    #[test]
+    fn phase14_resolves_cmd_shims_and_parses_openai_sse_lines() {
+        let (bin, args) = resolve_cli_program_for_pty("codex.cmd", &["exec".into(), "--full-auto".into()]);
+        assert_eq!(bin, "cmd.exe");
+        assert_eq!(args, vec!["/C", "codex.cmd", "exec", "--full-auto"]);
+
+        let sse_delta = r#"data: {"choices":[{"delta":{"content":"hello "},"finish_reason":null}]}"#;
+        let ev1 = crate::provider::parse_openai_sse_line(sse_delta).unwrap();
+        assert_eq!(ev1.delta.as_deref(), Some("hello "));
+        assert!(ev1.finish_reason.is_none());
+        assert!(ev1.prompt_tokens.is_none() && ev1.completion_tokens.is_none());
+
+        let sse_usage = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":45}}"#;
+        let ev2 = crate::provider::parse_openai_sse_line(sse_usage).unwrap();
+        assert!(ev2.delta.is_none());
+        assert_eq!(ev2.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(ev2.prompt_tokens, Some(120));
+        assert_eq!(ev2.completion_tokens, Some(45));
+
+        assert!(crate::provider::parse_openai_sse_line("data: [DONE]").is_none());
+
+        let q1 = detect_quota_exhaustion("You've hit your usage limit. Try again in 3 hours.")
+            .expect("should detect Codex 3h usage limit");
+        assert_eq!(q1.retry_after_secs, 3 * 3600);
+
+        let q2 = detect_quota_exhaustion("provider returned error (402): Insufficient Balance")
+            .expect("should detect DeepSeek 402");
+        assert_eq!(q2.retry_after_secs, 1800);
+
+        let q3 = detect_quota_exhaustion("Rate limit reached, please wait 45 minutes.")
+            .expect("should detect 45m cooldown");
+        assert_eq!(q3.retry_after_secs, 45 * 60);
+
+        assert!(detect_quota_exhaustion("cargo test: 61 passed; 0 failed").is_none());
     }
 }

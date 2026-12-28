@@ -5,9 +5,12 @@
 bind = "127.0.0.1:7070"
 db = "aimp-state.db"
 audit = "aimp-audit.jsonl"
-# Optional Multi-Role RBAC Bearer Tokens protecting /api/v1/* and /ws/node:
-# - auth_token:     Admin (full read/write, hot-config, approvals, kill, bench, /ws/node)
-# - readonly_token: Read-Only Observer (GET + /api/v1/assets/diff + /ws/logs only; writes return 403)
+# Optional Web Console Admin Password & Multi-Role RBAC Tokens protecting /api/v1/* and /ws/node:
+# - admin_password: Web Console full-screen login password (HttpOnly Cookie session) AND Admin Bearer Token
+# - auth_token:     Alias for admin_password (backward-compatible)
+# - readonly_token: Read-Only Observer password/token (GET + /api/v1/assets/diff + /ws/logs only; writes return 403)
+# admin_password_env = "AIMP_ADMIN_PASSWORD"
+# admin_password = ""
 # auth_token_env = "AIMP_AUTH_TOKEN"
 # auth_token = ""
 # readonly_token_env = "AIMP_READONLY_TOKEN"

@@ -1,7 +1,8 @@
 use crate::bench::{run_runtime_benchmark, RuntimeBenchRequest};
 use crate::engine::{
-    AssetDiffRequest, FollowUpRequest, KernelEngine, ModelTierHotUpdateRequest,
-    NotificationHotUpdateRequest, StorageHotUpdateRequest, SupervisorHotUpdateRequest,
+    AssetDiffRequest, FollowUpRequest, KernelEngine, ModelTestChatRequest,
+    ModelTierHotUpdateRequest, NotificationHotUpdateRequest, StorageHotUpdateRequest,
+    SupervisorHotUpdateRequest,
 };
 use crate::milestone::MilestoneStartRequest;
 use crate::planner::GoalPlanRequest;
@@ -10,8 +11,8 @@ use crate::swarm::{compile_swarm_request, SwarmCompileRequest};
 use aimp_proto::{KernelToNode, NodeToKernel, SupervisionVerdict, TaskGraph};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{Method, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -19,6 +20,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -30,6 +32,116 @@ const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 struct KillRequest {
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResumeAllRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+const SESSION_COOKIE_NAME: &str = "aimp_session";
+
+fn derive_session_cookie(secret: &str, role_tag: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aimp-web-session-v1:");
+    hasher.update(role_tag.as_bytes());
+    hasher.update(b":");
+    hasher.update(secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        if let Ok(raw) = val.to_str() {
+            for part in raw.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    if k.trim() == SESSION_COOKIE_NAME {
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_request_role(
+    policy: &AuthPolicy,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<AuthRole> {
+    if !policy.is_protected() {
+        return Some(AuthRole::Admin);
+    }
+
+    let header_tok = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::to_string);
+
+    let query_tok = query.and_then(|q| {
+        q.split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == "token")
+            .map(|(_, v)| v.to_string())
+    });
+
+    if let Some(tok) = header_tok.or(query_tok) {
+        if let Some(admin) = policy.admin_token.as_deref() {
+            if ct_eq(&tok, admin) {
+                return Some(AuthRole::Admin);
+            }
+        }
+        if let Some(ro) = policy.readonly_token.as_deref() {
+            if ct_eq(&tok, ro) {
+                return Some(AuthRole::ReadOnly);
+            }
+        }
+    }
+
+    if let Some(cookie_val) = extract_session_cookie(headers) {
+        if let Some(admin) = policy.admin_token.as_deref() {
+            if ct_eq(&cookie_val, &derive_session_cookie(admin, "admin")) {
+                return Some(AuthRole::Admin);
+            }
+        }
+        if let Some(ro) = policy.readonly_token.as_deref() {
+            if ct_eq(&cookie_val, &derive_session_cookie(ro, "readonly")) {
+                return Some(AuthRole::ReadOnly);
+            }
+        }
+    }
+
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +172,13 @@ struct AssetsQuery {
     has_html: Option<bool>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProcessFileQuery {
+    path: String,
+    #[serde(default)]
+    download: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +238,10 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
             get(list_deliverables),
         )
         .route(
+            "/api/v1/graphs/:graph_id/bundle.zip",
+            get(download_graph_bundle_zip),
+        )
+        .route(
             "/api/v1/deliverables/:graph_id/:filename",
             get(download_deliverable),
         )
@@ -128,9 +251,23 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
         .route("/api/v1/goals/plan-and-run", post(plan_and_run_goal))
         .route("/api/v1/swarm/compile-submit", post(swarm_compile_submit))
         .route("/api/v1/processes/:process_id/kill", post(kill_process))
+        .route("/api/v1/processes/:process_id/resume", post(resume_process))
+        .route("/api/v1/quota/resume-all", post(resume_all_paused_quota))
         .route(
             "/api/v1/processes/:process_id/output",
             get(fetch_process_output),
+        )
+        .route(
+            "/api/v1/processes/:process_id/files",
+            get(list_process_files),
+        )
+        .route(
+            "/api/v1/processes/:process_id/files/raw",
+            get(read_process_file),
+        )
+        .route(
+            "/api/v1/processes/:process_id/bundle.zip",
+            get(download_process_bundle_zip),
         )
         .route("/api/v1/storage/migrate-db", post(migrate_db_storage))
         .route("/api/v1/storage/test", post(test_storage))
@@ -139,8 +276,11 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
         .route("/api/v1/config/runtime", get(runtime_config))
         .route("/api/v1/config/storage", post(hot_update_storage))
         .route("/api/v1/config/supervisor", post(hot_update_supervisor))
+        .route("/api/v1/config/model-presets", get(list_model_presets))
         .route("/api/v1/config/models", post(hot_update_model_tier))
         .route("/api/v1/config/models/probe", post(probe_models))
+        .route("/api/v1/config/models/test-chat", post(test_model_chat))
+        .route("/api/v1/config/overrides", delete(clear_overrides))
         .route("/api/v1/schedules", get(list_schedules).post(create_schedule))
         .route("/api/v1/schedules/:id/toggle", post(toggle_schedule))
         .route("/api/v1/schedules/:id/run-now", post(run_schedule_now))
@@ -161,12 +301,19 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
             policy_arc.clone(),
             require_rbac_auth,
         ))
-        .layer(Extension(policy_arc))
+        .layer(Extension(policy_arc.clone()))
         .with_state(engine);
+
+    let public_auth = Router::new()
+        .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .layer(Extension(policy_arc));
 
     Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
+        .merge(public_auth)
         .merge(protected)
 }
 
@@ -175,36 +322,10 @@ async fn require_rbac_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if !policy.is_protected() {
-        req.extensions_mut().insert(AuthRole::Admin);
-        return next.run(req).await;
-    }
-
-    let header_tok = req
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::to_string);
-
-    let query_tok = req.uri().query().and_then(|q| {
-        q.split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| *k == "token")
-            .map(|(_, v)| v.to_string())
-    });
-
-    let provided = header_tok.or(query_tok);
-    let role = match provided.as_deref() {
-        Some(tok) if policy.admin_token.as_deref() == Some(tok) => Some(AuthRole::Admin),
-        Some(tok) if policy.readonly_token.as_deref() == Some(tok) => Some(AuthRole::ReadOnly),
-        _ => None,
-    };
-
-    let Some(role) = role else {
+    let Some(role) = resolve_request_role(&policy, req.headers(), req.uri().query()) else {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized: missing or invalid Bearer token" })),
+            Json(json!({ "error": "unauthorized: login required or invalid Bearer token" })),
         )
             .into_response();
     };
@@ -228,6 +349,93 @@ async fn require_rbac_auth(
 
     req.extensions_mut().insert(role);
     next.run(req).await
+}
+
+async fn auth_status(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let role = resolve_request_role(&policy, &headers, None);
+    Json(json!({
+        "protected": policy.is_protected(),
+        "authenticated": role.is_some(),
+        "role": role,
+        "can_write": role == Some(AuthRole::Admin),
+        "readonly_token_enabled": policy.readonly_token.is_some()
+    }))
+}
+
+async fn auth_login(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    if !policy.is_protected() {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "protected": false,
+                "role": AuthRole::Admin,
+                "can_write": true
+            })),
+        )
+            .into_response();
+    }
+
+    let matched = if let Some(admin) = policy.admin_token.as_deref() {
+        if ct_eq(req.password.trim(), admin) {
+            Some((AuthRole::Admin, derive_session_cookie(admin, "admin")))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        policy.readonly_token.as_deref().and_then(|ro| {
+            if ct_eq(req.password.trim(), ro) {
+                Some((AuthRole::ReadOnly, derive_session_cookie(ro, "readonly")))
+            } else {
+                None
+            }
+        })
+    });
+
+    let Some((role, cookie_val)) = matched else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "密码错误，请重新输入管理员密码或只读口令" })),
+        )
+            .into_response();
+    };
+
+    let cookie_header = format!(
+        "{SESSION_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
+    );
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "protected": true,
+            "role": role,
+            "can_write": role == AuthRole::Admin
+        })),
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie_header) {
+        resp.headers_mut().insert(SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn auth_logout() -> Response {
+    let cookie_header =
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie_header) {
+        resp.headers_mut().insert(SET_COOKIE, hv);
+    }
+    resp
 }
 
 async fn auth_whoami(
@@ -489,12 +697,136 @@ async fn kill_process(
     }
 }
 
+async fn resume_process(
+    State(engine): State<KernelEngine>,
+    Path(process_id): Path<Uuid>,
+) -> impl IntoResponse {
+    match engine.resume_process(process_id) {
+        Ok(proc) => (StatusCode::OK, Json(proc)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn resume_all_paused_quota(
+    State(engine): State<KernelEngine>,
+    body: Option<Json<ResumeAllRequest>>,
+) -> impl IntoResponse {
+    let reason = body
+        .and_then(|Json(b)| b.reason)
+        .unwrap_or_else(|| "manual operator resume".to_string());
+    let resumed_ids = engine.resume_all_paused_quota(&reason);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "resumed_count": resumed_ids.len(),
+            "resumed_process_ids": resumed_ids,
+            "reason": reason
+        })),
+    )
+        .into_response()
+}
+
 async fn fetch_process_output(
     State(engine): State<KernelEngine>,
     Path(process_id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.fetch_process_output(process_id).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_process_files(
+    State(engine): State<KernelEngine>,
+    Path(process_id): Path<Uuid>,
+) -> impl IntoResponse {
+    match engine.process_files(process_id) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn read_process_file(
+    State(engine): State<KernelEngine>,
+    Path(process_id): Path<Uuid>,
+    Query(q): Query<ProcessFileQuery>,
+) -> Response {
+    match engine.read_process_file(process_id, &q.path).await {
+        Ok((bytes, content_type, filename)) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            if let Ok(ct) = HeaderValue::from_str(&content_type) {
+                resp.headers_mut().insert(CONTENT_TYPE, ct);
+            }
+            let wants_download = matches!(
+                q.download.as_deref().map(str::trim),
+                Some("1" | "true" | "TRUE" | "yes")
+            );
+            if wants_download {
+                let safe_name = filename.replace('"', "_");
+                if let Ok(cd) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+                {
+                    resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+                }
+            }
+            resp
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn download_process_bundle_zip(
+    State(engine): State<KernelEngine>,
+    Path(process_id): Path<Uuid>,
+) -> Response {
+    match engine.build_process_zip(process_id).await {
+        Ok((bytes, filename)) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+                resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+            }
+            resp
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn download_graph_bundle_zip(
+    State(engine): State<KernelEngine>,
+    Path(graph_id): Path<Uuid>,
+) -> Response {
+    match engine.build_graph_zip(graph_id).await {
+        Ok((bytes, filename)) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+                resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+            }
+            resp
+        }
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -605,6 +937,22 @@ async fn hot_update_model_tier(
 
 async fn probe_models(State(engine): State<KernelEngine>) -> impl IntoResponse {
     Json(engine.probe_models().await)
+}
+
+async fn list_model_presets(State(engine): State<KernelEngine>) -> impl IntoResponse {
+    Json(engine.model_presets())
+}
+
+async fn test_model_chat(
+    State(engine): State<KernelEngine>,
+    Json(req): Json<ModelTestChatRequest>,
+) -> impl IntoResponse {
+    Json(engine.test_model_chat(req).await)
+}
+
+async fn clear_overrides(State(engine): State<KernelEngine>) -> impl IntoResponse {
+    let removed = engine.clear_overrides();
+    Json(json!({ "cleared": true, "file_removed": removed }))
 }
 
 async fn list_schedules(State(engine): State<KernelEngine>) -> impl IntoResponse {
@@ -786,11 +1134,13 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 output,
                 error,
                 patch,
+                resume_after,
+                artifact_files,
             }) => {
                 if let Some(nid) = registered_node_id.clone() {
                     let eng = engine.clone();
                     tokio::spawn(async move {
-                        eng.handle_process_update_with_patch(
+                        eng.handle_process_update_full(
                             &nid,
                             process_id,
                             state,
@@ -799,6 +1149,8 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                             output,
                             error,
                             patch,
+                            resume_after,
+                            artifact_files,
                         )
                         .await;
                     });
@@ -1069,5 +1421,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(adm_bench.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn web_password_login_cookie_protects_api_and_logout_revokes_access() {
+        let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        let app = build_router_with_rbac(
+            engine,
+            AuthPolicy::new(Some("my-web-admin-pass".into()), Some("view-only-pass".into())),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Public /api/v1/auth/status reports protected & unauthenticated
+        let st: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["protected"], true);
+        assert_eq!(st["authenticated"], false);
+
+        // 2. Wrong password returns 401
+        let bad = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&json!({ "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Correct admin password sets HttpOnly derived cookie (NOT plaintext password)
+        let ok = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&json!({ "password": "my-web-admin-pass" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let set_cookie = ok
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("aimp_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(!set_cookie.contains("my-web-admin-pass"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 4. Subsequent API call with Cookie succeeds with admin role
+        let ov = client
+            .get(format!("{base}/api/v1/overview"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ov.status(), reqwest::StatusCode::OK);
+
+        let resume_all: serde_json::Value = client
+            .post(format!("{base}/api/v1/quota/resume-all"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .json(&json!({ "reason": "test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resume_all["resumed_count"], 0);
+
+        // 5. Logout clears cookie
+        let logout = client
+            .post(format!("{base}/api/v1/auth/logout"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), reqwest::StatusCode::OK);
+        let cleared = logout
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cleared.contains("Max-Age=0"));
     }
 }

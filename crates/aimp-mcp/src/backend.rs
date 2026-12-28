@@ -63,6 +63,7 @@ pub trait KernelBackend: Send + Sync {
         graph_id: Uuid,
         req: FollowUpRequest,
     ) -> Result<GoalPlanResponse, McpBackendError>;
+    async fn resume_all_paused_quota(&self, reason: String) -> Result<Value, McpBackendError>;
     fn kernel_url(&self) -> String {
         "http://127.0.0.1:7070/".to_string()
     }
@@ -314,6 +315,18 @@ impl KernelBackend for HttpKernelClient {
         Self::parse_json(resp).await
     }
 
+    async fn resume_all_paused_quota(&self, reason: String) -> Result<Value, McpBackendError> {
+        let resp = self
+            .apply_auth(
+                self.client
+                    .post(format!("{}/api/v1/quota/resume-all", self.base_url))
+                    .json(&json!({ "reason": reason })),
+            )
+            .send()
+            .await?;
+        Self::parse_json(resp).await
+    }
+
     fn kernel_url(&self) -> String {
         format!("{}/", self.base_url)
     }
@@ -452,5 +465,14 @@ impl KernelBackend for DirectKernelBackend {
             .follow_up_graph(graph_id, req)
             .await
             .map_err(|e| McpBackendError::Kernel(e.to_string()))
+    }
+
+    async fn resume_all_paused_quota(&self, reason: String) -> Result<Value, McpBackendError> {
+        let ids = self.engine.resume_all_paused_quota(&reason);
+        Ok(json!({
+            "resumed_count": ids.len(),
+            "resumed_process_ids": ids,
+            "reason": reason
+        }))
     }
 }

@@ -60,6 +60,34 @@ pub fn wrap_with_memory_limit(command: &str, memory_mb: Option<u64>) -> String {
     }
 }
 
+/// Builds a Windows `WSLENV` value appending `<KEY>/u` flags so custom environment
+/// variables propagate cleanly from Windows into WSL2 Linux child processes.
+pub fn build_wslenv<'a>(
+    existing: Option<&str>,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or("")
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    for key in keys {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("WSLENV") {
+            continue;
+        }
+        let already = entries
+            .iter()
+            .any(|e| e.split('/').next().unwrap_or("").eq_ignore_ascii_case(trimmed));
+        if !already {
+            entries.push(format!("{trimmed}/u"));
+        }
+    }
+    entries.join(":")
+}
+
 impl WslRuntime {
     pub fn build_exec_args(
         distro: Option<&str>,
@@ -176,8 +204,18 @@ impl ContainerRuntime for WslRuntime {
         let (bin, args) = Self::build_exec_args(distro, wrapper, &merged_exec);
         let mut cmd = Command::new(if bin == "wsl" { &self.wsl_binary } else { &bin });
         cmd.args(&args);
-        for (k, v) in &merged_exec.env {
-            cmd.env(k, v);
+        if !merged_exec.env.is_empty() {
+            for (k, v) in &merged_exec.env {
+                cmd.env(k, v);
+            }
+            let existing_wslenv = std::env::var("WSLENV").ok();
+            let wslenv = build_wslenv(
+                existing_wslenv.as_deref(),
+                merged_exec.env.keys().map(String::as_str),
+            );
+            if !wslenv.is_empty() {
+                cmd.env("WSLENV", wslenv);
+            }
         }
         let output = cmd.output().await?;
         Ok(ExecOutput {
@@ -217,5 +255,11 @@ mod tests {
         assert_eq!(bin2, "wslc");
         assert!(args2.contains(&"--distro".to_string()));
         assert!(args2.contains(&"Ubuntu".to_string()));
+
+        let wslenv = build_wslenv(
+            Some("EXISTING_VAR/p"),
+            ["AIMP_BENCH_MARKER", "EXISTING_VAR", "FOO"],
+        );
+        assert_eq!(wslenv, "EXISTING_VAR/p:AIMP_BENCH_MARKER/u:FOO/u");
     }
 }

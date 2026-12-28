@@ -249,9 +249,26 @@ impl<B: KernelBackend> McpServer<B> {
                         },
                         "com.google.antigravity/ui": {
                             "entrypoints": [
-                                { "type": "aux_pane", "title": "AIMP 集群监视器" },
+                                {
+                                    "type": "aux_pane",
+                                    "title": "AIMP 集群监视器",
+                                    "hideFloatingComposer": true
+                                },
                                 { "type": "global", "title": "AIMP OS" }
                             ]
+                        }
+                    }
+                },
+                {
+                    "name": "aimp_resume_paused_quota",
+                    "description": "Immediately wake and re-schedule all processes currently hibernated in PausedQuota state (after quota cooldown or top-up).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "reason": {
+                                "type": "string",
+                                "description": "Optional audit reason for waking hibernated processes"
+                            }
                         }
                     }
                 },
@@ -481,13 +498,30 @@ impl<B: KernelBackend> McpServer<B> {
                     .provider_balances(refresh)
                     .await
                     .unwrap_or_default();
+                let approvals = self
+                    .backend
+                    .list_approvals()
+                    .await
+                    .unwrap_or_default();
                 Ok(json!({
                     "kernel_url": self.backend.kernel_url(),
                     "overview": overview,
                     "nodes": nodes,
                     "graphs": graphs,
-                    "balances": balances
+                    "balances": balances,
+                    "approvals": approvals
                 }))
+            }
+            "aimp_resume_paused_quota" => {
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("resumed via Antigravity MCP")
+                    .to_string();
+                self.backend
+                    .resume_all_paused_quota(reason)
+                    .await
+                    .map_err(|e| e.to_string())
             }
             "aimp_provider_balances" => {
                 let refresh = args
@@ -767,7 +801,7 @@ mod tests {
             .await
             .unwrap();
         let r2: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 16);
 
         // 4. tools/call -> aimp_compile_and_submit
         let compile_call = json!({

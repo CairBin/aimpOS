@@ -13,16 +13,18 @@ pub use balance::{
     parse_openrouter_key_json, BalanceStatus, ProviderBalanceInfo,
 };
 pub use config::{
-    mask_secret, AimpConfig, ConfigError, KernelSection, LoadedTierStatus, ModelSlotConfig,
-    ModelsSection, NodeSection, NotificationProviderKind, NotificationSection, ProviderKind,
-    StorageBackendKind, StorageSection, EXAMPLE_CONFIG_TOML,
+    builtin_model_presets, mask_secret, save_config_to_toml, AimpConfig, ConfigError,
+    KernelSection, LoadedTierStatus, ModelProviderPreset, ModelSlotConfig, ModelsSection,
+    NodeSection, NotificationProviderKind, NotificationSection, ProviderKind, StorageBackendKind,
+    StorageSection, EXAMPLE_CONFIG_TOML,
 };
 pub use provider::{
-    AnthropicProvider, ChatMessage, GeminiProvider, LlmProvider, LlmRequest, LlmResponse,
-    MockLlmProvider, ModelError, OpenAiCompatProvider,
+    parse_openai_sse_line, AnthropicProvider, ChatMessage, GeminiProvider, LlmProvider, LlmRequest,
+    LlmResponse, MockLlmProvider, ModelError, OpenAiCompatProvider, OpenAiSseEvent, StreamCallback,
 };
 pub use router::{estimate_cost_usd, AttemptRecord, ModelRouter, RoutingOutcome, TierEndpoint};
 pub use worker::{
-    strip_ansi_codes, ApprovalHandler, CliPtyWorker, LlmApiWorker, ModelUsageEvent, WorkerContext,
-    WorkerOutput, DEFAULT_APPROVAL_PATTERNS,
+    detect_quota_exhaustion, resolve_cli_program_for_pty, strip_ansi_codes, ApprovalHandler,
+    CliPtyWorker, LlmApiWorker, ModelUsageEvent, QuotaExhaustedInfo, WorkerContext, WorkerOutput,
+    DEFAULT_APPROVAL_PATTERNS,
 };

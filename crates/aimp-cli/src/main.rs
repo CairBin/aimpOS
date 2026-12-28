@@ -130,6 +130,9 @@ enum KernelAction {
         audit: Option<PathBuf>,
         #[arg(long)]
         supervisor_model: Option<String>,
+        /// Web Console admin password / Admin Bearer Token (same privilege; alias for --auth-token)
+        #[arg(long)]
+        admin_password: Option<String>,
         #[arg(long)]
         auth_token: Option<String>,
         /// Optional read-only observer Bearer Token (GET + diff + log stream only; blocks writes & /ws/node)
@@ -146,6 +149,8 @@ enum McpAction {
     Serve {
         #[arg(long, default_value = "http://127.0.0.1:7070")]
         kernel: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         auth_token: Option<String>,
     },
@@ -213,6 +218,7 @@ async fn main() -> Result<()> {
                     db,
                     audit,
                     supervisor_model,
+                    admin_password,
                     auth_token,
                     readonly_token,
                     with_local_node,
@@ -222,20 +228,24 @@ async fn main() -> Result<()> {
             let bind_addr = bind.unwrap_or_else(|| cfg.kernel.bind.clone());
             let db_path = db.unwrap_or_else(|| PathBuf::from(&cfg.kernel.db));
             let audit_path = audit.unwrap_or_else(|| PathBuf::from(&cfg.kernel.audit));
-            let resolved_token = auth_token.or_else(|| cfg.kernel.resolve_auth_token());
+            let resolved_token = admin_password
+                .or(auth_token)
+                .or_else(|| cfg.kernel.resolve_auth_token());
             let resolved_ro_token = readonly_token.or_else(|| cfg.kernel.resolve_readonly_token());
             let auth_policy = AuthPolicy::new(resolved_token.clone(), resolved_ro_token.clone());
 
             let (sup_provider, cfg_sup_model) = cfg.build_supervisor_provider();
             let sup_model = supervisor_model.unwrap_or(cfg_sup_model);
-            let sup_live = sup_provider.is_some();
 
             let ledger = AuditLedger::open_file(&audit_path)?;
             let engine = KernelEngine::open_sqlite(&db_path, ledger, sup_provider, &sup_model)?;
             engine.attach_runtime_config(cfg.clone(), loaded_from.clone());
             let obj_store = build_object_store(&cfg.storage)?;
-            let storage_label = obj_store.backend_label();
             engine.set_object_store(obj_store, cfg.storage.inline_preview_chars);
+            let overrides_loaded = engine.load_overrides_file("aimp.overrides.json");
+            let storage_label = engine.object_store().backend_label();
+            let active_sup_model = engine.current_supervisor_model();
+            let active_sup_live = engine.current_strong_provider().is_some();
             let auth_protected = auth_policy.is_protected();
             let app = build_router_with_rbac(engine.clone(), auth_policy);
             let listener = TcpListener::bind(&bind_addr).await?;
@@ -251,22 +261,29 @@ async fn main() -> Result<()> {
             println!(
                 "Auth Mode          : {}",
                 match (resolved_token.is_some(), resolved_ro_token.is_some()) {
-                    (true, true) => "RBAC ENABLED (Admin Token + Read-Only Observer Token)",
-                    (true, false) => "Admin Bearer Token ENABLED",
-                    (false, true) => "Read-Only Observer Token ENABLED",
+                    (true, true) => {
+                        "RBAC + Web Login Gate ENABLED (Admin Password/Token + Read-Only Observer)"
+                    }
+                    (true, false) => "Admin Password / Web Login Gate ENABLED",
+                    (false, true) => "Read-Only Observer Login Gate ENABLED",
                     (false, false) => {
-                        "open (set auth_token / readonly_token or AIMP_AUTH_TOKEN for multi-machine RBAC)"
+                        "open (set admin_password / auth_token or AIMP_ADMIN_PASSWORD to lock Web Console)"
                     }
                 }
             );
             println!(
-                "Config File        : {}",
-                loaded_from.as_deref().unwrap_or("<defaults>")
+                "Config File        : {}{}",
+                loaded_from.as_deref().unwrap_or("<defaults>"),
+                if overrides_loaded {
+                    " + aimp.overrides.json"
+                } else {
+                    ""
+                }
             );
             println!(
                 "Supervisor Model   : {} ({})",
-                sup_model,
-                if sup_live {
+                active_sup_model,
+                if active_sup_live {
                     "LIVE LLM API"
                 } else {
                     "policy fallback — set API key in aimp.toml or env"
@@ -303,9 +320,47 @@ async fn main() -> Result<()> {
             axum::serve(listener, app).await?;
         }
         Commands::Mcp {
-            action: McpAction::Serve { kernel, auth_token },
+            action:
+                McpAction::Serve {
+                    kernel,
+                    config,
+                    auth_token,
+                },
         } => {
-            let tok = auth_token.or_else(|| std::env::var("AIMP_AUTH_TOKEN").ok());
+            let cfg_token = if let Some(ref p) = config {
+                AimpConfig::load_file(p)
+                    .ok()
+                    .and_then(|c| c.kernel.resolve_auth_token())
+            } else {
+                // Auto-discover `aimp.toml` in CWD or ancestors of the plugin binary
+                let mut candidates = vec![PathBuf::from("aimp.toml")];
+                if let Ok(exe) = std::env::current_exe() {
+                    for anc in exe.ancestors().skip(1).take(5) {
+                        candidates.push(anc.join("aimp.toml"));
+                    }
+                }
+                candidates.into_iter().find_map(|p| {
+                    if p.exists() {
+                        AimpConfig::load_file(&p)
+                            .ok()
+                            .and_then(|c| c.kernel.resolve_auth_token())
+                    } else {
+                        None
+                    }
+                })
+            };
+            let tok = auth_token
+                .or_else(|| {
+                    std::env::var("AIMP_ADMIN_PASSWORD")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    std::env::var("AIMP_AUTH_TOKEN")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or(cfg_token);
             let client = Arc::new(HttpKernelClient::with_token(kernel, tok));
             let server = McpServer::new(client);
             server.serve_stdio().await?;

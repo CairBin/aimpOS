@@ -1,11 +1,13 @@
+use crate::telemetry::HostTelemetrySampler;
 use aimp_model::{
-    format_upstream_context, AgenticCodingWorker, ApprovalHandler, CliPtyWorker, CommandExecutor,
-    LlmApiWorker, ModelRouter, ModelSlotConfig, ProviderKind, TierEndpoint, WorkerContext,
+    detect_quota_exhaustion, format_upstream_context, AgenticCodingWorker, ApprovalHandler,
+    CliPtyWorker, CommandExecutor, LlmApiWorker, ModelRouter, ModelSlotConfig, ProviderKind,
+    StreamCallback, TierEndpoint, WorkerContext,
 };
 use aimp_proto::{
-    ActionKind, Checkpoint, KernelToNode, NodeCapabilities, NodeMetrics, NodeToKernel, ProcessId,
-    ProcessState, RuntimeKind, RuntimeSpec, SupervisionRequest, SupervisionVerdict, TaskUnit,
-    VolumeMount, WorkerKind,
+    encode_base64, guess_content_type, ActionKind, ArtifactFilePayload, Checkpoint, KernelToNode,
+    NodeCapabilities, NodeMetrics, NodeToKernel, ProcessId, ProcessState, RuntimeKind, RuntimeSpec,
+    SupervisionRequest, SupervisionVerdict, TaskUnit, VolumeMount, WorkerKind,
 };
 use aimp_runtime::{
     ContainerHandle, ContainerRuntime, DockerRuntime, ExecSpec, HostProcessRuntime, MockRuntime,
@@ -15,6 +17,7 @@ use aimp_workspace::{GitWorktreeManager, MergeCheckResult};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -169,13 +172,14 @@ impl NodeAgent {
     }
 
     pub fn capabilities(&self) -> NodeCapabilities {
+        let telem = HostTelemetrySampler::new().sample();
         NodeCapabilities {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4),
-            memory_mb: 16_384,
+            memory_mb: telem.total_memory_mb.max(512),
             gpu_count: 0,
             runtimes: self.config.runtimes.clone(),
             labels: self.config.labels.clone(),
@@ -211,13 +215,17 @@ impl NodeAgent {
             }
         });
 
+        let telemetry = Arc::new(HostTelemetrySampler::new());
+        let init_telem = telemetry.sample();
         let _ = out_tx.send(NodeToKernel::Register {
             node_id: self.config.node_id.clone(),
             name: self.config.name.clone(),
             capabilities: self.capabilities(),
             metrics: NodeMetrics {
+                cpu_usage_pct: init_telem.cpu_usage_pct,
+                free_memory_mb: init_telem.free_memory_mb,
+                active_processes: 0,
                 max_processes: self.config.max_processes,
-                ..NodeMetrics::default()
             },
         });
 
@@ -227,18 +235,21 @@ impl NodeAgent {
         let hb_interval = self.config.heartbeat_interval;
         let hb_max = self.config.max_processes;
         let hb_active = active_short_ids.clone();
+        let hb_telem = telemetry.clone();
         let hb_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(hb_interval);
             loop {
                 ticker.tick().await;
                 let active_now = hb_active.lock().unwrap().len() as u32;
+                let snap = hb_telem.sample();
                 if hb_tx
                     .send(NodeToKernel::Heartbeat {
                         node_id: hb_node_id.clone(),
                         metrics: NodeMetrics {
+                            cpu_usage_pct: snap.cpu_usage_pct,
+                            free_memory_mb: snap.free_memory_mb,
                             active_processes: active_now,
                             max_processes: hb_max,
-                            ..NodeMetrics::default()
                         },
                     })
                     .is_err()
@@ -439,6 +450,138 @@ fn apply_worktree_to_runtime(spec: &mut RuntimeSpec, wt_path: &Path) {
     }
 }
 
+const MAX_CAPTURED_ARTIFACT_FILES: usize = 64;
+const MAX_SINGLE_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
+
+type WorkspaceFileStamp = (u64, Option<std::time::SystemTime>);
+
+fn should_skip_artifact_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".aimp-worktrees"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".idea"
+            | ".vscode"
+    )
+}
+
+fn should_skip_artifact_file(name: &str) -> bool {
+    matches!(
+        name,
+        "aimp-state.db"
+            | "aimp-state.db-wal"
+            | "aimp-state.db-shm"
+            | "aimp-audit.jsonl"
+            | "aimp.toml"
+            | "aimp.overrides.json"
+            | ".DS_Store"
+            | "Thumbs.db"
+    )
+}
+
+fn walk_workspace_stamps(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut BTreeMap<String, WorkspaceFileStamp>,
+) {
+    if depth > 8 || out.len() >= 4000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if !should_skip_artifact_dir(&name) {
+                walk_workspace_stamps(root, &path, depth + 1, out);
+            }
+        } else if path.is_file() && !should_skip_artifact_file(&name) {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    out.insert(rel_str, (meta.len(), meta.modified().ok()));
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_workspace_files(root: &Path) -> BTreeMap<String, WorkspaceFileStamp> {
+    let mut map = BTreeMap::new();
+    if root.is_dir() {
+        walk_workspace_stamps(root, root, 0, &mut map);
+    }
+    map
+}
+
+fn collect_changed_artifact_files(
+    root: &Path,
+    before: &BTreeMap<String, WorkspaceFileStamp>,
+) -> Vec<ArtifactFilePayload> {
+    let after = snapshot_workspace_files(root);
+    let mut payloads = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for (rel_path, stamp) in after {
+        if payloads.len() >= MAX_CAPTURED_ARTIFACT_FILES {
+            break;
+        }
+        let changed = match before.get(&rel_path) {
+            None => true,
+            Some(prev) => prev != &stamp,
+        };
+        if !changed {
+            continue;
+        }
+        let size = stamp.0 as usize;
+        if size > MAX_SINGLE_ARTIFACT_BYTES || total_bytes + size > MAX_TOTAL_ARTIFACT_BYTES {
+            continue;
+        }
+        let full_path = root.join(&rel_path);
+        let Ok(bytes) = std::fs::read(&full_path) else {
+            continue;
+        };
+        total_bytes += bytes.len();
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = hasher.finalize();
+        let mut sha_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut sha_hex, "{b:02x}");
+        }
+        let (content_type, is_binary) = guess_content_type(&rel_path, &bytes);
+        payloads.push(ArtifactFilePayload {
+            path: rel_path,
+            content_base64: encode_base64(&bytes),
+            content_type,
+            size_bytes: bytes.len() as u64,
+            sha256: sha_hex,
+            is_binary,
+        });
+    }
+
+    payloads
+}
+
+enum TaskExecOutcome {
+    Ok(String),
+    QuotaPaused {
+        reason: String,
+        retry_after_secs: u64,
+    },
+    Err(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_dispatched_task(
     node_name: &str,
@@ -462,6 +605,8 @@ async fn execute_dispatched_task(
             output: None,
             error: Some(format!("unsupported runtime {:?}", task.runtime.kind())),
             patch: None,
+            resume_after: None,
+            artifact_files: Vec::new(),
         });
         return;
     };
@@ -508,6 +653,8 @@ async fn execute_dispatched_task(
                         output: None,
                         error: Some(format!("remote clone failed: {err}")),
                         patch: None,
+                        resume_after: None,
+                        artifact_files: Vec::new(),
                     });
                     return;
                 }
@@ -523,6 +670,8 @@ async fn execute_dispatched_task(
                     output: None,
                     error: Some(format!("failed to create worktree dir: {err}")),
                     patch: None,
+                    resume_after: None,
+                    artifact_files: Vec::new(),
                 });
                 return;
             }
@@ -549,6 +698,8 @@ async fn execute_dispatched_task(
                         output: None,
                         error: Some(format!("worktree creation failed: {err}")),
                         patch: None,
+                        resume_after: None,
+                        artifact_files: Vec::new(),
                     });
                     return;
                 }
@@ -575,6 +726,8 @@ async fn execute_dispatched_task(
                 output: None,
                 error: Some(err.to_string()),
                 patch: None,
+                resume_after: None,
+                artifact_files: Vec::new(),
             });
             return;
         }
@@ -599,6 +752,8 @@ async fn execute_dispatched_task(
         output: None,
         error: None,
         patch: None,
+        resume_after: None,
+        artifact_files: Vec::new(),
     });
     let _ = tx.send(NodeToKernel::ProcessLog {
         process_id,
@@ -616,6 +771,16 @@ async fn execute_dispatched_task(
         .or_else(|| handle.workdir.as_ref().map(PathBuf::from))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
+    // Snapshot existing files when executing inside a scoped worktree or explicit workdir so we
+    // can capture every newly created/modified real file (code, configs, images, binaries) before
+    // temporary worktree/container cleanup!
+    let capture_workspace_files = active_worktree.is_some() || handle.workdir.is_some();
+    let pre_exec_snapshot = if capture_workspace_files {
+        snapshot_workspace_files(&effective_workdir)
+    } else {
+        BTreeMap::new()
+    };
+
     let ctx = WorkerContext {
         graph_id,
         task_id: task.id.clone(),
@@ -630,9 +795,10 @@ async fn execute_dispatched_task(
     let mut merge_rework_feedback: Option<String> = None;
     let mut rework_round: u32 = 0;
     let mut returned_patch: Option<String> = None;
+    let mut handed_off_to_coder = false;
 
-    let final_result: Result<String, String> = loop {
-        let exec_result: Result<String, String> = match &task.worker {
+    let final_result: TaskExecOutcome = loop {
+        let exec_outcome: TaskExecOutcome = match &task.worker {
             WorkerKind::ShellCommand { command } => {
                 let verdict = supervisor
                     .evaluate(SupervisionRequest {
@@ -663,12 +829,18 @@ async fn execute_dispatched_task(
                             )
                             .await
                         {
-                            Ok(out) if out.exit_code == 0 => Ok(out.stdout.trim().to_string()),
-                            Ok(out) => Err(format!("exit {}: {}", out.exit_code, out.stderr.trim())),
-                            Err(e) => Err(e.to_string()),
+                            Ok(out) if out.exit_code == 0 => {
+                                TaskExecOutcome::Ok(out.stdout.trim().to_string())
+                            }
+                            Ok(out) => TaskExecOutcome::Err(format!(
+                                "exit {}: {}",
+                                out.exit_code,
+                                out.stderr.trim()
+                            )),
+                            Err(e) => TaskExecOutcome::Err(e.to_string()),
                         }
                     }
-                    other => Err(format!("blocked by supervisor: {other:?}")),
+                    other => TaskExecOutcome::Err(format!("blocked by supervisor: {other:?}")),
                 }
             }
             WorkerKind::LlmApi {
@@ -677,8 +849,22 @@ async fn execute_dispatched_task(
             } => {
                 let full_prompt = format!("{prompt}{}", format_upstream_context(&upstream_outputs));
                 let worker = LlmApiWorker::new(router.clone());
+                let stream_tx = tx.clone();
+                let stream_cb: StreamCallback = Arc::new(move |line: &str| {
+                    let _ = stream_tx.send(NodeToKernel::ProcessLog {
+                        process_id,
+                        stream: "llm_stream".into(),
+                        line: line.to_string(),
+                    });
+                });
                 match worker
-                    .run(&ctx, system_prompt, &full_prompt, Some(supervisor.clone()))
+                    .run_with_stream(
+                        &ctx,
+                        system_prompt,
+                        &full_prompt,
+                        Some(supervisor.clone()),
+                        Some(stream_cb),
+                    )
                     .await
                 {
                     Ok(o) => {
@@ -694,9 +880,19 @@ async fn execute_dispatched_task(
                                 latency_ms: u.latency_ms,
                             });
                         }
-                        Ok(o.content)
+                        TaskExecOutcome::Ok(o.content)
                     }
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(q) = detect_quota_exhaustion(&msg) {
+                            TaskExecOutcome::QuotaPaused {
+                                reason: q.reason,
+                                retry_after_secs: q.retry_after_secs,
+                            }
+                        } else {
+                            TaskExecOutcome::Err(msg)
+                        }
+                    }
                 }
             }
             WorkerKind::CodingAgent {
@@ -751,9 +947,19 @@ async fn execute_dispatched_task(
                                 line: step_line.clone(),
                             });
                         }
-                        Ok(o.content)
+                        TaskExecOutcome::Ok(o.content)
                     }
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(q) = detect_quota_exhaustion(&msg) {
+                            TaskExecOutcome::QuotaPaused {
+                                reason: q.reason,
+                                retry_after_secs: q.retry_after_secs,
+                            }
+                        } else {
+                            TaskExecOutcome::Err(msg)
+                        }
+                    }
                 }
             }
             WorkerKind::CliAgent {
@@ -761,21 +967,199 @@ async fn execute_dispatched_task(
                 args,
                 approval_patterns,
                 initial_prompt,
-            } => match CliPtyWorker::new(approval_patterns) {
-                Ok(worker) => worker
-                    .run_process(
-                        &ctx,
-                        program,
-                        args,
-                        initial_prompt.as_deref(),
-                        supervisor.clone(),
+            } => {
+                let run_fallback_coder = |handoff_reason: &str,
+                                          cli_partial: &str,
+                                          retry_secs_hint: u64,
+                                          rework_fb: Option<&str>| {
+                    let router = router.clone();
+                    let ctx = ctx.clone();
+                    let effective_workdir = effective_workdir.clone();
+                    let upstream_outputs = upstream_outputs.clone();
+                    let rt = rt.clone();
+                    let handle = handle.clone();
+                    let supervisor = supervisor.clone();
+                    let tx = tx.clone();
+                    let task_id = task.id.clone();
+                    let task_desc = task.description.clone();
+                    let init_p = initial_prompt.clone();
+                    let program_name = program.clone();
+                    let handoff_reason = handoff_reason.to_string();
+                    let cli_tail: String = cli_partial
+                        .chars()
+                        .rev()
+                        .take(1500)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    let rework_fb = rework_fb.map(str::to_string);
+                    async move {
+                        let base_goal = init_p.unwrap_or(task_desc);
+                        let handoff_prompt = match rework_fb {
+                            Some(fb) => format!(
+                                "{base_goal}\n\n=== URGENT MERGE-GATE REWORK ===\n{fb}\n\
+                                Inspect the worktree files (`list_files`), fix ALL issues, verify cleanly, and call `finish`."
+                            ),
+                            None => format!(
+                                "{base_goal}\n\n=== QUOTA HANDOFF FROM `{program_name}` ===\n\
+                                The primary CLI agent (`{program_name}`) hit a quota/rate limit ({handoff_reason}) while working inside this Git worktree.\n\
+                                All files it already wrote are preserved on disk here. First call `list_files` / `read_file` to inspect existing progress, keep valid work, finish every remaining requirement, and call `finish`.\n\
+                                Partial CLI transcript tail:\n{cli_tail}"
+                            ),
+                        };
+                        let worker = AgenticCodingWorker::new(router);
+                        let cmd_exec = Arc::new(RuntimeCommandExecutor { runtime: rt, handle });
+                        match worker
+                            .run(
+                                &ctx,
+                                &effective_workdir,
+                                "You are an autonomous fallback coding engineer continuing a task in-place inside an existing Git worktree after the primary CLI agent hit a quota limit. Preserve valid work, finish the task cleanly, and call `finish`.",
+                                &handoff_prompt,
+                                &upstream_outputs,
+                                12,
+                                cmd_exec,
+                                supervisor,
+                            )
+                            .await
+                        {
+                            Ok(o) => {
+                                for u in o.usage_events {
+                                    let _ = tx.send(NodeToKernel::ModelUsage {
+                                        graph_id,
+                                        task_id: task_id.clone(),
+                                        provider: u.provider,
+                                        model: u.model,
+                                        tier: u.tier,
+                                        prompt_tokens: u.prompt_tokens,
+                                        completion_tokens: u.completion_tokens,
+                                        latency_ms: u.latency_ms,
+                                    });
+                                }
+                                for step_line in &o.transcript {
+                                    let _ = tx.send(NodeToKernel::ProcessLog {
+                                        process_id,
+                                        stream: "coder".into(),
+                                        line: step_line.clone(),
+                                    });
+                                }
+                                TaskExecOutcome::Ok(format!(
+                                    "[quota_handoff from `{program_name}` -> fallback coder]\n{}",
+                                    o.content
+                                ))
+                            }
+                            Err(fb_err) => {
+                                let fb_str = fb_err.to_string();
+                                if let Some(fb_q) = detect_quota_exhaustion(&fb_str) {
+                                    let wait_secs =
+                                        retry_secs_hint.min(fb_q.retry_after_secs).max(60);
+                                    TaskExecOutcome::QuotaPaused {
+                                        reason: format!(
+                                            "CLI `{program_name}` quota exhausted ({handoff_reason}) and fallback model also exhausted ({})",
+                                            fb_q.reason
+                                        ),
+                                        retry_after_secs: wait_secs,
+                                    }
+                                } else if fb_str.contains("no endpoint registered") {
+                                    TaskExecOutcome::QuotaPaused {
+                                        reason: format!(
+                                            "CLI `{program_name}` quota exhausted ({handoff_reason}) and no fallback LLM provider is configured"
+                                        ),
+                                        retry_after_secs: retry_secs_hint,
+                                    }
+                                } else {
+                                    TaskExecOutcome::Err(format!(
+                                        "CLI `{program_name}` quota handoff failed: {fb_str}"
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if handed_off_to_coder {
+                    run_fallback_coder(
+                        "rework after quota handoff",
+                        "",
+                        300,
+                        merge_rework_feedback.as_deref(),
                     )
                     .await
-                    .map(|o| o.content)
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            },
+                } else {
+                    match CliPtyWorker::new(approval_patterns) {
+                        Ok(worker) => {
+                            let cli_res = worker
+                                .run_process(
+                                    &ctx,
+                                    program,
+                                    args,
+                                    initial_prompt.as_deref(),
+                                    supervisor.clone(),
+                                )
+                                .await;
+                            match cli_res {
+                                Ok(o) => {
+                                    if let Some(q_info) = detect_quota_exhaustion(&o.content) {
+                                        handed_off_to_coder = true;
+                                        let _ = tx.send(NodeToKernel::ProcessLog {
+                                            process_id,
+                                            stream: "quota_handoff".into(),
+                                            line: format!(
+                                                "[quota_handoff] CLI `{program}` hit quota ({}); preserving worktree `{}` and handing off to fallback CodingAgent (DeepSeek/Ollama)",
+                                                q_info.reason,
+                                                effective_workdir.display()
+                                            ),
+                                        });
+                                        run_fallback_coder(
+                                            &q_info.reason,
+                                            &o.content,
+                                            q_info.retry_after_secs,
+                                            None,
+                                        )
+                                        .await
+                                    } else {
+                                        TaskExecOutcome::Ok(o.content)
+                                    }
+                                }
+                                Err(e) => {
+                                    let err_str = e.to_string();
+                                    if let Some(q_info) = detect_quota_exhaustion(&err_str) {
+                                        handed_off_to_coder = true;
+                                        let _ = tx.send(NodeToKernel::ProcessLog {
+                                            process_id,
+                                            stream: "quota_handoff".into(),
+                                            line: format!(
+                                                "[quota_handoff] CLI `{program}` exited with quota error ({}); handing off in-place to fallback CodingAgent",
+                                                q_info.reason
+                                            ),
+                                        });
+                                        run_fallback_coder(
+                                            &q_info.reason,
+                                            &err_str,
+                                            q_info.retry_after_secs,
+                                            None,
+                                        )
+                                        .await
+                                    } else {
+                                        TaskExecOutcome::Err(err_str)
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => TaskExecOutcome::Err(e.to_string()),
+                    }
+                }
+            }
         };
+
+        let exec_result: Result<String, String> = match exec_outcome {
+            TaskExecOutcome::Ok(out) => Ok(out),
+            TaskExecOutcome::Err(err) => Err(err),
+            paused @ TaskExecOutcome::QuotaPaused { .. } => break paused,
+        };
+
+        let can_rework_coder =
+            matches!(task.worker, WorkerKind::CodingAgent { .. }) || handed_off_to_coder;
 
         // Automated Verification Gate (`task.acceptance.verify_commands`) BEFORE Git Merge!
         let exec_result = match exec_result {
@@ -837,9 +1221,7 @@ async fn execute_dispatched_task(
                 }
 
                 if let Some(fail_msg) = verify_failure {
-                    if matches!(task.worker, WorkerKind::CodingAgent { .. })
-                        && rework_round < MAX_MERGE_REWORKS
-                    {
+                    if can_rework_coder && rework_round < MAX_MERGE_REWORKS {
                         rework_round += 1;
                         let _ = tx.send(NodeToKernel::ProcessLog {
                             process_id,
@@ -898,7 +1280,7 @@ async fn execute_dispatched_task(
                             SupervisionVerdict::Approve { .. } => {
                                 if is_remote_clone {
                                     returned_patch = Some(diff);
-                                    break Ok(format!(
+                                    break TaskExecOutcome::Ok(format!(
                                         "{worker_out}\n[remote patch prepared for `{}` -> `{}` (reworks={rework_round})]",
                                         wt.branch, wt.base_branch
                                     ));
@@ -907,21 +1289,22 @@ async fn execute_dispatched_task(
                                         Ok(MergeCheckResult::Clean {
                                             merged_branch,
                                             target_branch,
-                                        }) => Ok(format!(
+                                        }) => TaskExecOutcome::Ok(format!(
                                             "{worker_out}\n[worktree merged `{merged_branch}` -> `{target_branch}` (reworks={rework_round})]"
                                         )),
                                         Ok(MergeCheckResult::Conflict {
                                             conflicting_files, ..
-                                        }) => Err(format!(
+                                        }) => TaskExecOutcome::Err(format!(
                                             "git merge conflict on files: {conflicting_files:?}"
                                         )),
-                                        Err(e) => Err(format!("git merge failed: {e}")),
+                                        Err(e) => {
+                                            TaskExecOutcome::Err(format!("git merge failed: {e}"))
+                                        }
                                     };
                                 }
                             }
                             SupervisionVerdict::Reject { reason, feedback }
-                                if matches!(task.worker, WorkerKind::CodingAgent { .. })
-                                    && rework_round < MAX_MERGE_REWORKS =>
+                                if can_rework_coder && rework_round < MAX_MERGE_REWORKS =>
                             {
                                 rework_round += 1;
                                 let _ = wt_mgr.uncommit_last(wt).await;
@@ -947,14 +1330,15 @@ async fn execute_dispatched_task(
                                     output: None,
                                     error: None,
                                     patch: None,
+                                    resume_after: None,
+                                    artifact_files: Vec::new(),
                                 });
                                 continue;
                             }
                             SupervisionVerdict::Intervene {
                                 reason,
                                 inject_input,
-                            } if matches!(task.worker, WorkerKind::CodingAgent { .. })
-                                && rework_round < MAX_MERGE_REWORKS =>
+                            } if can_rework_coder && rework_round < MAX_MERGE_REWORKS =>
                             {
                                 rework_round += 1;
                                 let _ = wt_mgr.uncommit_last(wt).await;
@@ -964,19 +1348,44 @@ async fn execute_dispatched_task(
                                 continue;
                             }
                             other => {
-                                break Err(format!("merge blocked by supervisor: {other:?}"));
+                                break TaskExecOutcome::Err(format!(
+                                    "merge blocked by supervisor: {other:?}"
+                                ));
                             }
                         }
                     }
                     Ok(false) => {
-                        break Ok(format!("{worker_out}\n[worktree clean: no file changes]"));
+                        break TaskExecOutcome::Ok(format!(
+                            "{worker_out}\n[worktree clean: no file changes]"
+                        ));
                     }
-                    Err(e) => break Err(format!("worktree commit failed: {e}")),
+                    Err(e) => break TaskExecOutcome::Err(format!("worktree commit failed: {e}")),
                 }
             }
-            (res, _) => break res,
+            (Ok(out), None) => break TaskExecOutcome::Ok(out),
+            (Err(err), _) => break TaskExecOutcome::Err(err),
         }
     };
+
+    let captured_artifact_files =
+        if capture_workspace_files && matches!(final_result, TaskExecOutcome::Ok(_)) {
+            let files = collect_changed_artifact_files(&effective_workdir, &pre_exec_snapshot);
+            if !files.is_empty() {
+                let total_b: u64 = files.iter().map(|f| f.size_bytes).sum();
+                let _ = tx.send(NodeToKernel::ProcessLog {
+                    process_id,
+                    stream: "artifacts".into(),
+                    line: format!(
+                        "[artifacts] captured {} real file(s) ({} bytes) for universal bundle archival",
+                        files.len(),
+                        total_b
+                    ),
+                });
+            }
+            files
+        } else {
+            Vec::new()
+        };
 
     if let Some(wt) = &active_worktree {
         if is_remote_clone {
@@ -990,7 +1399,7 @@ async fn execute_dispatched_task(
     let _ = rt.remove_process(&handle).await;
 
     match final_result {
-        Ok(output) => {
+        TaskExecOutcome::Ok(output) => {
             let _ = tx.send(NodeToKernel::ProcessUpdate {
                 process_id,
                 state: ProcessState::Completed,
@@ -999,9 +1408,35 @@ async fn execute_dispatched_task(
                 output: Some(format!("[{node_name}] {output}")),
                 error: None,
                 patch: returned_patch,
+                resume_after: None,
+                artifact_files: captured_artifact_files,
             });
         }
-        Err(err) => {
+        TaskExecOutcome::QuotaPaused {
+            reason,
+            retry_after_secs,
+        } => {
+            let resume_at = Utc::now() + chrono::Duration::seconds(retry_after_secs as i64);
+            let _ = tx.send(NodeToKernel::ProcessLog {
+                process_id,
+                stream: "quota".into(),
+                line: format!(
+                    "[paused_quota] all models exhausted ({reason}); container recycled, scheduled auto-resume after {retry_after_secs}s"
+                ),
+            });
+            let _ = tx.send(NodeToKernel::ProcessUpdate {
+                process_id,
+                state: ProcessState::PausedQuota,
+                container_id: Some(handle.id),
+                checkpoint: None,
+                output: None,
+                error: Some(reason),
+                patch: None,
+                resume_after: Some(resume_at),
+                artifact_files: Vec::new(),
+            });
+        }
+        TaskExecOutcome::Err(err) => {
             let _ = tx.send(NodeToKernel::ProcessUpdate {
                 process_id,
                 state: ProcessState::Failed,
@@ -1010,6 +1445,8 @@ async fn execute_dispatched_task(
                 output: None,
                 error: Some(err),
                 patch: None,
+                resume_after: None,
+                artifact_files: Vec::new(),
             });
         }
     }
@@ -1261,7 +1698,10 @@ mod tests {
                 },
                 resource_claims: vec![],
                 budget: BudgetLimit::default(),
-                acceptance: AcceptanceSpec::default(),
+                acceptance: AcceptanceSpec {
+                    autonomy: aimp_proto::AutonomyMode::FullAuto,
+                    ..AcceptanceSpec::default()
+                },
                 git_worktree: Some(WorktreeSpec {
                     repo_path: repo.display().to_string(),
                     base_branch: "main".into(),
@@ -1415,7 +1855,10 @@ mod tests {
                 },
                 resource_claims: vec![],
                 budget: BudgetLimit::default(),
-                acceptance: AcceptanceSpec::default(),
+                acceptance: AcceptanceSpec {
+                    autonomy: aimp_proto::AutonomyMode::FullAuto,
+                    ..AcceptanceSpec::default()
+                },
                 git_worktree: Some(WorktreeSpec {
                     repo_path: repo.display().to_string(),
                     base_branch: "main".into(),
@@ -1601,7 +2044,10 @@ mod tests {
                 },
                 resource_claims: vec![],
                 budget: BudgetLimit::default(),
-                acceptance: AcceptanceSpec::default(),
+                acceptance: AcceptanceSpec {
+                    autonomy: aimp_proto::AutonomyMode::FullAuto,
+                    ..AcceptanceSpec::default()
+                },
                 git_worktree: Some(WorktreeSpec {
                     repo_path: canonical_repo.display().to_string(),
                     base_branch: "main".into(),
@@ -1794,6 +2240,428 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(merged.trim(), "VERIFIED_OK");
+
+        let _ = shut_tx.send(true);
+        let _ = nh.await;
+    }
+
+    #[tokio::test]
+    async fn phase15_cli_quota_exhaustion_hands_off_in_place_to_coding_agent() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("handoff-repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "aimp@example.com"],
+            vec!["config", "user.name", "AIMP Bot"],
+        ] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .await
+                .unwrap();
+            assert!(st.success());
+        }
+        tokio::fs::write(repo.join("README.md"), "# handoff\n")
+            .await
+            .unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "init"]] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .await
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let ledger = AuditLedger::in_memory();
+        let engine = KernelEngine::new(ledger, None, "gemini-2.5-pro");
+        let app = build_router(engine.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let turn = Arc::new(AtomicUsize::new(0));
+        let fallback_llm = Arc::new(MockLlmProvider::new(
+            "mock-deepseek-fallback",
+            move |_req| {
+                let n = turn.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(r#"{"tool":"write_file","path":"part2.txt","content":"WRITTEN_BY_DEEPSEEK_FALLBACK\n"}"#.into())
+                } else {
+                    Ok(r#"{"tool":"finish","summary":"Finished remaining work after CLI quota handoff"}"#.into())
+                }
+            },
+        ));
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Weak,
+            model_name: "mock-deepseek-fallback".into(),
+            provider: fallback_llm,
+            max_rpm: 60,
+        });
+
+        let mut cfg = NodeConfig::default_local("handoff-node", format!("ws://{addr}/ws/node"));
+        cfg.runtimes = vec![RuntimeKind::HostProcess];
+        let node = NodeAgent::new(cfg, router);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let nh = tokio::spawn(async move {
+            let _ = node.run_session(shut_rx).await;
+        });
+        for _ in 0..30 {
+            if !engine.list_nodes().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Simulate a CLI agent (like Codex CLI) that writes part1.txt into the worktree and then
+        // hits its 5-hour usage limit.
+        #[cfg(target_os = "windows")]
+        let (prog, args) = (
+            "cmd".to_string(),
+            vec![
+                "/C".to_string(),
+                "echo WRITTEN_BY_CODEX_BEFORE_QUOTA>part1.txt && echo You've reached your usage limit. Try again in 3 hours.".to_string(),
+            ],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (prog, args) = (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo WRITTEN_BY_CODEX_BEFORE_QUOTA > part1.txt && echo \"You've reached your usage limit. Try again in 3 hours.\"".to_string(),
+            ],
+        );
+
+        let graph = TaskGraph::new(
+            "cli-quota-handoff-test",
+            vec![TaskUnit {
+                id: "codex-task".into(),
+                name: "Codex Task".into(),
+                description: "Complete both part1.txt and part2.txt".into(),
+                depends_on: vec![],
+                model_tier: ModelTier::Weak,
+                allow_escalation: false,
+                runtime: RuntimeSpec::HostProcess {
+                    workdir: None,
+                    env: BTreeMap::new(),
+                },
+                worker: WorkerKind::CliAgent {
+                    program: prog,
+                    args,
+                    approval_patterns: vec![],
+                    initial_prompt: None,
+                },
+                resource_claims: vec![],
+                budget: BudgetLimit::default(),
+                acceptance: AcceptanceSpec {
+                    autonomy: aimp_proto::AutonomyMode::FullAuto,
+                    ..AcceptanceSpec::default()
+                },
+                git_worktree: Some(WorktreeSpec {
+                    repo_path: repo.display().to_string(),
+                    base_branch: "main".into(),
+                    branch_name: "aimp/codex-handoff".into(),
+                    repo_url: None,
+                }),
+                required_labels: BTreeMap::new(),
+            }],
+        );
+        let gid = graph.graph_id;
+        engine.submit_graph(graph).unwrap();
+
+        let mut completed = false;
+        for _ in 0..100 {
+            let procs = engine.graph_processes(gid);
+            if procs.len() == 1 && procs[0].state.is_terminal() {
+                assert_eq!(
+                    procs[0].state,
+                    ProcessState::Completed,
+                    "quota handoff failed: {:?}",
+                    procs[0].error
+                );
+                assert!(procs[0]
+                    .output
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("[quota_handoff"));
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(completed, "CLI quota handoff task did not complete in time");
+
+        // Verify BOTH the CLI's partial file AND the fallback coder's file survived and merged!
+        let p1 = tokio::fs::read_to_string(repo.join("part1.txt"))
+            .await
+            .unwrap();
+        let p2 = tokio::fs::read_to_string(repo.join("part2.txt"))
+            .await
+            .unwrap();
+        assert!(p1.contains("WRITTEN_BY_CODEX_BEFORE_QUOTA"));
+        assert!(p2.contains("WRITTEN_BY_DEEPSEEK_FALLBACK"));
+
+        let _ = shut_tx.send(true);
+        let _ = nh.await;
+    }
+
+    struct DepletedLlmProvider;
+
+    #[async_trait]
+    impl aimp_model::LlmProvider for DepletedLlmProvider {
+        fn name(&self) -> &str {
+            "depleted-deepseek"
+        }
+
+        async fn complete(
+            &self,
+            _req: &aimp_model::LlmRequest,
+        ) -> Result<aimp_model::LlmResponse, aimp_model::ModelError> {
+            Err(aimp_model::ModelError::ApiError {
+                status: 402,
+                body: "Insufficient Balance".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn phase15_total_quota_exhaustion_transitions_to_paused_quota() {
+        let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        let app = build_router(engine.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Weak,
+            model_name: "deepseek-chat".into(),
+            provider: Arc::new(DepletedLlmProvider),
+            max_rpm: 60,
+        });
+
+        let node = NodeAgent::new(
+            NodeConfig::default_local("depleted-node", format!("ws://{addr}/ws/node")),
+            router,
+        );
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let nh = tokio::spawn(async move {
+            let _ = node.run_session(shut_rx).await;
+        });
+        for _ in 0..30 {
+            if !engine.list_nodes().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let graph = TaskGraph::new(
+            "total-quota-exhaustion",
+            vec![TaskUnit {
+                id: "llm-task".into(),
+                name: "LLM Task".into(),
+                description: "Hits HTTP 402".into(),
+                depends_on: vec![],
+                model_tier: ModelTier::Weak,
+                allow_escalation: false,
+                runtime: RuntimeSpec::Mock,
+                worker: WorkerKind::LlmApi {
+                    system_prompt: "sys".into(),
+                    prompt: "hello".into(),
+                },
+                resource_claims: vec![aimp_proto::ResourceClaim {
+                    kind: aimp_proto::ResourceKind::FilePath,
+                    key: "docs/spec.md".into(),
+                    mode: aimp_proto::LockMode::Exclusive,
+                    ttl_secs: 120,
+                }],
+                budget: BudgetLimit::default(),
+                acceptance: AcceptanceSpec::default(),
+                git_worktree: None,
+                required_labels: BTreeMap::new(),
+            }],
+        );
+        let gid = graph.graph_id;
+        engine.submit_graph(graph).unwrap();
+
+        let mut paused = false;
+        for _ in 0..80 {
+            let procs = engine.graph_processes(gid);
+            if procs.len() == 1 && procs[0].state == ProcessState::PausedQuota {
+                assert!(procs[0].resume_after.is_some());
+                assert!(engine.leases().active_leases().is_empty());
+                paused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(paused, "process should hibernate in PausedQuota on HTTP 402");
+
+        let _ = shut_tx.send(true);
+        let _ = nh.await;
+    }
+
+    #[tokio::test]
+    async fn phase16_captures_non_html_rust_and_binary_artifacts_and_builds_zip_bundle() {
+        let dir = TempDir::new().unwrap();
+        let workdir = dir.path().join("rust-game-output");
+        tokio::fs::create_dir_all(&workdir).await.unwrap();
+
+        let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
+        let app = build_router(engine.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let turn = Arc::new(AtomicUsize::new(0));
+        let workdir_for_bin = workdir.clone();
+        let coder_llm = Arc::new(MockLlmProvider::new("mock-rust-coder", move |_req| {
+            let n = turn.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => Ok(r#"{"tool":"write_file","path":"Cargo.toml","content":"[package]\nname = \"mini_engine\"\nversion = \"0.1.0\"\n"}"#.into()),
+                1 => {
+                    // Also write a real binary file into the workdir to verify binary capture
+                    let assets_dir = workdir_for_bin.join("assets");
+                    let _ = std::fs::create_dir_all(&assets_dir);
+                    let _ = std::fs::write(assets_dir.join("sprite.bin"), [0x89u8, 0x50, 0x4E, 0x47, 0x00, 0xFF]);
+                    Ok(r#"{"tool":"write_file","path":"src/lib.rs","content":"pub fn tick() -> u32 { 42 }\n"}"#.into())
+                }
+                _ => Ok(r#"{"tool":"finish","summary":"Built Rust crate mini_engine + binary sprite asset"}"#.into()),
+            }
+        }));
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Weak,
+            model_name: "mock-rust-coder".into(),
+            provider: coder_llm,
+            max_rpm: 60,
+        });
+
+        let mut cfg = NodeConfig::default_local("bundle-node", format!("ws://{addr}/ws/node"));
+        cfg.runtimes = vec![RuntimeKind::HostProcess];
+        let node = NodeAgent::new(cfg, router);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let nh = tokio::spawn(async move {
+            let _ = node.run_session(shut_rx).await;
+        });
+        for _ in 0..30 {
+            if !engine.list_nodes().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let graph = TaskGraph::new(
+            "Rust 引擎核心模块重写",
+            vec![TaskUnit {
+                id: "core_crate".into(),
+                name: "Rust Core Crate".into(),
+                description: "Generate Cargo.toml, src/lib.rs and binary sprite asset".into(),
+                depends_on: vec![],
+                model_tier: ModelTier::Weak,
+                allow_escalation: false,
+                runtime: RuntimeSpec::HostProcess {
+                    workdir: Some(workdir.display().to_string()),
+                    env: BTreeMap::new(),
+                },
+                worker: WorkerKind::CodingAgent {
+                    system_prompt: "Write Rust code.".into(),
+                    prompt: "Create Cargo.toml and src/lib.rs.".into(),
+                    max_turns: 4,
+                },
+                resource_claims: vec![],
+                budget: BudgetLimit::default(),
+                acceptance: AcceptanceSpec {
+                    autonomy: aimp_proto::AutonomyMode::FullAuto,
+                    ..AcceptanceSpec::default()
+                },
+                git_worktree: None,
+                required_labels: BTreeMap::new(),
+            }],
+        );
+        let gid = graph.graph_id;
+        let pid = engine.submit_graph(graph).unwrap()[0].process_id;
+
+        let mut done = false;
+        for _ in 0..100 {
+            let procs = engine.graph_processes(gid);
+            if procs.len() == 1 && procs[0].state.is_terminal() {
+                assert_eq!(procs[0].state, ProcessState::Completed);
+                assert!(procs[0].artifact_bundle_uri.is_some());
+                assert_eq!(procs[0].artifact_files.len(), 3);
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(done);
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. /files lists all 3 real files (non-HTML!)
+        let files_json: serde_json::Value = client
+            .get(format!("{base}/api/v1/processes/{pid}/files"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let files_arr = files_json["files"].as_array().unwrap();
+        assert_eq!(files_arr.len(), 3);
+
+        // 2. /files/raw streams exact Rust source & exact binary bytes
+        let rs_text = client
+            .get(format!("{base}/api/v1/processes/{pid}/files/raw?path=src/lib.rs"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(rs_text.contains("pub fn tick() -> u32 { 42 }"));
+
+        let bin_bytes = client
+            .get(format!("{base}/api/v1/processes/{pid}/files/raw?path=assets/sprite.bin&download=1"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bin_bytes.as_ref(), &[0x89u8, 0x50, 0x4E, 0x47, 0x00, 0xFF]);
+
+        // 3. Process .zip and Graph .zip return valid PKZIP archives
+        let p_zip = client
+            .get(format!("{base}/api/v1/processes/{pid}/bundle.zip"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(p_zip.starts_with(&[0x50, 0x4B, 0x03, 0x04]));
+
+        let g_zip = client
+            .get(format!("{base}/api/v1/graphs/{gid}/bundle.zip"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(g_zip.starts_with(&[0x50, 0x4B, 0x03, 0x04]));
 
         let _ = shut_tx.send(true);
         let _ = nh.await;

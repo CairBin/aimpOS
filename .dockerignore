@@ -2,6 +2,8 @@
 target
 deliverables
 plugins/aimp/bin
+web/node_modules
+web/dist
 aimp.toml
 .env
 .env.*
@@ -10,6 +12,7 @@ aimp.toml
 *.db-shm
 *.jsonl
 aimp-schedules.json
+aimp.overrides.json
 *.prev
 *.prev2
 *.old
