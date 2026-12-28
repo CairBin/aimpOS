@@ -96,7 +96,11 @@ impl ApprovalHandler for RemoteApprovalBridge {
     async fn evaluate(&self, request: SupervisionRequest) -> SupervisionVerdict {
         let req_id = request.request_id;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(req_id, reply_tx);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.retain(|_, reply| !reply.is_closed());
+            pending.insert(req_id, reply_tx);
+        }
         if self
             .tx
             .send(NodeToKernel::SupervisionAsk { request })
@@ -230,6 +234,7 @@ impl NodeAgent {
         });
 
         let active_short_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let mut cancellations: HashMap<ProcessId, oneshot::Sender<()>> = HashMap::new();
         let hb_tx = out_tx.clone();
         let hb_node_id = self.config.node_id.clone();
         let hb_interval = self.config.heartbeat_interval;
@@ -316,6 +321,11 @@ impl NodeAgent {
                             resume_checkpoint,
                             upstream_outputs,
                         }) => {
+                            cancellations.retain(|_, tx| !tx.is_closed());
+                            let (cancel, cancelled) = oneshot::channel();
+                            if let Some(previous) = cancellations.insert(process_id, cancel) {
+                                let _ = previous.send(());
+                            }
                             let rt = self.runtimes.get(&task.runtime.kind()).cloned();
                             let router = self.router.clone();
                             let tx = out_tx.clone();
@@ -338,12 +348,15 @@ impl NodeAgent {
                                     tx,
                                     sup,
                                     delay,
+                                    cancelled,
                                 ).await;
                                 active_tracker.lock().unwrap().remove(&short_id);
                             });
                         }
-                        Ok(KernelToNode::KillProcess { process_id, reason }) => {
-                            warn!(%process_id, %reason, "received kill signal from kernel");
+                        Ok(KernelToNode::KillProcess { process_id, .. }) => {
+                            if let Some(cancel) = cancellations.remove(&process_id) {
+                                let _ = cancel.send(());
+                            }
                         }
                         Ok(KernelToNode::UpdateModelTier {
                             tier,
@@ -398,6 +411,8 @@ impl NodeAgent {
             }
         }
 
+        // Dropping the senders cancels work before this session's PIDs are reassigned.
+        drop(cancellations);
         reaper_task.abort();
         hb_task.abort();
         writer.abort();
@@ -472,17 +487,24 @@ fn should_skip_artifact_dir(name: &str) -> bool {
 }
 
 fn should_skip_artifact_file(name: &str) -> bool {
-    matches!(
-        name,
-        "aimp-state.db"
-            | "aimp-state.db-wal"
-            | "aimp-state.db-shm"
-            | "aimp-audit.jsonl"
-            | "aimp.toml"
-            | "aimp.overrides.json"
-            | ".DS_Store"
-            | "Thumbs.db"
-    )
+    let name = name.to_ascii_lowercase();
+    name == ".env"
+        || name.starts_with(".env.")
+        || matches!(
+            name.as_str(),
+            "aimp-state.db"
+                | "aimp-state.db-wal"
+                | "aimp-state.db-shm"
+                | "aimp-audit.jsonl"
+                | "aimp.toml"
+                | "aimp.overrides.json"
+                | "aimp-worker.toml"
+                | "aimp-schedules.json"
+                | ".npmrc"
+                | ".pypirc"
+                | ".ds_store"
+                | "thumbs.db"
+        )
 }
 
 fn walk_workspace_stamps(
@@ -498,13 +520,14 @@ fn walk_workspace_stamps(
         return;
     };
     for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
+        if kind.is_dir() {
             if !should_skip_artifact_dir(&name) {
                 walk_workspace_stamps(root, &path, depth + 1, out);
             }
-        } else if path.is_file() && !should_skip_artifact_file(&name) {
+        } else if kind.is_file() && !should_skip_artifact_file(&name) {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(rel) = path.strip_prefix(root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -527,6 +550,9 @@ fn collect_changed_artifact_files(
     root: &Path,
     before: &BTreeMap<String, WorkspaceFileStamp>,
 ) -> Vec<ArtifactFilePayload> {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return Vec::new();
+    };
     let after = snapshot_workspace_files(root);
     let mut payloads = Vec::new();
     let mut total_bytes = 0usize;
@@ -547,9 +573,20 @@ fn collect_changed_artifact_files(
             continue;
         }
         let full_path = root.join(&rel_path);
+        if !full_path
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&canonical_root))
+        {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&full_path) else {
             continue;
         };
+        if bytes.len() > MAX_SINGLE_ARTIFACT_BYTES
+            || total_bytes + bytes.len() > MAX_TOTAL_ARTIFACT_BYTES
+        {
+            continue;
+        }
         total_bytes += bytes.len();
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
@@ -595,6 +632,7 @@ async fn execute_dispatched_task(
     tx: mpsc::UnboundedSender<NodeToKernel>,
     supervisor: Arc<dyn ApprovalHandler>,
     simulated_step_delay: Duration,
+    cancelled: oneshot::Receiver<()>,
 ) {
     let Some(rt) = runtime else {
         let _ = tx.send(NodeToKernel::ProcessUpdate {
@@ -622,7 +660,7 @@ async fn execute_dispatched_task(
         if let Some(repo_url) = wt_spec.repo_url.as_deref().filter(|u| !u.trim().is_empty()) {
             let clone_dir = std::env::temp_dir()
                 .join("aimp-clones")
-                .join(format!("{}-{short_id}", task.id));
+                .join(format!("task-{}", process_id.simple()));
             let cache_dir = std::env::temp_dir().join("aimp-git-cache");
             match wt_mgr
                 .clone_for_task_cached(
@@ -675,7 +713,7 @@ async fn execute_dispatched_task(
                 });
                 return;
             }
-            let wt_dir = wt_parent.join(format!("{}-{short_id}", task.id));
+            let wt_dir = wt_parent.join(format!("task-{}", process_id.simple()));
             match wt_mgr
                 .create_worktree(
                     &wt_spec.repo_path,
@@ -707,7 +745,7 @@ async fn execute_dispatched_task(
         }
     }
 
-    let proc_name = format!("aimp-{}", task.id);
+    let proc_name = format!("aimp-task-{}", process_id.simple());
     let handle = match rt.spawn_process(&proc_name, &task.runtime).await {
         Ok(h) => h,
         Err(err) => {
@@ -761,6 +799,112 @@ async fn execute_dispatched_task(
         line: format!("started task '{}' inside {}", task.id, handle.id),
     });
 
+    let run = run_worker(
+        process_id,
+        graph_id,
+        task,
+        upstream_outputs,
+        rt.clone(),
+        handle.clone(),
+        router,
+        tx.clone(),
+        supervisor,
+        simulated_step_delay,
+        active_worktree.as_ref(),
+        is_remote_clone,
+        next_step,
+    );
+    // Drop the execution future on cancellation but still run normal runtime/worktree cleanup.
+    let completed = tokio::select! {
+        biased;
+        _ = cancelled => None,
+        result = run => Some(result),
+    };
+
+    let _ = rt.stop_process(&handle).await;
+    let _ = rt.remove_process(&handle).await;
+    if let Some(wt) = &active_worktree {
+        if is_remote_clone {
+            let _ = wt_mgr.remove_clone(wt).await;
+        } else {
+            let _ = wt_mgr.remove_worktree(wt).await;
+        }
+    }
+
+    let Some((final_result, returned_patch, captured_artifact_files)) = completed else {
+        return;
+    };
+    match final_result {
+        TaskExecOutcome::Ok(output) => {
+            let _ = tx.send(NodeToKernel::ProcessUpdate {
+                process_id,
+                state: ProcessState::Completed,
+                container_id: Some(handle.id),
+                checkpoint: None,
+                output: Some(format!("[{node_name}] {output}")),
+                error: None,
+                patch: returned_patch,
+                resume_after: None,
+                artifact_files: captured_artifact_files,
+            });
+        }
+        TaskExecOutcome::QuotaPaused {
+            reason,
+            retry_after_secs,
+        } => {
+            let resume_at = Utc::now() + chrono::Duration::seconds(retry_after_secs as i64);
+            let _ = tx.send(NodeToKernel::ProcessLog {
+                process_id,
+                stream: "quota".into(),
+                line: format!(
+                    "[paused_quota] all models exhausted ({reason}); container recycled, scheduled auto-resume after {retry_after_secs}s"
+                ),
+            });
+            let _ = tx.send(NodeToKernel::ProcessUpdate {
+                process_id,
+                state: ProcessState::PausedQuota,
+                container_id: Some(handle.id),
+                checkpoint: None,
+                output: None,
+                error: Some(reason),
+                patch: None,
+                resume_after: Some(resume_at),
+                artifact_files: Vec::new(),
+            });
+        }
+        TaskExecOutcome::Err(err) => {
+            let _ = tx.send(NodeToKernel::ProcessUpdate {
+                process_id,
+                state: ProcessState::Failed,
+                container_id: Some(handle.id),
+                checkpoint: None,
+                output: None,
+                error: Some(err),
+                patch: None,
+                resume_after: None,
+                artifact_files: Vec::new(),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker(
+    process_id: ProcessId,
+    graph_id: Uuid,
+    task: TaskUnit,
+    upstream_outputs: BTreeMap<String, String>,
+    rt: Arc<dyn ContainerRuntime>,
+    handle: ContainerHandle,
+    router: ModelRouter,
+    tx: mpsc::UnboundedSender<NodeToKernel>,
+    supervisor: Arc<dyn ApprovalHandler>,
+    simulated_step_delay: Duration,
+    active_worktree: Option<&aimp_workspace::WorktreeHandle>,
+    is_remote_clone: bool,
+    next_step: u32,
+) -> (TaskExecOutcome, Option<String>, Vec<ArtifactFilePayload>) {
+    let wt_mgr = GitWorktreeManager;
     if !simulated_step_delay.is_zero() {
         tokio::time::sleep(simulated_step_delay).await;
     }
@@ -1248,7 +1392,7 @@ async fn execute_dispatched_task(
         };
 
         // Supervisor-gated Merge (or remote Patch transmission) with automatic rework!
-        match (exec_result, &active_worktree) {
+        match (exec_result, active_worktree) {
             (Ok(worker_out), Some(wt)) => {
                 match wt_mgr
                     .commit_all(wt, &format!("aimp({}): automated task changes", task.id))
@@ -1387,69 +1531,7 @@ async fn execute_dispatched_task(
             Vec::new()
         };
 
-    if let Some(wt) = &active_worktree {
-        if is_remote_clone {
-            let _ = wt_mgr.remove_clone(wt).await;
-        } else {
-            let _ = wt_mgr.remove_worktree(wt).await;
-        }
-    }
-
-    let _ = rt.stop_process(&handle).await;
-    let _ = rt.remove_process(&handle).await;
-
-    match final_result {
-        TaskExecOutcome::Ok(output) => {
-            let _ = tx.send(NodeToKernel::ProcessUpdate {
-                process_id,
-                state: ProcessState::Completed,
-                container_id: Some(handle.id),
-                checkpoint: None,
-                output: Some(format!("[{node_name}] {output}")),
-                error: None,
-                patch: returned_patch,
-                resume_after: None,
-                artifact_files: captured_artifact_files,
-            });
-        }
-        TaskExecOutcome::QuotaPaused {
-            reason,
-            retry_after_secs,
-        } => {
-            let resume_at = Utc::now() + chrono::Duration::seconds(retry_after_secs as i64);
-            let _ = tx.send(NodeToKernel::ProcessLog {
-                process_id,
-                stream: "quota".into(),
-                line: format!(
-                    "[paused_quota] all models exhausted ({reason}); container recycled, scheduled auto-resume after {retry_after_secs}s"
-                ),
-            });
-            let _ = tx.send(NodeToKernel::ProcessUpdate {
-                process_id,
-                state: ProcessState::PausedQuota,
-                container_id: Some(handle.id),
-                checkpoint: None,
-                output: None,
-                error: Some(reason),
-                patch: None,
-                resume_after: Some(resume_at),
-                artifact_files: Vec::new(),
-            });
-        }
-        TaskExecOutcome::Err(err) => {
-            let _ = tx.send(NodeToKernel::ProcessUpdate {
-                process_id,
-                state: ProcessState::Failed,
-                container_id: Some(handle.id),
-                checkpoint: None,
-                output: None,
-                error: Some(err),
-                patch: None,
-                resume_after: None,
-                artifact_files: Vec::new(),
-            });
-        }
-    }
+    (final_result, returned_patch, captured_artifact_files)
 }
 
 #[cfg(test)]
@@ -1465,6 +1547,92 @@ mod tests {
     use tempfile::TempDir;
     use tokio::net::TcpListener;
     use tokio::process::Command;
+
+    #[test]
+    fn artifact_capture_skips_local_secrets_and_links() {
+        let tmp = TempDir::new().unwrap();
+        for name in [
+            ".env",
+            ".env.local",
+            "AIMP.toml",
+            "aimp-worker.toml",
+            "report.md",
+        ] {
+            std::fs::write(tmp.path().join(name), "test").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path().join(".env"), tmp.path().join("alias")).unwrap();
+        let files = collect_changed_artifact_files(tmp.path(), &BTreeMap::new());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "report.md");
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_work_and_releases_the_mock_runtime() {
+        let draft = aimp_kernel::SwarmCompileRequest {
+            title: "cancellation".into(),
+            autonomy: Default::default(),
+            tasks: vec![aimp_kernel::SwarmTaskDraft {
+                id: "test".into(),
+                description: "test".into(),
+                runtime_kind: RuntimeKind::Mock,
+                command: Some("echo ok".into()),
+                ..Default::default()
+            }],
+        };
+        let graph = aimp_kernel::compile_swarm_request(draft).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (cancel, cancelled) = oneshot::channel();
+        let bridge = Arc::new(RemoteApprovalBridge::new(tx.clone()));
+        let runtime = Arc::new(MockRuntime::default());
+        let task = tokio::spawn(execute_dispatched_task(
+            "test",
+            Uuid::new_v4(),
+            graph.graph_id,
+            graph.units[0].clone(),
+            None,
+            BTreeMap::new(),
+            Some(runtime.clone()),
+            ModelRouter::new(),
+            tx,
+            bridge,
+            Duration::from_secs(60),
+            cancelled,
+        ));
+        let Some(NodeToKernel::ProcessUpdate {
+            container_id: Some(id),
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected a running process");
+        };
+        let container = ContainerHandle {
+            id: id.clone(),
+            kind: RuntimeKind::Mock,
+            workdir: None,
+        };
+        runtime
+            .exec_thread(
+                &container,
+                &ExecSpec {
+                    command: "sentinel".into(),
+                    workdir: None,
+                    env: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.executed_commands(&id), ["sentinel"]);
+        cancel.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(runtime.executed_commands(&id).is_empty());
+        while let Some(event) = rx.recv().await {
+            assert!(!matches!(event, NodeToKernel::ProcessUpdate { .. }));
+        }
+    }
 
     #[tokio::test]
     async fn cluster_relay_migrates_task_when_primary_node_disconnects() {

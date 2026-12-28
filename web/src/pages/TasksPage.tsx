@@ -17,7 +17,7 @@ const DEFAULT_SWARM_JSON = JSON.stringify(
         description: '生成最小可运行的 Rust crate 结构与单元测试',
         model_tier: 'weak',
         runtime_kind: 'host_process',
-        command: 'echo ready',
+        prompt: '请输出 Rust crate 结构、源代码与单元测试。',
       },
     ],
   },
@@ -35,7 +35,7 @@ function overallState(g: GraphSummary): string {
 }
 
 export const TasksPage: React.FC = () => {
-  const { graphs, hideDemoGraphs, setHideDemoGraphs, setSelectedGraphId, canWrite, refreshAll } = useAimp();
+  const { auth, graphs, hideDemoGraphs, setHideDemoGraphs, setSelectedGraphId, canWrite, refreshAll } = useAimp();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
@@ -62,7 +62,7 @@ export const TasksPage: React.FC = () => {
     if (stateFilter === 'paused' && st !== 'paused_quota') return false;
     if (query.trim()) {
       const q = query.trim().toLowerCase();
-      if (!`${g.title} ${g.graph_id}`.toLowerCase().includes(q)) return false;
+      if (!`${g.title} ${g.graph_id} ${g.owner_id || 'system'}`.toLowerCase().includes(q)) return false;
     }
     return true;
   });
@@ -146,7 +146,7 @@ export const TasksPage: React.FC = () => {
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索任务图标题或 ID..."
+              placeholder="搜索标题、ID 或账号..."
               className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
             />
           </div>
@@ -282,9 +282,10 @@ export const TasksPage: React.FC = () => {
                       本地产出目录（可选，多文件写盘）
                     </label>
                     <input
+                      disabled={!auth?.can_execute}
                       value={workspaceDir}
                       onChange={(e) => setWorkspaceDir(e.target.value)}
-                      placeholder="如 E:/work/my-crate"
+                      placeholder={auth?.can_execute ? '如 E:/work/my-crate' : '当前账号只允许模型任务'}
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </div>
@@ -377,7 +378,7 @@ export const TasksPage: React.FC = () => {
                         {g.title}
                       </button>
                       <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
-                        #{g.graph_id.slice(0, 8)} · {g.autonomy}
+                        #{g.graph_id.slice(0, 8)} · {g.autonomy} · {g.owner_id || '系统 / 管理员'}
                       </div>
                     </td>
                     <td className="px-4 py-3">

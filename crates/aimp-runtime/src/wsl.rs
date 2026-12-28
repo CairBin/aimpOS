@@ -217,7 +217,7 @@ impl ContainerRuntime for WslRuntime {
                 cmd.env("WSLENV", wslenv);
             }
         }
-        let output = cmd.output().await?;
+        let output = cmd.kill_on_drop(true).output().await?;
         Ok(ExecOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: decode_wsl_output(&output.stdout),

@@ -21,13 +21,13 @@ flowchart LR
 
 | 文档 / 模板 | 说明 |
 | :--- | :--- |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | **多机与容器部署实战手册**：主控机局域网配置、RBAC 双角色 Token、Windows/Linux/WSL2/NAS Docker/云主机接入、Silo/OSS/Hybrid 与 Webhook |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | **多机与容器部署实战手册**：主控机局域网配置、RBAC 多角色 Token、Windows/Linux/WSL2/NAS Docker/云主机接入、Silo/OSS/Hybrid 与 Webhook |
 | [docs/AGENT_HARNESS.md](docs/AGENT_HARNESS.md) | **协同实战指南**：Swarm / 工作流 / 子代理结合方式、Gemini + Codex + DeepSeek Harness、额度撞墙交棒与休眠自复活、通用多文件与 `.zip` 产物获取 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | **系统架构说明书（v0.1.0）**：9-Crate 映射、控制面/数据面分离、截断续写、自动化测试门禁与 SEP-1865 MCP App 设计 |
 | [aimp.example.toml](aimp.example.toml) | 完整配置模板（模型分层、节点标签、RBAC Token、Silo/OSS/Hybrid 存储、Webhook 通知） |
 | [Dockerfile](Dockerfile) & [docker-compose.yml](docker-compose.yml) | 多阶段构建镜像与 NAS / Linux 一键多容器集群编排（支持 `--scale worker=4`） |
 | [scripts/install.ps1](scripts/install.ps1) & [scripts/install.sh](scripts/install.sh) | Windows / Linux / macOS / WSL2 一键 Release 编译安装与 Antigravity 插件同步脚本 |
-| [plugins/aimp/](plugins/aimp/) | Antigravity 原生插件包 v0.2.0（16 个 MCP 工具 + 3 页签交互式侧边栏 + 自动密码鉴权） |
+| [plugins/aimp/](plugins/aimp/) | Antigravity 原生插件包 v0.2.0（17 个 MCP 工具 + 3 页签交互式侧边栏 + 独立账号） |
 | [web/](web/) | React 18 + TypeScript + Vite + Tailwind CSS 现代多页面后台源码（构建输出单文件嵌入 `aimp.exe`） |
 
 ---
@@ -46,7 +46,7 @@ flowchart LR
   - 不限于 HTML/Markdown：Node 在容器/Worktree 清理前自动采集真实新增/修改文件（`.rs`、`.toml`、`.py`、`.json`、`.png`、`.exe`、`.wasm` 等）并回传内核；内核内置零依赖纯 Rust UTF-8 ZIP 归档器，将真实文件树与整包 `.zip` 存入 `local` / 局域网 NAS **Silo / MinIO / 阿里云 OSS** / **`hybrid` 双写存储**。
   - Web 工作台采用 **React + TypeScript + Vite + Tailwind CSS 左侧导航多页面后台**（8 个独立功能页：`团队指挥` / `任务中心` / `产物中心` / `模型管理` / `节点与压测` / `定时与通知` / `存储与体检` / `日志与审计`），其中 **模型管理中心** 支持 8 大主流厂商一键预设、主备容灾链管理、只写不回传明文的 API Key 热配置（可选持久写回 `aimp.toml`）与单模型实时对话测速。
 - **7×24 定时自治 + IM 通知 + Web 管理密码登录门禁 + 一键体检/压测**：
-  - 内置持久化周期调度器（`aimp-schedules.json`）与飞书/钉钉/企微/Discord/Telegram/通用 Webhook；支持 `admin_password` 全屏登录门禁（SHA-256 派生 `HttpOnly` Cookie）+ `readonly_token` 双角色 RBAC；内置 `aimp doctor` 环境体检与 `aimp bench` WSL2/Docker 真实隔离压测。
+  - 内置持久化周期调度器（`aimp-schedules.json`）与飞书/钉钉/企微/Discord/Telegram/通用 Webhook；支持独立 Supervisor 账号、管理员、全局只读观察者和节点凭据；内置 `aimp doctor` 环境体检与 `aimp bench` WSL2/Docker 真实隔离压测。
 
 ---
 
@@ -77,6 +77,10 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 
 ### 2. 启动主控机并接入多台机器 / 容器
 
+先按[部署文档第 5 节](docs/DEPLOYMENT.md#5-为每个外部-supervisor-分配独立账号)为每个上层指挥端分配账号。MCP 使用 `AIMP_SUPERVISOR_TOKEN`。计算节点使用 `AIMP_NODE_TOKEN`，Compose 默认读取独立的 `aimp-worker.toml`。
+
+外部 Supervisor 按账号轮流获得空闲执行槽位。可选的 [limits 配置](docs/DEPLOYMENT.md#按账号分配计算资源) 限制并发进程、月度 Token、月度估算费用和累计交付物容量。通过 Web 计算节点页或 `aimp_whoami` 查看当前用量和限制原因。
+
 ```bash
 # 1. 初始化并编辑配置（aimp.toml 已加入 .gitignore，绝不提交密钥）
 aimp config init --output aimp.toml
@@ -85,7 +89,7 @@ aimp config init --output aimp.toml
 aimp doctor --config aimp.toml
 aimp bench --runtime wsl --concurrency 4 --iterations 6 --memory-mb 256
 
-# 3. 启动内核控制面（多机接入时建议监听 0.0.0.0:7070 并开启 auth_token）
+# 3. 启动内核控制面（多机接入前必须配置身份验证）
 aimp kernel serve --config aimp.toml --bind 0.0.0.0:7070 --with-local-node
 
 # 4. 在另一台局域网机器 / WSL2 加入计算节点
@@ -96,7 +100,7 @@ aimp node join --config aimp.toml \
   --label role=worker --label env=lan
 
 # 5. 或在 NAS / Linux 服务器用 Docker Compose 一键拉起 4 个隔离容器节点
-KERNEL_WS_URL="ws://<主控机IP>:7070/ws/node" AIMP_AUTH_TOKEN="你的密码" \
+KERNEL_WS_URL="ws://<主控机IP>:7070/ws/node" \
   docker compose up -d --build --scale worker=4 worker
 ```
 

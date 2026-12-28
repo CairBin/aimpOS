@@ -677,7 +677,15 @@ impl CliPtyWorker {
             .slave
             .spawn_command(cmd)
             .map_err(|e| ModelError::Io(std::io::Error::other(e.to_string())))?;
-        let mut killer = child.clone_killer();
+        struct KillOnDrop(Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(killer) = self.0.as_mut() {
+                    let _ = killer.kill();
+                }
+            }
+        }
+        let mut killer = KillOnDrop(Some(child.clone_killer()));
         // Drop slave in parent so reader receives EOF when child exits.
         drop(pair.slave);
 
@@ -748,9 +756,12 @@ impl CliPtyWorker {
             .await;
 
         if result.is_err() {
-            let _ = killer.kill();
+            drop(killer);
+            let _ = child_waiter.await;
+        } else {
+            let _ = child_waiter.await;
+            killer.0 = None;
         }
-        let _ = child_waiter.await;
 
         result
     }
@@ -773,7 +784,7 @@ impl CliPtyWorker {
             cmd.current_dir(wd);
         }
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.kill_on_drop(true).spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
 

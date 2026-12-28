@@ -40,13 +40,12 @@ export const LoginGate: React.FC = () => {
               AIMP 控制台访问验证
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              All In My Power · 受管理密码保护
+              All In My Power · 账号登录
             </p>
           </div>
         </div>
         <p className="mb-5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-          当前集群已开启访问保护。请输入管理员密码（完整读写权限）或只读观察者口令，登录会话将通过
-          HttpOnly Cookie 安全维持。
+          使用 Supervisor 口令管理自己的任务。管理员和只读观察者可查看整个集群。
         </p>
         <form id="loginForm" onSubmit={handleSubmit} className="space-y-3" autoComplete="off">
           <div>
@@ -61,7 +60,7 @@ export const LoginGate: React.FC = () => {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="请输入 admin_password 或只读口令"
+              placeholder="请输入账号对应的访问口令"
               autoFocus
               required
               className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-sm outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"

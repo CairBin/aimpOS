@@ -1,3 +1,4 @@
+use crate::planner::PlannerUsage;
 use aimp_model::{ChatMessage, LlmProvider, LlmRequest};
 use aimp_proto::{AutonomyMode, ModelTier};
 use chrono::{DateTime, Utc};
@@ -45,6 +46,10 @@ pub struct MilestoneStage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MilestoneProject {
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) allow_execution: bool,
     pub project_id: Uuid,
     pub title: String,
     pub goal: String,
@@ -166,12 +171,13 @@ pub async fn plan_milestone_roadmap(
     req: &MilestoneStartRequest,
     strong_provider: Option<Arc<dyn LlmProvider>>,
     planner_model: &str,
-) -> Result<(String, Vec<MilestoneStage>), String> {
+) -> Result<(String, Vec<MilestoneStage>, Option<PlannerUsage>), String> {
     if req.goal.trim().is_empty() {
         return Err("milestone goal must not be empty".into());
     }
     let count = req.milestones_count.unwrap_or(3).clamp(2, 5);
 
+    let mut usage = None;
     if let Some(provider) = strong_provider {
         let system = concat!(
             "You are `00 Master Program Director` of AIMP Multi-Agent OS.\n",
@@ -198,6 +204,7 @@ pub async fn plan_milestone_roadmap(
             max_tokens: Some(2048),
         };
         if let Ok(resp) = provider.complete(&llm_req).await {
+            usage = Some(PlannerUsage::from(&resp));
             if let Ok(parsed) = serde_json::from_str::<RawRoadmap>(extract_json_object(&resp.content)) {
                 if parsed.milestones.len() >= 2 {
                     let title = req
@@ -220,11 +227,12 @@ pub async fn plan_milestone_roadmap(
                             summary: None,
                         })
                         .collect();
-                    return Ok((title, stages));
+                    return Ok((title, stages, usage));
                 }
             }
         }
     }
 
-    Ok(fallback_roadmap(req, count))
+    let (title, stages) = fallback_roadmap(req, count);
+    Ok((title, stages, usage))
 }

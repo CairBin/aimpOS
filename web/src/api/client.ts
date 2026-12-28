@@ -4,20 +4,10 @@ export function setOnUnauthorized(cb: () => void) {
   onUnauthorizedCb = cb;
 }
 
-export function getStoredToken(): string {
-  return sessionStorage.getItem('aimp_token') || '';
-}
-
 export async function apiFetch(url: string, opts: RequestInit = {}): Promise<Response> {
-  const tok = getStoredToken();
-  const headers = new Headers(opts.headers || {});
-  if (tok && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${tok}`);
-  }
   const resp = await fetch(url, {
     credentials: 'same-origin',
     ...opts,
-    headers,
   });
   if (resp.status === 401) {
     onUnauthorizedCb?.();

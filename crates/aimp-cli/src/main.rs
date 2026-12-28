@@ -147,6 +147,9 @@ enum KernelAction {
 #[derive(Subcommand)]
 enum McpAction {
     Serve {
+        /// Select one [[kernel.supervisors]] entry from --config (only its token_env is used).
+        #[arg(long, requires = "config", conflicts_with = "auth_token")]
+        supervisor: Option<String>,
         #[arg(long, default_value = "http://127.0.0.1:7070")]
         kernel: String,
         #[arg(long)]
@@ -166,7 +169,7 @@ enum NodeAction {
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
-        runtime: Option<String>,
+        runtime: Vec<String>,
         /// Optional node affinity labels in `key=value` format (repeatable, e.g. `--label role=gpu --label env=wsl`)
         #[arg(long = "label")]
         labels: Vec<String>,
@@ -232,7 +235,23 @@ async fn main() -> Result<()> {
                 .or(auth_token)
                 .or_else(|| cfg.kernel.resolve_auth_token());
             let resolved_ro_token = readonly_token.or_else(|| cfg.kernel.resolve_readonly_token());
-            let auth_policy = AuthPolicy::new(resolved_token.clone(), resolved_ro_token.clone());
+            let auth_policy = AuthPolicy::new(resolved_token.clone(), resolved_ro_token)
+                .with_accounts(&cfg.kernel)
+                .map_err(anyhow::Error::msg)?;
+            let node_token = cfg
+                .kernel
+                .node_token_env
+                .as_deref()
+                .and_then(|key| std::env::var(key).ok())
+                .map(|value| value.trim().to_owned())
+                .or(resolved_token);
+            if !auth_policy.is_protected() {
+                let local = bind_addr
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|addr| addr.ip().is_loopback())
+                    || bind_addr.starts_with("localhost:");
+                anyhow::ensure!(local, "refusing an unauthenticated LAN listener; configure AIMP_ADMIN_PASSWORD or bind to loopback");
+            }
 
             let (sup_provider, cfg_sup_model) = cfg.build_supervisor_provider();
             let sup_model = supervisor_model.unwrap_or(cfg_sup_model);
@@ -259,17 +278,13 @@ async fn main() -> Result<()> {
             println!("Object Storage     : {storage_label}");
             println!("Audit Ledger       : {}", audit_path.display());
             println!(
-                "Auth Mode          : {}",
-                match (resolved_token.is_some(), resolved_ro_token.is_some()) {
-                    (true, true) => {
-                        "RBAC + Web Login Gate ENABLED (Admin Password/Token + Read-Only Observer)"
-                    }
-                    (true, false) => "Admin Password / Web Login Gate ENABLED",
-                    (false, true) => "Read-Only Observer Login Gate ENABLED",
-                    (false, false) => {
-                        "open (set admin_password / auth_token or AIMP_ADMIN_PASSWORD to lock Web Console)"
-                    }
-                }
+                "Auth Mode          : {} ({} supervisor accounts)",
+                if auth_protected {
+                    "RBAC"
+                } else {
+                    "open, loopback only"
+                },
+                cfg.kernel.supervisors.len()
             );
             println!(
                 "Config File        : {}{}",
@@ -302,7 +317,7 @@ async fn main() -> Result<()> {
                     cfg.node.name.clone(),
                     format!("ws://{actual_addr}/ws/node"),
                 );
-                node_cfg.auth_token = resolved_token;
+                node_cfg.auth_token = node_token;
                 if !cfg.node.runtimes.is_empty() {
                     node_cfg.runtimes = cfg.node.runtimes.clone();
                 }
@@ -325,42 +340,29 @@ async fn main() -> Result<()> {
                     kernel,
                     config,
                     auth_token,
+                    supervisor,
                 },
         } => {
-            let cfg_token = if let Some(ref p) = config {
-                AimpConfig::load_file(p)
-                    .ok()
-                    .and_then(|c| c.kernel.resolve_auth_token())
+            // A plugin must never silently acquire administrator rights from a parent directory.
+            let tok = if let Some(token) = auth_token {
+                Some(token)
+            } else if let Some(path) = config {
+                let accounts = AimpConfig::load_file(path)?.kernel.supervisors;
+                let account = match supervisor {
+                    Some(id) => accounts.iter().find(|a| a.id == id).context("unknown supervisor id")?,
+                    None if accounts.len() == 1 => &accounts[0],
+                    None => anyhow::bail!("select a supervisor using --supervisor <id> or set AIMP_SUPERVISOR_TOKEN without --config"),
+                };
+                Some(
+                    std::env::var(&account.token_env)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .context("missing supervisor environment credential")?,
+                )
             } else {
-                // Auto-discover `aimp.toml` in CWD or ancestors of the plugin binary
-                let mut candidates = vec![PathBuf::from("aimp.toml")];
-                if let Ok(exe) = std::env::current_exe() {
-                    for anc in exe.ancestors().skip(1).take(5) {
-                        candidates.push(anc.join("aimp.toml"));
-                    }
-                }
-                candidates.into_iter().find_map(|p| {
-                    if p.exists() {
-                        AimpConfig::load_file(&p)
-                            .ok()
-                            .and_then(|c| c.kernel.resolve_auth_token())
-                    } else {
-                        None
-                    }
-                })
+                std::env::var("AIMP_SUPERVISOR_TOKEN").ok()
             };
-            let tok = auth_token
-                .or_else(|| {
-                    std::env::var("AIMP_ADMIN_PASSWORD")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .or_else(|| {
-                    std::env::var("AIMP_AUTH_TOKEN")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .or(cfg_token);
+            let tok = tok.map(|v| v.trim().to_owned());
             let client = Arc::new(HttpKernelClient::with_token(kernel, tok));
             let server = McpServer::new(client);
             server.serve_stdio().await?;
@@ -380,6 +382,7 @@ async fn main() -> Result<()> {
             let ws_url = kernel.unwrap_or_else(|| cfg.node.kernel_ws_url.clone());
             let node_name = name.unwrap_or_else(|| cfg.node.name.clone());
             let resolved_token = auth_token
+                .or_else(|| std::env::var("AIMP_NODE_TOKEN").ok().filter(|v| !v.trim().is_empty()))
                 .or_else(|| cfg.node.resolve_auth_token())
                 .or_else(|| cfg.kernel.resolve_auth_token());
             let mut merged_labels = cfg.node.labels.clone();
@@ -392,9 +395,9 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let runtimes = if let Some(rt_str) = runtime {
+            let runtimes = if !runtime.is_empty() {
                 let mut rts = vec![RuntimeKind::Mock];
-                for item in rt_str.split(',') {
+                for item in runtime.iter().flat_map(|v| v.split(',')) {
                     match item.trim().to_lowercase().as_str() {
                         "docker" => rts.push(RuntimeKind::Docker),
                         "wsl" | "wslc" => rts.push(RuntimeKind::Wsl),
@@ -458,7 +461,10 @@ async fn main() -> Result<()> {
             let mut req = client
                 .post(format!("{}/api/v1/graphs", kernel.trim_end_matches('/')))
                 .json(&graph);
-            if let Some(tok) = auth_token.or_else(|| std::env::var("AIMP_AUTH_TOKEN").ok()) {
+            if let Some(tok) = auth_token
+                .or_else(|| std::env::var("AIMP_SUPERVISOR_TOKEN").ok())
+                .or_else(|| std::env::var("AIMP_AUTH_TOKEN").ok())
+            {
                 req = req.bearer_auth(tok);
             }
             let resp = req.send().await?;

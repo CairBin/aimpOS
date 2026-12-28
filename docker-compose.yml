@@ -4,8 +4,9 @@
 #   # Make sure ./aimp.toml exists first (cp aimp.example.toml aimp.toml && edit it)
 #   docker compose --profile kernel up -d --build kernel
 #
+# Prepare a separate ./aimp-worker.toml with [models] only on worker machines.
 # Scenario B: Run ONLY worker container nodes on a Linux Server pointing to your Raspberry Pi Kernel:
-#   KERNEL_WS_URL=ws://<PI_IP>:7070/ws/node AIMP_AUTH_TOKEN=your_admin_password \
+#   KERNEL_WS_URL=ws://<PI_IP>:7070/ws/node AIMP_NODE_TOKEN="$AIMP_NODE_TOKEN" \
 #     CARGO_BUILD_JOBS=8 docker compose up -d --build --scale worker=4 worker
 #
 # Scenario C: Run BOTH the Kernel + 2 Worker containers on one server:
@@ -27,12 +28,19 @@ services:
     volumes:
       # Writable bind mount so Web Console Model Management (`persist_to_toml`) writes back cleanly.
       # IMPORTANT: Create ./aimp.toml BEFORE `docker compose up`, or Docker will create a directory!
-      - ./aimp.toml:/data/aimp.toml
+      - type: bind
+        source: ./aimp.toml
+        target: /data/aimp.toml
+        bind:
+          create_host_path: false
       - aimp_data:/data
     environment:
       - RUST_LOG=info
       - AIMP_ADMIN_PASSWORD=${AIMP_ADMIN_PASSWORD:-}
       - AIMP_AUTH_TOKEN=${AIMP_AUTH_TOKEN:-}
+      - AIMP_NODE_TOKEN
+      - AIMP_SUP_GEMINI
+      - AIMP_SUP_CODEX
       - AIMP_READONLY_TOKEN=${AIMP_READONLY_TOKEN:-}
       - AIMP_OSS_ACCESS_KEY_ID=${AIMP_OSS_ACCESS_KEY_ID:-}
       - AIMP_OSS_ACCESS_KEY_SECRET=${AIMP_OSS_ACCESS_KEY_SECRET:-}
@@ -66,11 +74,15 @@ services:
     cpus: "2.0"
     mem_limit: "2g"
     volumes:
-      - ./aimp.toml:/data/aimp.toml:ro
+      - type: bind
+        source: ${AIMP_WORKER_CONFIG:-./aimp-worker.toml}
+        target: /data/aimp.toml
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       - RUST_LOG=info
-      - AIMP_ADMIN_PASSWORD=${AIMP_ADMIN_PASSWORD:-}
-      - AIMP_AUTH_TOKEN=${AIMP_AUTH_TOKEN:-}
+      - AIMP_NODE_TOKEN
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}

@@ -1,4 +1,7 @@
+use crate::auth::{session_cookie, Principal, SESSION_COOKIE_NAME, SESSION_SECONDS};
+pub use crate::auth::{AuthPolicy, AuthRole};
 use crate::bench::{run_runtime_benchmark, RuntimeBenchRequest};
+use crate::engine::KernelError;
 use crate::engine::{
     AssetDiffRequest, FollowUpRequest, KernelEngine, ModelTestChatRequest,
     ModelTierHotUpdateRequest, NotificationHotUpdateRequest, StorageHotUpdateRequest,
@@ -11,19 +14,18 @@ use crate::swarm::{compile_swarm_request, SwarmCompileRequest};
 use aimp_proto::{KernelToNode, NodeToKernel, SupervisionVerdict, TaskGraph};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
@@ -43,105 +45,6 @@ struct LoginRequest {
 struct ResumeAllRequest {
     #[serde(default)]
     reason: Option<String>,
-}
-
-const SESSION_COOKIE_NAME: &str = "aimp_session";
-
-fn derive_session_cookie(secret: &str, role_tag: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"aimp-web-session-v1:");
-    hasher.update(role_tag.as_bytes());
-    hasher.update(b":");
-    hasher.update(secret.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
-    for val in headers.get_all(COOKIE) {
-        if let Ok(raw) = val.to_str() {
-            for part in raw.split(';') {
-                if let Some((k, v)) = part.trim().split_once('=') {
-                    if k.trim() == SESSION_COOKIE_NAME {
-                        let trimmed = v.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn resolve_request_role(
-    policy: &AuthPolicy,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> Option<AuthRole> {
-    if !policy.is_protected() {
-        return Some(AuthRole::Admin);
-    }
-
-    let header_tok = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::to_string);
-
-    let query_tok = query.and_then(|q| {
-        q.split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| *k == "token")
-            .map(|(_, v)| v.to_string())
-    });
-
-    if let Some(tok) = header_tok.or(query_tok) {
-        if let Some(admin) = policy.admin_token.as_deref() {
-            if ct_eq(&tok, admin) {
-                return Some(AuthRole::Admin);
-            }
-        }
-        if let Some(ro) = policy.readonly_token.as_deref() {
-            if ct_eq(&tok, ro) {
-                return Some(AuthRole::ReadOnly);
-            }
-        }
-    }
-
-    if let Some(cookie_val) = extract_session_cookie(headers) {
-        if let Some(admin) = policy.admin_token.as_deref() {
-            if ct_eq(&cookie_val, &derive_session_cookie(admin, "admin")) {
-                return Some(AuthRole::Admin);
-            }
-        }
-        if let Some(ro) = policy.readonly_token.as_deref() {
-            if ct_eq(&cookie_val, &derive_session_cookie(ro, "readonly")) {
-                return Some(AuthRole::ReadOnly);
-            }
-        }
-    }
-
-    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,32 +84,6 @@ struct ProcessFileQuery {
     download: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthRole {
-    Admin,
-    ReadOnly,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct AuthPolicy {
-    pub admin_token: Option<String>,
-    pub readonly_token: Option<String>,
-}
-
-impl AuthPolicy {
-    pub fn new(admin_token: Option<String>, readonly_token: Option<String>) -> Self {
-        Self {
-            admin_token: admin_token.filter(|t| !t.trim().is_empty()),
-            readonly_token: readonly_token.filter(|t| !t.trim().is_empty()),
-        }
-    }
-
-    pub fn is_protected(&self) -> bool {
-        self.admin_token.is_some() || self.readonly_token.is_some()
-    }
-}
-
 pub fn build_router(engine: KernelEngine) -> Router {
     build_router_with_rbac(engine, AuthPolicy::default())
 }
@@ -216,18 +93,19 @@ pub fn build_router_with_auth(engine: KernelEngine, auth_token: Option<String>) 
     build_router_with_rbac(engine, AuthPolicy::new(auth_token, None))
 }
 
-/// Builds the Kernel router with Multi-Role RBAC (`admin_token` full access + `readonly_token` observer).
+/// Routes exposed to supervisors must use the scoped engine supplied by the auth middleware.
 pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Router {
+    if let Some(accounts) = &policy.accounts {
+        engine.set_accounts(accounts);
+    }
     let policy_arc = Arc::new(policy);
 
-    let protected = Router::new()
+    let tasks = Router::new()
         .route("/api/v1/auth/whoami", get(auth_whoami))
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/assets", get(list_assets))
         .route("/api/v1/assets/diff", post(diff_assets))
-        .route("/api/v1/bench/runtime", post(bench_runtime))
         .route("/api/v1/nodes", get(list_nodes))
-        .route("/api/v1/nodes/join-command", get(node_join_command))
         .route("/api/v1/leases", get(list_leases))
         .route("/api/v1/graphs", get(list_graphs).post(submit_graph))
         .route("/api/v1/graphs/:graph_id/processes", get(graph_processes))
@@ -245,7 +123,6 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
             "/api/v1/deliverables/:graph_id/:filename",
             get(download_deliverable),
         )
-        .route("/api/v1/gc/run", post(run_gc))
         .route("/api/v1/milestones", get(list_milestones))
         .route("/api/v1/milestones/start", post(start_milestone))
         .route("/api/v1/goals/plan-and-run", post(plan_and_run_goal))
@@ -269,6 +146,20 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
             "/api/v1/processes/:process_id/bundle.zip",
             get(download_process_bundle_zip),
         )
+        .route("/api/v1/approvals", get(list_approvals))
+        .route(
+            "/api/v1/approvals/:request_id/decide",
+            post(decide_approval),
+        )
+        .route("/api/v1/costs", get(cost_summary))
+        .route("/api/v1/logs", get(list_logs))
+        .route("/api/v1/audit", get(list_audit))
+        .route("/ws/logs", get(ws_logs_stream));
+
+    let cluster = Router::new()
+        .route("/api/v1/bench/runtime", post(bench_runtime))
+        .route("/api/v1/nodes/join-command", get(node_join_command))
+        .route("/api/v1/gc/run", post(run_gc))
         .route("/api/v1/storage/migrate-db", post(migrate_db_storage))
         .route("/api/v1/storage/test", post(test_storage))
         .route("/api/v1/balances", get(provider_balances))
@@ -281,7 +172,10 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
         .route("/api/v1/config/models/probe", post(probe_models))
         .route("/api/v1/config/models/test-chat", post(test_model_chat))
         .route("/api/v1/config/overrides", delete(clear_overrides))
-        .route("/api/v1/schedules", get(list_schedules).post(create_schedule))
+        .route(
+            "/api/v1/schedules",
+            get(list_schedules).post(create_schedule),
+        )
         .route("/api/v1/schedules/:id/toggle", post(toggle_schedule))
         .route("/api/v1/schedules/:id/run-now", post(run_schedule_now))
         .route("/api/v1/schedules/:id", delete(delete_schedule))
@@ -290,19 +184,16 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
             get(notification_config).post(hot_update_notifications),
         )
         .route("/api/v1/notifications/test", post(test_notification))
-        .route("/api/v1/approvals", get(list_approvals))
-        .route("/api/v1/approvals/:request_id/decide", post(decide_approval))
-        .route("/api/v1/costs", get(cost_summary))
-        .route("/api/v1/logs", get(list_logs))
-        .route("/api/v1/audit", get(list_audit))
         .route("/ws/node", get(ws_node_relay))
-        .route("/ws/logs", get(ws_logs_stream))
+        .route_layer(middleware::from_fn(require_cluster_role));
+
+    let protected = tasks
+        .merge(cluster)
         .route_layer(middleware::from_fn_with_state(
-            policy_arc.clone(),
+            (policy_arc.clone(), engine),
             require_rbac_auth,
         ))
-        .layer(Extension(policy_arc.clone()))
-        .with_state(engine);
+        .layer(Extension(policy_arc.clone()));
 
     let public_auth = Router::new()
         .route("/api/v1/auth/status", get(auth_status))
@@ -317,148 +208,148 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
         .merge(protected)
 }
 
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error":"forbidden for this account"})),
+    )
+        .into_response()
+}
+
+async fn require_cluster_role(
+    Extension(principal): Extension<Principal>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if principal.role == AuthRole::Supervisor {
+        return forbidden();
+    }
+    next.run(req).await
+}
+
 async fn require_rbac_auth(
-    State(policy): State<Arc<AuthPolicy>>,
+    State((policy, engine)): State<(Arc<AuthPolicy>, KernelEngine)>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(role) = resolve_request_role(&policy, req.headers(), req.uri().query()) else {
+    let Some(principal) = policy.resolve(req.headers()) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized: login required or invalid Bearer token" })),
         )
             .into_response();
     };
-
-    if role == AuthRole::ReadOnly {
-        let method = req.method();
-        let path = req.uri().path();
-        let read_allowed = path != "/ws/node"
-            && (*method == Method::GET
-                || (*method == Method::POST && path == "/api/v1/assets/diff"));
-        if !read_allowed {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "forbidden: read-only observer token cannot execute write operations or node relay"
-                })),
-            )
-                .into_response();
+    let path = req.uri().path();
+    let relay = path == "/ws/node";
+    let allowed = match principal.role {
+        AuthRole::Node => relay,
+        AuthRole::Admin => {
+            !relay
+                || !policy.is_protected()
+                || (!policy.has_role(AuthRole::Node) && req.headers().contains_key(AUTHORIZATION))
         }
+        AuthRole::ReadOnly => {
+            !relay
+                && (req.method() == Method::GET
+                    || (req.method() == Method::POST && path == "/api/v1/assets/diff"))
+        }
+        AuthRole::Supervisor => !relay,
+    };
+    if !allowed {
+        return forbidden();
     }
+    req.extensions_mut()
+        .insert(engine.scoped(principal.supervisor.clone()));
+    req.extensions_mut().insert(principal);
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        "cache-control",
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
 
-    req.extensions_mut().insert(role);
-    next.run(req).await
+fn auth_info(policy: &AuthPolicy, principal: Option<&Principal>) -> serde_json::Value {
+    json!({
+        "auth_mode": if policy.is_protected() { "rbac" } else { "open" },
+        "protected": policy.is_protected(),
+        "authenticated": principal.is_some(),
+        "role": principal.map(|p| p.role),
+        "user_id": principal.map(Principal::user_id),
+        "can_write": principal.is_some_and(Principal::can_write),
+        "can_execute": principal.is_some_and(Principal::can_execute),
+        "readonly_token_enabled": policy.has_role(AuthRole::ReadOnly)
+    })
 }
 
 async fn auth_status(
     Extension(policy): Extension<Arc<AuthPolicy>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let role = resolve_request_role(&policy, &headers, None);
-    Json(json!({
-        "protected": policy.is_protected(),
-        "authenticated": role.is_some(),
-        "role": role,
-        "can_write": role == Some(AuthRole::Admin),
-        "readonly_token_enabled": policy.readonly_token.is_some()
-    }))
+    Json(auth_info(&policy, policy.resolve(&headers).as_ref()))
 }
 
 async fn auth_login(
     Extension(policy): Extension<Arc<AuthPolicy>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
     if !policy.is_protected() {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "protected": false,
-                "role": AuthRole::Admin,
-                "can_write": true
-            })),
+        return Json(
+            json!({ "ok": true, "protected": false, "role": AuthRole::Admin, "can_write": true }),
         )
-            .into_response();
+        .into_response();
     }
-
-    let matched = if let Some(admin) = policy.admin_token.as_deref() {
-        if ct_eq(req.password.trim(), admin) {
-            Some((AuthRole::Admin, derive_session_cookie(admin, "admin")))
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-    .or_else(|| {
-        policy.readonly_token.as_deref().and_then(|ro| {
-            if ct_eq(req.password.trim(), ro) {
-                Some((AuthRole::ReadOnly, derive_session_cookie(ro, "readonly")))
-            } else {
-                None
-            }
-        })
-    });
-
-    let Some((role, cookie_val)) = matched else {
+    let Some(principal) = policy
+        .authenticate(req.password.trim())
+        .filter(|p| p.role != AuthRole::Node)
+    else {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "密码错误，请重新输入管理员密码或只读口令" })),
+            Json(json!({"error": "无效的登录口令"})),
         )
             .into_response();
     };
-
-    let cookie_header = format!(
-        "{SESSION_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
+    let mut data = auth_info(&policy, Some(&principal));
+    data["ok"] = json!(true);
+    policy.logout(&headers);
+    let key = policy.login(principal);
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={key}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}"
     );
-    let mut resp = (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "protected": true,
-            "role": role,
-            "can_write": role == AuthRole::Admin
-        })),
-    )
-        .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&cookie_header) {
-        resp.headers_mut().insert(SET_COOKIE, hv);
-    }
-    resp
+    ([(SET_COOKIE, cookie)], Json(data)).into_response()
 }
 
-async fn auth_logout() -> Response {
-    let cookie_header =
-        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
-    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&cookie_header) {
-        resp.headers_mut().insert(SET_COOKIE, hv);
-    }
-    resp
+async fn auth_logout(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    headers: HeaderMap,
+) -> Response {
+    policy.logout(&headers);
+    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    ([(SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
 }
 
 async fn auth_whoami(
-    Extension(role): Extension<AuthRole>,
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
     Extension(policy): Extension<Arc<AuthPolicy>>,
 ) -> impl IntoResponse {
-    Json(json!({
-        "auth_mode": if policy.is_protected() { "rbac" } else { "open" },
-        "role": role,
-        "can_write": role == AuthRole::Admin,
-        "readonly_token_enabled": policy.readonly_token.is_some()
-    }))
+    let mut info = auth_info(&policy, Some(&principal));
+    if principal.supervisor.is_some() {
+        info["quota"] = json!(engine.account_quotas().first());
+    }
+    Json(info)
 }
 
 async fn list_assets(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Query(q): Query<AssetsQuery>,
 ) -> impl IntoResponse {
     Json(engine.list_assets(q.q.as_deref(), q.has_html.unwrap_or(false), q.limit))
 }
 
 async fn diff_assets(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<AssetDiffRequest>,
 ) -> impl IntoResponse {
     match engine
@@ -492,24 +383,24 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok", "service": "aimp-kernel" }))
 }
 
-async fn overview(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn overview(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.overview())
 }
 
-async fn list_nodes(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn list_nodes(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.list_nodes())
 }
 
-async fn node_join_command(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn node_join_command(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.node_join_command())
 }
 
-async fn list_leases(State(engine): State<KernelEngine>) -> impl IntoResponse {
-    Json(engine.leases().active_leases())
+async fn list_leases(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
+    Json(engine.visible_leases())
 }
 
 async fn list_graphs(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Query(q): Query<GraphsQuery>,
 ) -> impl IntoResponse {
     let include_archived = q.include_archived.unwrap_or(false);
@@ -517,11 +408,16 @@ async fn list_graphs(
 }
 
 async fn archive_graph(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(graph_id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.archive_graph(graph_id) {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(KernelError::Store(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"failed to persist graph archive"})),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -530,12 +426,12 @@ async fn archive_graph(
     }
 }
 
-async fn run_gc(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn run_gc(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.run_gc())
 }
 
 async fn list_deliverables(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(graph_id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.list_graph_deliverables(graph_id) {
@@ -549,16 +445,13 @@ async fn list_deliverables(
 }
 
 async fn download_deliverable(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path((graph_id, filename)): Path<(Uuid, String)>,
 ) -> impl IntoResponse {
     match engine.read_graph_deliverable(graph_id, &filename) {
-        Ok((content, content_type)) => (
-            StatusCode::OK,
-            [(CONTENT_TYPE, content_type)],
-            content,
-        )
-            .into_response(),
+        Ok((content, content_type)) => sandbox_artifact(
+            (StatusCode::OK, [(CONTENT_TYPE, content_type)], content).into_response(),
+        ),
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -567,16 +460,28 @@ async fn download_deliverable(
     }
 }
 
-async fn list_milestones(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn list_milestones(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.list_milestone_projects())
 }
 
+fn quota_exceeded(reason: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(
+            json!({"error": format!("supervisor quota exceeded: {reason}"), "blocked_by": reason}),
+        ),
+    )
+        .into_response()
+}
+
 async fn start_milestone(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<MilestoneStartRequest>,
 ) -> impl IntoResponse {
     match engine.start_milestone_project(req).await {
         Ok(proj) => (StatusCode::ACCEPTED, Json(proj)).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -585,12 +490,12 @@ async fn start_milestone(
     }
 }
 
-async fn list_approvals(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn list_approvals(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.list_pending_approvals())
 }
 
 async fn decide_approval(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(request_id): Path<Uuid>,
     Json(verdict): Json<SupervisionVerdict>,
 ) -> impl IntoResponse {
@@ -604,16 +509,16 @@ async fn decide_approval(
     }
 }
 
-async fn cost_summary(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn cost_summary(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.cost_summary())
 }
 
-async fn list_logs(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn list_logs(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.recent_logs())
 }
 
 async fn submit_graph(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(graph): Json<TaskGraph>,
 ) -> impl IntoResponse {
     let graph_id = graph.graph_id;
@@ -623,6 +528,13 @@ async fn submit_graph(
             Json(json!({ "graph_id": graph_id, "processes": processes })),
         )
             .into_response(),
+        Err(KernelError::DuplicateGraph(_)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"graph id already submitted"})),
+        )
+            .into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -632,11 +544,13 @@ async fn submit_graph(
 }
 
 async fn plan_and_run_goal(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<GoalPlanRequest>,
 ) -> impl IntoResponse {
     match engine.plan_and_run_goal(req).await {
         Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -646,7 +560,7 @@ async fn plan_and_run_goal(
 }
 
 async fn swarm_compile_submit(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<SwarmCompileRequest>,
 ) -> impl IntoResponse {
     let graph = match compile_swarm_request(req) {
@@ -671,6 +585,8 @@ async fn swarm_compile_submit(
             })),
         )
             .into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -680,7 +596,7 @@ async fn swarm_compile_submit(
 }
 
 async fn kill_process(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(process_id): Path<Uuid>,
     body: Option<Json<KillRequest>>,
 ) -> impl IntoResponse {
@@ -698,11 +614,13 @@ async fn kill_process(
 }
 
 async fn resume_process(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(process_id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.resume_process(process_id) {
         Ok(proc) => (StatusCode::OK, Json(proc)).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -712,7 +630,7 @@ async fn resume_process(
 }
 
 async fn resume_all_paused_quota(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     body: Option<Json<ResumeAllRequest>>,
 ) -> impl IntoResponse {
     let reason = body
@@ -731,7 +649,7 @@ async fn resume_all_paused_quota(
 }
 
 async fn fetch_process_output(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(process_id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.fetch_process_output(process_id).await {
@@ -745,7 +663,7 @@ async fn fetch_process_output(
 }
 
 async fn list_process_files(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(process_id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.process_files(process_id) {
@@ -758,8 +676,23 @@ async fn list_process_files(
     }
 }
 
+// A generated HTML/SVG file must never run with the console's origin or cookies.
+fn sandbox_artifact(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'",
+        ),
+    );
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 async fn read_process_file(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(process_id): Path<Uuid>,
     Query(q): Query<ProcessFileQuery>,
 ) -> Response {
@@ -781,7 +714,7 @@ async fn read_process_file(
                     resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
                 }
             }
-            resp
+            sandbox_artifact(resp)
         }
         Err(err) => (
             StatusCode::NOT_FOUND,
@@ -792,7 +725,7 @@ async fn read_process_file(
 }
 
 async fn download_process_bundle_zip(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(process_id): Path<Uuid>,
 ) -> Response {
     match engine.build_process_zip(process_id).await {
@@ -814,7 +747,7 @@ async fn download_process_bundle_zip(
 }
 
 async fn download_graph_bundle_zip(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(graph_id): Path<Uuid>,
 ) -> Response {
     match engine.build_graph_zip(graph_id).await {
@@ -835,7 +768,7 @@ async fn download_graph_bundle_zip(
     }
 }
 
-async fn migrate_db_storage(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn migrate_db_storage(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     match engine.migrate_db_outputs_to_object_store().await {
         Ok(rep) => (StatusCode::OK, Json(rep)).into_response(),
         Err(err) => (
@@ -846,7 +779,7 @@ async fn migrate_db_storage(State(engine): State<KernelEngine>) -> impl IntoResp
     }
 }
 
-async fn test_storage(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn test_storage(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     let rep = engine.test_object_store().await;
     let status = if rep.ok {
         StatusCode::OK
@@ -857,7 +790,7 @@ async fn test_storage(State(engine): State<KernelEngine>) -> impl IntoResponse {
 }
 
 async fn follow_up_graph(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(graph_id): Path<Uuid>,
     Json(req): Json<FollowUpRequest>,
 ) -> impl IntoResponse {
@@ -868,6 +801,8 @@ async fn follow_up_graph(
             Json(json!({ "error": format!("graph not found: {id}") })),
         )
             .into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -877,24 +812,24 @@ async fn follow_up_graph(
 }
 
 async fn provider_balances(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Query(q): Query<BalancesQuery>,
 ) -> impl IntoResponse {
     let list = engine.provider_balances(q.refresh.unwrap_or(false)).await;
     Json(list)
 }
 
-async fn run_doctor(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn run_doctor(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     let rep = engine.run_doctor().await;
     Json(rep)
 }
 
-async fn runtime_config(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn runtime_config(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.runtime_config_view())
 }
 
 async fn hot_update_storage(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<StorageHotUpdateRequest>,
 ) -> impl IntoResponse {
     match engine.hot_update_storage(req).await {
@@ -908,7 +843,7 @@ async fn hot_update_storage(
 }
 
 async fn hot_update_supervisor(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<SupervisorHotUpdateRequest>,
 ) -> impl IntoResponse {
     match engine.hot_update_supervisor(req) {
@@ -922,7 +857,7 @@ async fn hot_update_supervisor(
 }
 
 async fn hot_update_model_tier(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<ModelTierHotUpdateRequest>,
 ) -> impl IntoResponse {
     match engine.hot_update_model_tier(req) {
@@ -935,32 +870,32 @@ async fn hot_update_model_tier(
     }
 }
 
-async fn probe_models(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn probe_models(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.probe_models().await)
 }
 
-async fn list_model_presets(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn list_model_presets(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.model_presets())
 }
 
 async fn test_model_chat(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<ModelTestChatRequest>,
 ) -> impl IntoResponse {
     Json(engine.test_model_chat(req).await)
 }
 
-async fn clear_overrides(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn clear_overrides(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     let removed = engine.clear_overrides();
     Json(json!({ "cleared": true, "file_removed": removed }))
 }
 
-async fn list_schedules(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn list_schedules(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.list_schedules())
 }
 
 async fn create_schedule(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<CreateScheduleRequest>,
 ) -> impl IntoResponse {
     match engine.create_schedule(req) {
@@ -974,7 +909,7 @@ async fn create_schedule(
 }
 
 async fn toggle_schedule(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.toggle_schedule(id) {
@@ -988,7 +923,7 @@ async fn toggle_schedule(
 }
 
 async fn run_schedule_now(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.run_schedule_now(id).await {
@@ -1002,7 +937,7 @@ async fn run_schedule_now(
 }
 
 async fn delete_schedule(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     match engine.delete_schedule(id) {
@@ -1015,18 +950,18 @@ async fn delete_schedule(
     }
 }
 
-async fn notification_config(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn notification_config(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     Json(engine.notification_config_view())
 }
 
 async fn hot_update_notifications(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Json(req): Json<NotificationHotUpdateRequest>,
 ) -> impl IntoResponse {
     Json(engine.hot_update_notifications(req))
 }
 
-async fn test_notification(State(engine): State<KernelEngine>) -> impl IntoResponse {
+async fn test_notification(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
     let rep = engine.test_notification().await;
     let status = if rep.ok {
         StatusCode::OK
@@ -1037,17 +972,24 @@ async fn test_notification(State(engine): State<KernelEngine>) -> impl IntoRespo
 }
 
 async fn graph_processes(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Path(graph_id): Path<Uuid>,
 ) -> impl IntoResponse {
-    Json(engine.graph_processes(graph_id))
+    if !engine.can_access_graph(graph_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"graph not found"})),
+        )
+            .into_response();
+    }
+    Json(engine.graph_processes(graph_id)).into_response()
 }
 
 async fn list_audit(
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
     Query(q): Query<AuditQuery>,
 ) -> impl IntoResponse {
-    let mut records = engine.audit().records();
+    let mut records = engine.visible_audit();
     if let Some(lim) = q.limit {
         if records.len() > lim {
             records = records.split_off(records.len() - lim);
@@ -1058,13 +1000,25 @@ async fn list_audit(
 
 async fn ws_logs_stream(
     ws: WebSocketUpgrade,
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_logs_socket(socket, engine))
+    let cookie = if policy.is_protected() && !headers.contains_key(AUTHORIZATION) {
+        session_cookie(&headers).map(str::to_owned)
+    } else {
+        None
+    };
+    ws.on_upgrade(move |socket| handle_logs_socket(socket, engine, policy, cookie))
 }
 
-async fn handle_logs_socket(mut socket: WebSocket, engine: KernelEngine) {
-    // Send recent buffered logs first.
+async fn handle_logs_socket(
+    mut socket: WebSocket,
+    engine: KernelEngine,
+    policy: Arc<AuthPolicy>,
+    cookie: Option<String>,
+) {
+    let mut rx = engine.subscribe_logs();
     let history = engine.recent_logs();
     for entry in history.iter().rev().take(40).rev() {
         if let Ok(text) = serde_json::to_string(entry) {
@@ -1073,9 +1027,27 @@ async fn handle_logs_socket(mut socket: WebSocket, engine: KernelEngine) {
             }
         }
     }
-
-    let mut rx = engine.subscribe_logs();
-    while let Ok(entry) = rx.recv().await {
+    loop {
+        let entry = tokio::select! {
+            result = rx.recv() => match result {
+                Ok(entry) => entry,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => continue,
+            },
+        };
+        if cookie
+            .as_ref()
+            .is_some_and(|key| policy.session_principal(key).is_none())
+        {
+            break;
+        }
+        if !engine.visible_log(&entry) {
+            continue;
+        }
         if let Ok(text) = serde_json::to_string(&entry) {
             if socket.send(Message::Text(text)).await.is_err() {
                 break;
@@ -1086,7 +1058,7 @@ async fn handle_logs_socket(mut socket: WebSocket, engine: KernelEngine) {
 
 async fn ws_node_relay(
     ws: WebSocketUpgrade,
-    State(engine): State<KernelEngine>,
+    Extension(engine): Extension<KernelEngine>,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_node_socket(socket, engine))
 }
@@ -1111,6 +1083,10 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
         let Message::Text(text) = frame else {
             continue;
         };
+        let node_id = registered_node_id.as_deref();
+        if node_id.is_some_and(|id| !engine.current_node_channel(id, &tx)) {
+            break;
+        }
         match serde_json::from_str::<NodeToKernel>(&text) {
             Ok(NodeToKernel::Register {
                 node_id,
@@ -1118,13 +1094,18 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 capabilities,
                 metrics,
             }) => {
+                if registered_node_id.is_some() || node_id.trim().is_empty() {
+                    break;
+                }
                 let session_id =
                     engine.register_node(node_id.clone(), name, capabilities, metrics, tx.clone());
                 registered_node_id = Some(node_id);
                 let _ = tx.send(KernelToNode::Registered { session_id });
             }
             Ok(NodeToKernel::Heartbeat { node_id, metrics }) => {
-                engine.heartbeat(&node_id, metrics);
+                if registered_node_id.as_ref() == Some(&node_id) {
+                    engine.heartbeat(&node_id, metrics);
+                }
             }
             Ok(NodeToKernel::ProcessUpdate {
                 process_id,
@@ -1137,7 +1118,23 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 resume_after,
                 artifact_files,
             }) => {
-                if let Some(nid) = registered_node_id.clone() {
+                if let Some(nid) = registered_node_id
+                    .clone()
+                    .filter(|id| engine.accepts_node_event(id, Some(process_id), None))
+                {
+                    if state == aimp_proto::ProcessState::Running {
+                        // Preserve wire order for the initial Running frame and checkpoints.
+                        engine.handle_process_update(
+                            &nid,
+                            process_id,
+                            state,
+                            container_id,
+                            checkpoint,
+                            output,
+                            error,
+                        );
+                        continue;
+                    }
                     let eng = engine.clone();
                     tokio::spawn(async move {
                         eng.handle_process_update_full(
@@ -1161,8 +1158,9 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 stream,
                 line,
             }) => {
-                debug!(%process_id, %stream, %line, "node process log");
-                engine.push_log(Some(process_id), None, stream, line);
+                if node_id.is_some_and(|id| engine.accepts_node_event(id, Some(process_id), None)) {
+                    engine.push_log(Some(process_id), None, stream, line);
+                }
             }
             Ok(NodeToKernel::ModelUsage {
                 graph_id,
@@ -1174,6 +1172,11 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 completion_tokens,
                 latency_ms,
             }) => {
+                if !node_id.is_some_and(|id| {
+                    engine.accepts_node_event(id, None, Some((graph_id, &task_id)))
+                }) {
+                    continue;
+                }
                 engine.record_model_usage(
                     Some(graph_id),
                     Some(task_id),
@@ -1186,7 +1189,13 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 );
             }
             Ok(NodeToKernel::SupervisionAsk { request }) => {
-                if let Some(nid) = registered_node_id.clone() {
+                if let Some(nid) = registered_node_id.clone().filter(|id| {
+                    engine.accepts_node_event(
+                        id,
+                        Some(request.process_id),
+                        Some((request.graph_id, &request.task_id)),
+                    )
+                }) {
                     let eng = engine.clone();
                     tokio::spawn(async move {
                         eng.handle_supervision_ask(&nid, request).await;
@@ -1200,7 +1209,7 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
     }
 
     writer.abort();
-    if let Some(nid) = registered_node_id {
+    if let Some(nid) = registered_node_id.filter(|id| engine.current_node_channel(id, &tx)) {
         engine.mark_node_offline(&nid);
     }
 }
@@ -1228,7 +1237,14 @@ mod tests {
         let client = reqwest::Client::new();
         let base = format!("http://{addr}");
 
-        let html = client.get(&base).send().await.unwrap().text().await.unwrap();
+        let html = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert!(html.contains("AIMP Kernel Console"));
 
         let resp = client
@@ -1350,7 +1366,10 @@ mod tests {
         let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
         let app = build_router_with_rbac(
             engine,
-            AuthPolicy::new(Some("admin-secret".into()), Some("observer-readonly".into())),
+            AuthPolicy::new(
+                Some("admin-secret".into()),
+                Some("observer-readonly".into()),
+            ),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1428,7 +1447,10 @@ mod tests {
         let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
         let app = build_router_with_rbac(
             engine,
-            AuthPolicy::new(Some("my-web-admin-pass".into()), Some("view-only-pass".into())),
+            AuthPolicy::new(
+                Some("my-web-admin-pass".into()),
+                Some("view-only-pass".into()),
+            ),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

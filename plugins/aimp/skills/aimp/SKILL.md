@@ -42,9 +42,14 @@ Antigravity (`/swarm`, `/run-workflow`, or subagents) to their AIMP cluster.
 
 ## Auth & Troubleshooting
 
-`aimp mcp serve` automatically resolves `admin_password` / `auth_token` from
-`--auth-token`, `AIMP_ADMIN_PASSWORD`, `AIMP_AUTH_TOKEN`, or local `aimp.toml`,
-so enabling the Web Console login gate works seamlessly with the plugin.
+Use a separate `AIMP_SUPERVISOR_TOKEN` per client. Call `aimp_whoami` to check
+the user ID and `can_execute` before assigning local workspaces or commands.
+Inspect `quota.blocked_by` when work is queued. A full concurrency limit clears
+when a slot opens. If submission returns HTTP 429, report the account limit and
+avoid resubmitting the same work. Waking upstream quota pauses cannot override
+account limits.
+The server no longer discovers administrator passwords. Supervisor access is
+limited to owned tasks. Global provider balances and configuration are restricted.
 
 If MCP tool calls fail with connection refused on `http://127.0.0.1:7070`,
 remind the user to start the kernel or run diagnostics:

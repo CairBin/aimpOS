@@ -25,5 +25,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true

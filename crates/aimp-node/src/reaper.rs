@@ -26,7 +26,7 @@ pub fn reap_orphan_temp_dirs(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -51,11 +51,21 @@ pub fn reap_orphan_temp_dirs(
     removed
 }
 
-/// Best-effort sweep of orphaned Docker containers prefixed with `aimp-` that are not tracked
-/// by any currently running process on this node. Silently returns `0` if Docker is unavailable.
+/// Only stopped task containers are eligible. The kernel and worker services may
+/// share this Docker daemon, and other nodes can own running task containers.
 pub async fn reap_orphan_docker_containers(active_short_ids: &HashSet<String>) -> usize {
     let Ok(out) = Command::new("docker")
-        .args(["ps", "-a", "--filter", "name=aimp-", "--format", "{{.Names}}"])
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.aimp.task=true",
+            "--filter",
+            "status=exited",
+            "--no-trunc",
+            "--format",
+            "{{.ID}} {{.Names}}",
+        ])
         .output()
         .await
     else {
@@ -67,10 +77,21 @@ pub async fn reap_orphan_docker_containers(active_short_ids: &HashSet<String>) -
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut removed = 0usize;
     for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if active_short_ids.iter().any(|id| line.contains(id.as_str())) {
+        let Some((container_id, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if container_id.len() != 64
+            || !container_id.bytes().all(|c| c.is_ascii_hexdigit())
+            || !name.starts_with("aimp-task-")
+            || active_short_ids.iter().any(|id| name.contains(id.as_str()))
+        {
             continue;
         }
-        if let Ok(rm) = Command::new("docker").args(["rm", "-f", line]).output().await {
+        if let Ok(rm) = Command::new("docker")
+            .args(["rm", container_id])
+            .output()
+            .await
+        {
             if rm.status.success() {
                 removed += 1;
             }

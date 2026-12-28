@@ -20,6 +20,17 @@ audit = "aimp-audit.jsonl"
 # auth_token_env = "AIMP_AUTH_TOKEN"
 # auth_token = ""
 
+# Optional dedicated node credential for /ws/node only.
+# node_token_env = "AIMP_NODE_TOKEN"
+# One external supervisor per account. Use distinct random secrets in the Kernel environment.
+# [[kernel.supervisors]]
+# id = "gemini-win"
+# token_env = "AIMP_SUP_GEMINI"
+# allow_execution = false  # true grants trusted code execution on workers
+# [[kernel.supervisors]]
+# id = "codex-mac"
+# token_env = "AIMP_SUP_CODEX"
+
 [supervisor]
 # Provider options: "gemini" | "openai_compat" | "anthropic" | "mock"
 provider = "gemini"
@@ -215,8 +226,39 @@ impl ModelSlotConfig {
     }
 }
 
+/// Admission limits per external identity. Omitted fields are unlimited.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SupervisorLimits {
+    pub max_concurrent: Option<usize>,
+    pub monthly_tokens: Option<u64>,
+    pub monthly_cost_usd: Option<f64>,
+    pub max_output_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisorAccount {
+    pub id: String,
+    pub token_env: String,
+    #[serde(default)]
+    pub allow_execution: bool,
+    #[serde(default, skip_serializing_if = "SupervisorLimits::is_unlimited")]
+    pub limits: SupervisorLimits,
+}
+
+impl SupervisorLimits {
+    fn is_unlimited(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supervisors: Vec<SupervisorAccount>,
+    #[serde(default)]
+    pub node_token_env: Option<String>,
     #[serde(default = "default_bind")]
     pub bind: String,
     #[serde(default = "default_db")]
@@ -306,6 +348,8 @@ fn default_audit() -> String {
 impl Default for KernelSection {
     fn default() -> Self {
         Self {
+            supervisors: vec![],
+            node_token_env: None,
             bind: default_bind(),
             db: default_db(),
             audit: default_audit(),

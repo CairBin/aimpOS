@@ -2,7 +2,7 @@ use aimp_proto::{NodeInfo, ProcessId, ProcessRecord, TaskGraph, TaskUnit};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -20,6 +20,8 @@ pub enum StoreError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
+    #[serde(default)]
+    pub owner_id: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub graph_id: Option<Uuid>,
     pub task_id: Option<String>,
@@ -33,6 +35,7 @@ pub struct UsageRecord {
 }
 
 pub struct PersistedSnapshot {
+    pub archived_graphs: HashSet<Uuid>,
     pub graphs: HashMap<Uuid, TaskGraph>,
     pub processes: HashMap<ProcessId, ProcessRecord>,
     pub task_units: HashMap<ProcessId, TaskUnit>,
@@ -115,6 +118,10 @@ impl SqliteStateStore {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS archived_graphs (
+                graph_id TEXT PRIMARY KEY REFERENCES graphs(graph_id)
+            );
+
             CREATE TABLE IF NOT EXISTS processes (
                 process_id TEXT PRIMARY KEY,
                 graph_id TEXT NOT NULL,
@@ -146,54 +153,74 @@ impl SqliteStateStore {
                 prompt_tokens INTEGER NOT NULL,
                 completion_tokens INTEGER NOT NULL,
                 latency_ms INTEGER NOT NULL,
-                estimated_cost_usd REAL NOT NULL
+                estimated_cost_usd REAL NOT NULL,
+                owner_id TEXT
             );
-
-            INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2');
             ",
         )?;
-        Ok(())
-    }
 
-    pub fn save_graph(&self, graph: &TaskGraph) -> Result<(), StoreError> {
-        let payload = serde_json::to_string(graph)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO graphs (graph_id, title, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                graph.graph_id.to_string(),
-                graph.title,
-                payload,
-                graph.created_at.to_rfc3339()
-            ],
+        // v3 tracked only graph IDs. Backfill once, so a future graph cannot claim
+        // unrelated planning calls merely by reusing an unsubmitted preview's UUID.
+        let tx = conn.unchecked_transaction()?;
+        let has_owner: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_ledger') WHERE name='owner_id')",
+            [],
+            |row| row.get(0),
         )?;
+        if !has_owner {
+            tx.execute_batch(
+                "ALTER TABLE usage_ledger ADD COLUMN owner_id TEXT;
+                 UPDATE usage_ledger SET owner_id = (
+                     SELECT json_extract(payload_json, '$.owner_id') FROM graphs
+                     WHERE graphs.graph_id = usage_ledger.graph_id
+                 );",
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn save_process(
+    /// A graph, its owner and its initial processes become durable together.
+    pub fn save_submission(
         &self,
-        record: &ProcessRecord,
-        unit: &TaskUnit,
+        graph: &TaskGraph,
+        records: &[ProcessRecord],
     ) -> Result<(), StoreError> {
-        let record_json = serde_json::to_string(record)?;
-        let unit_json = serde_json::to_string(unit)?;
-        let state = format!("{:?}", record.state);
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO processes
-             (process_id, graph_id, task_id, state, attempt, record_json, task_unit_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                record.process_id.to_string(),
-                record.graph_id.to_string(),
-                record.task_id,
-                state,
-                record.attempt,
-                record_json,
-                unit_json,
-                record.updated_at.to_rfc3339()
-            ],
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO graphs (graph_id, title, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![graph.graph_id.to_string(), graph.title, serde_json::to_string(graph)?, graph.created_at.to_rfc3339()],
+        )?;
+        for (record, unit) in records.iter().zip(&graph.units) {
+            tx.execute(
+                "INSERT INTO processes
+                 (process_id, graph_id, task_id, state, attempt, record_json, task_unit_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.process_id.to_string(),
+                    record.graph_id.to_string(),
+                    record.task_id,
+                    format!("{:?}", record.state),
+                    record.attempt,
+                    serde_json::to_string(record)?,
+                    serde_json::to_string(unit)?,
+                    record.updated_at.to_rfc3339(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_archived(&self, id: Uuid) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO archived_graphs (graph_id) VALUES (?1)",
+            [id.to_string()],
         )?;
         Ok(())
     }
@@ -237,8 +264,8 @@ impl SqliteStateStore {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO usage_ledger
-             (timestamp, graph_id, task_id, provider, model, tier, prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (timestamp, graph_id, task_id, provider, model, tier, prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd, owner_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rec.timestamp.to_rfc3339(),
                 rec.graph_id.map(|u| u.to_string()),
@@ -249,7 +276,8 @@ impl SqliteStateStore {
                 rec.prompt_tokens as i64,
                 rec.completion_tokens as i64,
                 rec.latency_ms as i64,
-                rec.estimated_cost_usd
+                rec.estimated_cost_usd,
+                rec.owner_id
             ],
         )?;
         Ok(())
@@ -300,7 +328,7 @@ impl SqliteStateStore {
         let mut usage_records = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT timestamp, graph_id, task_id, provider, model, tier, prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd
+                "SELECT timestamp, graph_id, task_id, provider, model, tier, prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd, owner_id
                  FROM usage_ledger ORDER BY id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -321,6 +349,7 @@ impl SqliteStateStore {
                     completion_tokens: row.get::<_, i64>(7)?.max(0) as u64,
                     latency_ms: row.get::<_, i64>(8)?.max(0) as u64,
                     estimated_cost_usd: row.get(9)?,
+                    owner_id: row.get(10)?,
                 })
             })?;
             for row in rows {
@@ -328,7 +357,15 @@ impl SqliteStateStore {
             }
         }
 
+        let mut archived_graphs = HashSet::new();
+        let mut stmt = conn.prepare("SELECT graph_id FROM archived_graphs")?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            if let Ok(id) = Uuid::parse_str(&row?) {
+                archived_graphs.insert(id);
+            }
+        }
         Ok(PersistedSnapshot {
+            archived_graphs,
             graphs,
             processes,
             task_units,

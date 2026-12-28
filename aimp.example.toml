@@ -16,6 +16,19 @@ audit = "aimp-audit.jsonl"
 # readonly_token_env = "AIMP_READONLY_TOKEN"
 # readonly_token = ""
 
+# Optional dedicated node credential for /ws/node only.
+# node_token_env = "AIMP_NODE_TOKEN"
+# One external supervisor per account. Use distinct random secrets in the Kernel environment.
+# [[kernel.supervisors]]
+# id = "gemini-win"
+# token_env = "AIMP_SUP_GEMINI"
+# allow_execution = false  # true grants trusted code execution on workers
+# Optional per-account limits. Omitted fields are unlimited. Months use UTC.
+# limits = { max_concurrent = 2, monthly_tokens = 5000000, monthly_cost_usd = 15.0, max_output_bytes = 1073741824 }
+# [[kernel.supervisors]]
+# id = "codex-mac"
+# token_env = "AIMP_SUP_CODEX"
+
 [supervisor]
 # Provider options: "gemini" | "openai_compat" | "anthropic" | "mock"
 provider = "gemini"

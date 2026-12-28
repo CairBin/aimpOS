@@ -43,6 +43,8 @@ impl DockerRuntime {
         let mut args = vec![
             "run".to_string(),
             "-d".to_string(),
+            "--label".to_string(),
+            "io.aimp.task=true".to_string(),
             "--name".to_string(),
             name.to_string(),
         ];
@@ -210,6 +212,9 @@ mod tests {
         };
 
         let args = DockerRuntime::build_run_args("aimp-proc-1", &spec).unwrap();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--label", "io.aimp.task=true"]));
         assert!(args.contains(&"--cpus".to_string()));
         assert!(args.contains(&"4096m".to_string()));
         assert!(args.contains(&"--gpus".to_string()));

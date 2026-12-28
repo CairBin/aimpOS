@@ -13,7 +13,7 @@ import { StoragePage } from './pages/StoragePage';
 import { TasksPage } from './pages/TasksPage';
 
 const AppShell: React.FC = () => {
-  const { authChecked, authLocked } = useAimp();
+  const { auth, authChecked, authLocked } = useAimp();
 
   if (!authChecked) {
     return (
@@ -35,10 +35,10 @@ const AppShell: React.FC = () => {
           <Route path="/overview" element={<OverviewPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/artifacts" element={<ArtifactsPage />} />
-          <Route path="/models" element={<ModelsPage />} />
+          {auth?.role !== 'supervisor' && <Route path="/models" element={<ModelsPage />} />}
           <Route path="/cluster" element={<ClusterPage />} />
-          <Route path="/automation" element={<AutomationPage />} />
-          <Route path="/storage" element={<StoragePage />} />
+          {auth?.role !== 'supervisor' && <Route path="/automation" element={<AutomationPage />} />}
+          {auth?.role !== 'supervisor' && <Route path="/storage" element={<StoragePage />} />}
           <Route path="/audit" element={<AuditPage />} />
           <Route path="*" element={<Navigate to="/overview" replace />} />
         </Route>

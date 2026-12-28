@@ -260,6 +260,9 @@ pub struct TaskUnit {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskGraph {
+    /// Assigned by the kernel at submission. Legacy and system graphs have no supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub graph_id: Uuid,
     pub title: String,
     pub created_at: DateTime<Utc>,
@@ -269,6 +272,7 @@ pub struct TaskGraph {
 impl TaskGraph {
     pub fn new(title: impl Into<String>, units: Vec<TaskUnit>) -> Self {
         Self {
+            owner_id: None,
             graph_id: Uuid::new_v4(),
             title: title.into(),
             created_at: Utc::now(),

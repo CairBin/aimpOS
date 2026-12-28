@@ -53,6 +53,7 @@ export interface TaskUnitSummary {
 }
 
 export interface GraphSummary {
+  owner_id?: string | null;
   graph_id: string;
   title: string;
   created_at: string;
@@ -87,7 +88,27 @@ export interface NodeInfo {
   online: boolean;
 }
 
+export interface AccountQuota {
+  user_id: string;
+  limits: {
+    max_concurrent: number | null;
+    monthly_tokens: number | null;
+    monthly_cost_usd: number | null;
+    max_output_bytes: number | null;
+  };
+  active: number;
+  queued: number;
+  month_utc: string;
+  tokens: number;
+  estimated_cost_usd: number;
+  output_bytes: number;
+  blocked_by: string | null;
+  enabled: boolean;
+  can_execute: boolean;
+}
+
 export interface ClusterOverview {
+  account_quotas?: AccountQuota[];
   persistence: string;
   storage_backend: string;
   db_size_bytes: number;
@@ -240,7 +261,9 @@ export interface AssetItem {
 export interface AuthStatus {
   protected: boolean;
   authenticated: boolean;
-  role?: 'admin' | 'read_only' | null;
+  role?: 'admin' | 'read_only' | 'supervisor' | null;
+  user_id?: string | null;
+  can_execute: boolean;
   can_write: boolean;
   readonly_token_enabled: boolean;
 }

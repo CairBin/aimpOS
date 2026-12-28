@@ -1,11 +1,27 @@
 import React, { useState } from 'react';
 import { Boxes, Copy, Gauge, Lock, Play, Terminal } from 'lucide-react';
-import { apiJson, fmtTime } from '../api/client';
+import { apiJson, fmtBytes, fmtTime } from '../api/client';
 import { useAimp } from '../context/AimpContext';
 import type { RuntimeBenchReport } from '../types';
 
+const quotaLabels: Record<string, string> = {
+  max_concurrent: '并发已满',
+  monthly_tokens: '本月 Token 已用完',
+  monthly_cost_usd: '本月费用已达上限',
+  max_output_bytes: '交付物容量已满',
+  account_disabled: '账号已停用',
+};
+
+function usedOf(value: number, limit: number | null, format = (n: number) => n.toLocaleString('zh-CN')) {
+  return `${format(value)} / ${limit == null ? '∞' : format(limit)}`;
+}
+
+const usd = (value: number) => value > 0 && value < 0.0001 ? '<$0.0001' : `$${value.toFixed(4)}`;
+
 export const ClusterPage: React.FC = () => {
-  const { nodes, leases, canWrite } = useAimp();
+  const { nodes, leases, canWrite, auth, overview } = useAimp();
+  const quotas = overview?.account_quotas ?? [];
+  const supervisor = auth?.role === 'supervisor';
   const [joinCmd, setJoinCmd] = useState<{
     command: string;
     wsl_command: string;
@@ -61,6 +77,45 @@ export const ClusterPage: React.FC = () => {
 
   return (
     <div className="space-y-5">
+      {quotas.length > 0 && (
+        <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-bold">
+              <Gauge className="h-4 w-4 text-blue-600" />
+              {supervisor ? '我的资源用量' : '账号资源用量'}
+            </h2>
+            <span className="text-xs text-slate-500 dark:text-slate-400">{quotas[0].month_utc} UTC · 已用 / 上限</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full whitespace-nowrap text-left text-xs tabular-nums">
+              <thead className="text-slate-500 dark:text-slate-400">
+                <tr>{['账号', '并发进程', '等待中', '本月 Token', '本月估算费用', '累计交付物', '调度限制'].map((title) => (
+                  <th key={title} scope="col" className="py-2 pr-5 font-medium">{title}</th>
+                ))}</tr>
+              </thead>
+              <tbody>
+                {quotas.map((q) => (
+                  <tr key={q.user_id} className="border-t border-slate-100 dark:border-slate-800">
+                    <th scope="row" className="py-3 pr-5 font-mono">{q.user_id}</th>
+                    <td className="pr-5">{usedOf(q.active, q.limits.max_concurrent)}</td>
+                    <td className="pr-5">{q.queued}</td>
+                    <td className="pr-5">{usedOf(q.tokens, q.limits.monthly_tokens)}</td>
+                    <td className="pr-5">{usedOf(q.estimated_cost_usd, q.limits.monthly_cost_usd, usd)}</td>
+                    <td className="pr-5">{usedOf(q.output_bytes, q.limits.max_output_bytes, fmtBytes)}</td>
+                    <td className={q.blocked_by ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>
+                      {q.blocked_by ? quotaLabels[q.blocked_by] ?? q.blocked_by : '无'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
+            账号轮流获得空位。等待中包含依赖未完成的进程。月度用量按 UTC 月初重置，交付物跨月累计。达到上限后暂停新派发，运行中的任务继续执行。
+          </p>
+        </section>
+      )}
+
       {/* Nodes + Leases */}
       <div className="grid gap-5 lg:grid-cols-2">
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
@@ -69,14 +124,14 @@ export const ClusterPage: React.FC = () => {
               <Boxes className="h-4 w-4 text-blue-600" />
               在线计算节点 ({nodes.length})
             </h2>
-            <button
+            {!supervisor && <button
               type="button"
               onClick={toggleJoinCmd}
               className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300"
             >
               <Terminal className="h-3.5 w-3.5" />
               {showJoin ? '收起加入命令' : '一键加入子节点命令'}
-            </button>
+            </button>}
           </div>
 
           {showJoin && joinCmd && (
@@ -187,14 +242,14 @@ export const ClusterPage: React.FC = () => {
             </div>
           ) : (
             <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 dark:border-slate-700">
-              当前无持有的写锁/读锁，所有资源空闲可用。
+              当前没有可见的资源锁。
             </div>
           )}
         </section>
       </div>
 
       {/* Isolation Benchmark */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+      {!supervisor && <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="flex items-center gap-2 text-sm font-bold">
@@ -300,7 +355,7 @@ export const ClusterPage: React.FC = () => {
             </div>
           </div>
         )}
-      </section>
+      </section>}
     </div>
   );
 };

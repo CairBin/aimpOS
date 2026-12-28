@@ -17,7 +17,7 @@ AIMP 是一个用**纯 Rust** 构建的分布式多模型 AI 操作系统内核�
 | 虚拟内存 / 锁 | **Git Worktree 写隔离** + **分布式 TTL 租约锁** + **跨机 Patch 合流** | `aimp-workspace`, `aimp-node` |
 | 控制面 / 数据面 | **SQLite WAL**（轻量状态机与成本账本）+ **ObjectStore**（Local / Silo / MinIO / 阿里云 OSS / Hybrid） | `aimp-kernel` (`store.rs`, `object_store.rs`, `artifacts.rs`) |
 | 守护进程 / 告警 | **7×24 定时自治调度器（Cron）** + **IM / Webhook 通知器** | `aimp-kernel` (`scheduler.rs`, `notifier.rs`) |
-| 安全监护 / Auditd | **PolicyGuard + 强模型自动监管 + RBAC 双角色鉴权 + SHA-256 哈希链** | `aimp-supervisor`, `aimp-kernel` (`api.rs`) |
+| 安全监护 / Auditd | **PolicyGuard + 强模型自动监管 + RBAC 多角色鉴权 + SHA-256 哈希链** | `aimp-supervisor`, `aimp-kernel` (`api.rs`) |
 | 系统诊断与压测 | **`aimp doctor` 环境体检** + **`aimp bench` 真实隔离压测** | `aimp-cli`, `aimp-kernel` (`bench.rs`) |
 
 ---
@@ -34,7 +34,7 @@ flowchart TB
 
   subgraph Kernel["aimp-kernel 控制面（RBAC: Admin / Read-Only）"]
     Planner["00 总控规划器\nFullAuto / Supervised · Milestone · Follow-Up v2+"]
-    Sched["DAG 调度器\n标签亲和 + 负载均衡 + 租约锁 + 故障迁移"]
+    Sched["DAG 调度器\n账号轮转 + 配额 + 标签亲和 + 负载均衡 + 租约锁 + 故障迁移"]
     Sup["独立 TaskSupervisor\n确定性 PolicyGuard + 强模型自动审批 + HITL 队列"]
     Cron["7×24 后台 Cron 调度器\n(aimp-schedules.json)"]
     Relay["WebSocket Relay Hub\nNAT 穿透 + 实时日志 + 模型热广播"]
@@ -87,12 +87,13 @@ flowchart TB
 - **二级防线（`PausedQuota` 休眠与自动复活）**：全线模型均耗尽时转入非终态 `ProcessState::PausedQuota`（跨重启持久化），立即释放租约锁与临时容器并推送 Webhook；15 秒后台调度器在冷却到期或 60 秒余额探针检测到上游恢复 `Available` 时全自动唤醒续跑。
 
 ### 3.5 Web 管理密码门禁、多角色 RBAC 与防篡改审计 (`api.rs` + `aimp-supervisor`)
-- **Web 全屏登录门禁与双角色 RBAC**：
-  - `admin_password` / `auth_token`（管理员）：解锁 Web 全屏登录门禁（`POST /api/v1/auth/login` 下发 SHA-256 派生 `HttpOnly; SameSite=Lax` Cookie，不存明文），并拥有全部读写 API、节点接入 `/ws/node`、审批裁决、热改配置与压测权限。
-  - `readonly_token`（只读观察者）：仅允许 `GET` 查询（含产物文件浏览与 `.zip` 下载）、`/api/v1/assets/diff` 与 `/ws/logs`，任何写操作与 `/ws/node` 严格返回 `403 Forbidden`，Web 控制台自动锁定只读观察者态。
+- **多用户调度**。调度锁保护最近一次成功派发的账号和进程分配。每个账号每轮派发一个可执行进程，系统任务共享一个队列。节点心跳以 Kernel 已分配进程数为下限。并发按进程状态计算，等待审批占用槽位，上游配额休眠释放槽位。
+- **用量归属**。SQLite v4 在 `usage_ledger` 保存账号 ID。`engine/quota.rs` 从账本恢复 UTC 月度索引，按进程记录计算交付物容量。并发上限约束派发，月度和容量阈值在记账后约束新提交、新规划和后续派发。详见[配额说明](DEPLOYMENT.md#按账号分配计算资源)。
+- **外部 Supervisor 账号与权限**。每个 `[[kernel.supervisors]]` 对应一个稳定 ID。任务图的 `owner_id` 由认证结果决定，子进程和产物通过图继承归属。里程碑推进、迭代、批量唤醒、日志流和费用统计遵守同一范围。全局只读观察者可跨用户查看数据。
+- Web 登录使用随机 `HttpOnly; SameSite=Strict` 会话，退出后服务端撤销。单独配置的节点口令只允许连接节点中继。参见[部署与权限说明](DEPLOYMENT.md#5-为每个外部-supervisor-分配独立账号)。
 - **SHA-256 哈希链**：所有调度、锁获取、监管裁决、模型调用与进程终态事件串联写入 `aimp-audit.jsonl`，可通过 `aimp audit verify` 离线校验防篡改。
 
 ### 3.6 Antigravity 原生插件 v0.2 与 SEP-1865 三页签交互侧边栏 (`aimp-mcp` + `plugins/aimp/`)
-- `aimp mcp serve` 自动解析 `--auth-token` / `AIMP_ADMIN_PASSWORD` / `AIMP_AUTH_TOKEN` 及本地 `aimp.toml` 的 `[kernel] admin_password`，在开启 Web 密码门禁后依旧零配置直连内核。
-- 暴露 **16 个标准 MCP 工具**（含 `aimp_resume_paused_quota`）与 **3 个资源**（含 `ui://aimp/monitor.html`，MIME `text/html;profile=mcp-app`，`hideFloatingComposer: true`）。
+- `aimp mcp serve` 使用独立的 `AIMP_SUPERVISOR_TOKEN` 或显式指定的凭据。调用 `aimp_whoami` 核对身份。
+- 暴露 **17 个标准 MCP 工具**（含 `aimp_resume_paused_quota`）与 **3 个资源**（含 `ui://aimp/monitor.html`，MIME `text/html;profile=mcp-app`，`hideFloatingComposer: true`）。
 - 侧边栏升级为 **3 页签交互应用**（`集群总览` / `审批与休眠` / `快捷下发`），支持在 Antigravity 内直接批准/驳回待审请求、一键唤醒 `PausedQuota` 休眠任务、一句话快捷下发多小组任务，以及通过 `com.google.antigravity/toggle-aux-pane` 一键在侧边栏打开完整 Web 工作台。

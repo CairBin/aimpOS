@@ -11,6 +11,7 @@
 
 # Local configuration & secrets (NEVER commit real API keys or OSS credentials)
 aimp.toml
+aimp-worker.toml
 .env
 .env.*
 

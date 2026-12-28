@@ -47,7 +47,9 @@ export const Layout: React.FC = () => {
     toggleDark,
   } = useAimp();
   const location = useLocation();
+  const supervisor = auth?.role === 'supervisor';
 
+  const quota = supervisor ? overview?.account_quotas?.[0] : undefined;
   const pausedCount = overview?.paused_quota_processes || 0;
   const primaryNav: NavItem[] = [
     { to: '/overview', label: '团队指挥', icon: LayoutDashboard, badge: approvals.length || undefined },
@@ -56,7 +58,7 @@ export const Layout: React.FC = () => {
   ];
   const infraNav: NavItem[] = [
     { to: '/models', label: '模型管理', icon: Cpu },
-    { to: '/cluster', label: '节点与压测', icon: Boxes, badge: overview?.nodes_online },
+    { to: '/cluster', label: supervisor ? '计算节点' : '节点与压测', icon: Boxes, badge: overview?.nodes_online },
     { to: '/automation', label: '定时与通知', icon: Bell },
     { to: '/storage', label: '存储与体检', icon: Database },
     { to: '/audit', label: '日志与审计', icon: ScrollText },
@@ -72,7 +74,7 @@ export const Layout: React.FC = () => {
     '/tasks': '任务中心',
     '/artifacts': '产物中心',
     '/models': '模型管理中心',
-    '/cluster': '计算节点与隔离压测',
+    '/cluster': supervisor ? '计算节点' : '计算节点与隔离压测',
     '/automation': '7×24 定时自治与通知',
     '/storage': '对象存储与系统体检',
     '/audit': '实时日志与 SHA-256 审计',
@@ -135,7 +137,7 @@ export const Layout: React.FC = () => {
               集群与治理
             </div>
             <div className="space-y-0.5">
-              {infraNav.map((item) => {
+              {infraNav.filter((item) => !supervisor || ['/cluster', '/audit'].includes(item.to)).map((item) => {
                 const Icon = item.icon;
                 return (
                   <NavLink
@@ -166,6 +168,11 @@ export const Layout: React.FC = () => {
         </nav>
 
         <div className="border-t border-slate-200 p-3 dark:border-slate-800">
+          {supervisor && (
+            <div className="mb-1 truncate px-2 font-mono text-xs font-semibold" title={auth.user_id || ''}>
+              {auth.user_id}
+            </div>
+          )}
           <div className="flex items-center justify-between rounded-xl bg-slate-50 px-2.5 py-2 text-[11px] dark:bg-slate-950">
             <span className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
               <ShieldCheck
@@ -173,7 +180,7 @@ export const Layout: React.FC = () => {
               />
               <span id="rbacRoleText" className="font-semibold">
                 {auth?.protected
-                  ? auth.can_write
+                  ? supervisor ? 'Supervisor' : auth.can_write
                     ? 'RBAC 管理员'
                     : '只读观察者'
                   : '开放模式'}
@@ -204,6 +211,22 @@ export const Layout: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
+            {quota && (
+              <NavLink
+                to="/cluster"
+                title="查看账号用量和调度限制"
+                className={`whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium ${
+                  quota.blocked_by
+                    ? 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {quota.blocked_by && quota.blocked_by !== 'max_concurrent'
+                  ? '配额已满'
+                  : `并发 ${quota.active} / ${quota.limits.max_concurrent ?? '∞'}`}
+                {quota.queued > 0 && ` · 等待 ${quota.queued}`}
+              </NavLink>
+            )}
             {balanceText && (
               <button
                 type="button"

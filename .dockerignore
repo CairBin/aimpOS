@@ -5,6 +5,7 @@ plugins/aimp/bin
 web/node_modules
 web/dist
 aimp.toml
+aimp-worker.toml
 .env
 .env.*
 *.db

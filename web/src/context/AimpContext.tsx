@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiFetch, apiJson, getStoredToken, isSmokeTestGraph, setOnUnauthorized } from '../api/client';
+import { apiJson, isSmokeTestGraph, setOnUnauthorized } from '../api/client';
 import type {
   AuditRecord,
   AuthStatus,
@@ -84,6 +84,7 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('aimp_theme') === 'dark');
   const [drawerProcessId, setDrawerProcessId] = useState<string | null>(null);
 
+  const supervisorRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
   const authLockedRef = useRef(authLocked);
   authLockedRef.current = authLocked;
@@ -114,13 +115,14 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     setOnUnauthorized(() => {
+      authLockedRef.current = true;
       setAuthLocked(true);
       closeWs();
     });
   }, [closeWs]);
 
   const refreshConfigAndBalances = useCallback(async (forceRefresh = false) => {
-    if (authLockedRef.current) return;
+    if (authLockedRef.current || supervisorRef.current) return;
     try {
       const [cfg, bals, presets] = await Promise.all([
         apiJson<RuntimeConfigView>('/api/v1/config/runtime'),
@@ -175,9 +177,7 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (authLockedRef.current) return;
     closeWs();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const tok = getStoredToken();
-    const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/logs${qs}`);
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/logs`);
     wsRef.current = ws;
     ws.onopen = () => setWsConnected(true);
     ws.onmessage = (ev) => {
@@ -189,44 +189,50 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     };
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
       setWsConnected(false);
       if (!authLockedRef.current) {
         setTimeout(() => {
-          if (!authLockedRef.current) connectWs();
+          if (!authLockedRef.current && !wsRef.current) connectWs();
         }, 3500);
       }
     };
   }, [closeWs]);
 
-  const boot = useCallback(async () => {
-    try {
-      const resp = await fetch('/api/v1/auth/status', {
-        credentials: 'same-origin',
-        headers: getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {},
-      });
-      if (resp.ok) {
-        const st = (await resp.json()) as AuthStatus;
+  useEffect(() => {
+    let cancelled = false;
+    const boot = async () => {
+      try {
+        const st = await apiJson<AuthStatus>('/api/v1/auth/status', { cache: 'no-store' });
+        if (cancelled) return;
         setAuth(st);
-        if (st.protected && !st.authenticated) {
+        supervisorRef.current = st.role === 'supervisor';
+        authLockedRef.current = !st.authenticated;
+        setAuthLocked(!st.authenticated);
+        setAuthChecked(true);
+        if (!st.authenticated) return;
+        await Promise.all([refreshAll(), refreshConfigAndBalances(false)]);
+        if (!cancelled) connectWs();
+      } catch {
+        if (!cancelled) {
           setAuthLocked(true);
           setAuthChecked(true);
-          return;
         }
       }
-    } catch {
-      // fall through
-    }
-    setAuthLocked(false);
-    authLockedRef.current = false;
-    setAuthChecked(true);
-    await Promise.all([refreshAll(), refreshConfigAndBalances(false)]);
-    connectWs();
-  }, [connectWs, refreshAll, refreshConfigAndBalances]);
-
-  useEffect(() => {
+    };
     boot();
-    return () => closeWs();
-  }, [boot, closeWs]);
+    // Cookies are shared by tabs. Drop cached data and log sockets on identity changes.
+    const onSessionChange = (event: StorageEvent) => {
+      if (event.key === 'aimp_session_changed') window.location.reload();
+    };
+    window.addEventListener('storage', onSessionChange);
+    return () => {
+      cancelled = true;
+      closeWs();
+      window.removeEventListener('storage', onSessionChange);
+    };
+  }, [closeWs, connectWs, refreshAll, refreshConfigAndBalances]);
 
   useEffect(() => {
     if (!authChecked || authLocked || !polling) return;
@@ -244,47 +250,30 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => clearInterval(t);
   }, [authChecked, authLocked, refreshConfigAndBalances]);
 
-  const login = useCallback(
-    async (password: string) => {
-      const resp = await fetch('/api/v1/auth/login', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(data.error || '密码错误，请重试');
-      }
-      setAuth({
-        protected: true,
-        authenticated: true,
-        role: data.role,
-        can_write: !!data.can_write,
-        readonly_token_enabled: auth?.readonly_token_enabled ?? false,
-      });
-      setAuthLocked(false);
-      authLockedRef.current = false;
-      await Promise.all([refreshAll(), refreshConfigAndBalances(false)]);
-      connectWs();
-    },
-    [auth?.readonly_token_enabled, connectWs, refreshAll, refreshConfigAndBalances]
-  );
-
-  const logout = useCallback(async () => {
-    try {
-      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
-    } catch {
-      // ignore
-    }
-    sessionStorage.removeItem('aimp_token');
+  const reloadSession = useCallback(() => {
+    authLockedRef.current = true;
     closeWs();
-    setAuthLocked(true);
-    setAuth((prev) => (prev ? { ...prev, authenticated: false, role: null, can_write: false } : prev));
+    sessionStorage.removeItem('aimp_token');
+    localStorage.setItem('aimp_session_changed', String(Date.now()));
+    window.location.reload();
   }, [closeWs]);
 
+  const login = useCallback(async (password: string) => {
+    await apiJson('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    reloadSession();
+  }, [reloadSession]);
+
+  const logout = useCallback(async () => {
+    await apiJson('/api/v1/auth/logout', { method: 'POST' });
+    reloadSession();
+  }, [reloadSession]);
+
   const clearLogs = useCallback(() => setLogs([]), []);
-  const canWrite = !auth?.protected || auth.can_write;
+  const canWrite = !!auth?.can_write;
 
   return (
     <AimpContext.Provider

@@ -77,6 +77,11 @@ impl<B: KernelBackend> McpServer<B> {
         json!({
             "tools": [
                 {
+                    "name": "aimp_whoami",
+                    "description": "Show this supervisor's authenticated user ID, role, execution permissions, quota limits, current usage and dispatch blocker. Never returns credentials.",
+                    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                },
+                {
                     "name": "aimp_cluster_status",
                     "description": "Inspect AIMP cluster overview, online compute nodes, container runtimes (Docker/WSL/Host), active resource leases, and SHA-256 audit chain integrity.",
                     "inputSchema": {
@@ -348,6 +353,7 @@ impl<B: KernelBackend> McpServer<B> {
 
     async fn call_tool(&self, name: &str, args: Value) -> Result<Value, String> {
         match name {
+            "aimp_whoami" => self.backend.whoami().await.map_err(|e| e.to_string()),
             "aimp_cluster_status" => {
                 let overview = self
                     .backend
@@ -556,7 +562,18 @@ impl<B: KernelBackend> McpServer<B> {
                     .audit_records()
                     .await
                     .map_err(|e| e.to_string())?;
-                let chain_valid = AuditLedger::verify_records(&records).is_ok();
+                let identity = self.backend.whoami().await.map_err(|e| e.to_string())?;
+                let filtered_chain = identity["role"] == "supervisor";
+                // Only the kernel has the complete chain for a supervisor's filtered view.
+                let chain_valid = if filtered_chain {
+                    self.backend
+                        .overview()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .audit_verified
+                } else {
+                    AuditLedger::verify_records(&records).is_ok()
+                };
                 let filter_task = args.get("task_id").and_then(Value::as_str);
                 let limit = args
                     .get("limit")
@@ -573,6 +590,7 @@ impl<B: KernelBackend> McpServer<B> {
                     .collect();
                 Ok(json!({
                     "chain_verified": chain_valid,
+                    "verified_by": if filtered_chain { "kernel" } else { "mcp" },
                     "returned": filtered.len(),
                     "records": filtered
                 }))
@@ -801,7 +819,7 @@ mod tests {
             .await
             .unwrap();
         let r2: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 17);
 
         // 4. tools/call -> aimp_compile_and_submit
         let compile_call = json!({

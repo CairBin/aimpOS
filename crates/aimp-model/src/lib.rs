@@ -16,7 +16,7 @@ pub use config::{
     builtin_model_presets, mask_secret, save_config_to_toml, AimpConfig, ConfigError,
     KernelSection, LoadedTierStatus, ModelProviderPreset, ModelSlotConfig, ModelsSection,
     NodeSection, NotificationProviderKind, NotificationSection, ProviderKind, StorageBackendKind,
-    StorageSection, EXAMPLE_CONFIG_TOML,
+    StorageSection, SupervisorAccount, SupervisorLimits, EXAMPLE_CONFIG_TOML,
 };
 pub use provider::{
     parse_openai_sse_line, AnthropicProvider, ChatMessage, GeminiProvider, LlmProvider, LlmRequest,

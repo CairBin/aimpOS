@@ -65,7 +65,18 @@ fn sanitize_slug(raw: &str) -> String {
 pub fn graph_deliverable_dir(root: &Path, graph_id: Uuid, title: &str) -> PathBuf {
     let short = &graph_id.simple().to_string()[..8];
     let slug = sanitize_slug(title);
-    root.join(format!("{short}_{slug}"))
+    let dir = root.join(format!("{}_{slug}", graph_id.simple()));
+    // Old installations used an eight-character prefix. Only reuse a directory
+    // when its index identifies this exact graph, even for client-chosen UUIDs.
+    if !dir.exists() {
+        let legacy = root.join(format!("{short}_{slug}"));
+        if std::fs::read_to_string(legacy.join("INDEX.md")).is_ok_and(|index| {
+            index.lines().nth(2) == Some(&format!("- Graph ID: `{graph_id}`"))
+        }) {
+            return legacy;
+        }
+    }
+    dir
 }
 
 /// Persists a completed squad's deliverable to disk as readable `.md` (plus extracted `.html`

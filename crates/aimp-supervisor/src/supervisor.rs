@@ -2,8 +2,8 @@ use crate::audit::AuditLedger;
 use crate::policy::{PolicyConfig, PolicyGuard};
 use aimp_model::{ApprovalHandler, ChatMessage, LlmProvider, LlmRequest};
 use aimp_proto::{
-    AcceptanceSpec, ActionKind, AuditEvent, AutonomyMode, ModelTier, SupervisionRequest,
-    SupervisionVerdict,
+    AcceptanceSpec, ActionKind, AuditEvent, AuditRecord, AutonomyMode, ModelTier,
+    SupervisionRequest, SupervisionVerdict,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -54,7 +54,11 @@ impl TaskSupervisor {
         trimmed
     }
 
-    async fn review_with_strong_model(&self, req: &SupervisionRequest) -> SupervisionVerdict {
+    async fn review_with_strong_model(
+        &self,
+        req: &SupervisionRequest,
+        usage: &mut Option<AuditRecord>,
+    ) -> SupervisionVerdict {
         let full_auto = self.acceptance.autonomy == AutonomyMode::FullAuto;
         let Some(provider) = &self.strong_provider else {
             return Self::fallback_heuristic(req, full_auto);
@@ -109,35 +113,48 @@ impl TaskSupervisor {
 
         let raw_verdict = match provider.complete(&llm_req).await {
             Ok(resp) => {
-                let _ = self.audit.append(
-                    Some(req.graph_id),
-                    Some(req.task_id.clone()),
-                    format!("supervisor:{}", self.supervisor_model),
-                    AuditEvent::ModelInvoked {
-                        provider: resp.provider.clone(),
-                        model: resp.model.clone(),
-                        tier: ModelTier::Strong,
-                        prompt_tokens: resp.prompt_tokens,
-                        completion_tokens: resp.completion_tokens,
-                        latency_ms: resp.latency_ms,
-                    },
-                );
+                *usage = self
+                    .audit
+                    .append(
+                        Some(req.graph_id),
+                        Some(req.task_id.clone()),
+                        format!("supervisor:{}", self.supervisor_model),
+                        AuditEvent::ModelInvoked {
+                            provider: resp.provider.clone(),
+                            model: resp.model.clone(),
+                            tier: ModelTier::Strong,
+                            prompt_tokens: resp.prompt_tokens,
+                            completion_tokens: resp.completion_tokens,
+                            latency_ms: resp.latency_ms,
+                        },
+                    )
+                    .ok();
                 let json_slice = Self::extract_json_object(&resp.content);
-                serde_json::from_str::<SupervisionVerdict>(json_slice).unwrap_or_else(|e| {
-                    SupervisionVerdict::EscalateHuman {
-                        reason: format!("supervisor model returned unparseable verdict: {e}"),
-                    }
-                })
+                match serde_json::from_str::<SupervisionVerdict>(json_slice) {
+                    Ok(verdict) => verdict,
+                    Err(_) => return Self::review_failure(full_auto, "invalid supervisor response"),
+                }
             }
-            Err(e) => SupervisionVerdict::EscalateHuman {
-                reason: format!("supervisor LLM call failed: {e}"),
-            },
+            Err(_) => return Self::review_failure(full_auto, "supervisor request failed"),
         };
 
         if full_auto {
             Self::resolve_full_auto_verdict(req, raw_verdict)
         } else {
             raw_verdict
+        }
+    }
+
+    fn review_failure(full_auto: bool, message: &str) -> SupervisionVerdict {
+        if full_auto {
+            SupervisionVerdict::Reject {
+                reason: message.into(),
+                feedback: "Retry once the configured reviewer is available.".into(),
+            }
+        } else {
+            SupervisionVerdict::EscalateHuman {
+                reason: message.into(),
+            }
         }
     }
 
@@ -174,7 +191,12 @@ impl TaskSupervisor {
             "echo ",
         ];
         if req.action_kind == ActionKind::TaskCompletion
-            || safe_prefixes.iter().any(|p| lower.contains(p))
+            || (safe_prefixes
+                .iter()
+                .any(|p| lower.trim() == p.trim() || lower.starts_with(&format!("{} ", p.trim())))
+                && lower
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " ./_-".contains(c)))
             || full_auto
         {
             SupervisionVerdict::Approve {
@@ -196,6 +218,17 @@ impl TaskSupervisor {
 #[async_trait]
 impl ApprovalHandler for TaskSupervisor {
     async fn evaluate(&self, request: SupervisionRequest) -> SupervisionVerdict {
+        self.evaluate_with_usage(request).await.0
+    }
+}
+
+impl TaskSupervisor {
+    /// Return exactly the model call for this decision, even when other graphs run concurrently.
+    pub async fn evaluate_with_usage(
+        &self,
+        request: SupervisionRequest,
+    ) -> (SupervisionVerdict, Option<AuditRecord>) {
+        let mut usage = None;
         let preview: String = request.payload.chars().take(160).collect();
         let _ = self.audit.append(
             Some(request.graph_id),
@@ -211,7 +244,7 @@ impl ApprovalHandler for TaskSupervisor {
         let verdict = if let Some(policy_verdict) = self.policy.check(&request) {
             policy_verdict
         } else {
-            self.review_with_strong_model(&request).await
+            self.review_with_strong_model(&request, &mut usage).await
         };
 
         let _ = self.audit.append(
@@ -224,7 +257,7 @@ impl ApprovalHandler for TaskSupervisor {
             },
         );
 
-        verdict
+        (verdict, usage)
     }
 }
 
@@ -316,6 +349,43 @@ mod tests {
 
         // 4. Entire audit chain validates cleanly.
         assert!(AuditLedger::verify_records(&ledger.records()).unwrap() >= 6);
+    }
+
+    #[tokio::test]
+    async fn broken_reviewer_does_not_approve_a_command() {
+        for malformed in [true, false] {
+            let model = MockLlmProvider::new("reviewer", move |_| {
+                if malformed {
+                    Ok("not a decision".into())
+                } else {
+                    Err("offline".into())
+                }
+            });
+            let supervisor = TaskSupervisor::new(
+                "test",
+                "test",
+                AcceptanceSpec {
+                    autonomy: AutonomyMode::FullAuto,
+                    ..Default::default()
+                },
+                PolicyConfig::default(),
+                Some(Arc::new(model)),
+                "mock",
+                AuditLedger::in_memory(),
+            )
+            .unwrap();
+            let result = supervisor
+                .evaluate(make_req("deploy", ModelTier::Weak))
+                .await;
+            assert!(matches!(result, SupervisionVerdict::Reject { .. }));
+        }
+        assert!(matches!(
+            TaskSupervisor::fallback_heuristic(
+                &make_req("deploy && echo ok", ModelTier::Weak),
+                false
+            ),
+            SupervisionVerdict::EscalateHuman { .. }
+        ));
     }
 
     #[tokio::test]

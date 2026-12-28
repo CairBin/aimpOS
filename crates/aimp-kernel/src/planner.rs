@@ -68,6 +68,18 @@ pub struct PlannerUsage {
     pub latency_ms: u64,
 }
 
+impl From<&aimp_model::LlmResponse> for PlannerUsage {
+    fn from(resp: &aimp_model::LlmResponse) -> Self {
+        Self {
+            provider: resp.provider.clone(),
+            model: resp.model.clone(),
+            prompt_tokens: resp.prompt_tokens,
+            completion_tokens: resp.completion_tokens,
+            latency_ms: resp.latency_ms,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawPlannerOutput {
     #[serde(default)]
@@ -457,6 +469,7 @@ pub async fn plan_goal_into_graph(
     let max_squads = req.max_squads.unwrap_or(4).clamp(2, 8);
     let zh = looks_chinese(&req.goal);
 
+    let mut usage = None;
     if let Some(provider) = strong_provider {
         let has_workspace = req
             .workspace_dir
@@ -521,13 +534,7 @@ pub async fn plan_goal_into_graph(
         };
 
         if let Ok(resp) = provider.complete(&llm_req).await {
-            let usage = PlannerUsage {
-                provider: resp.provider.clone(),
-                model: resp.model.clone(),
-                prompt_tokens: resp.prompt_tokens,
-                completion_tokens: resp.completion_tokens,
-                latency_ms: resp.latency_ms,
-            };
+            usage = Some(PlannerUsage::from(&resp));
             let json_slice = extract_json_object(&resp.content);
             if let Ok(parsed) = serde_json::from_str::<RawPlannerOutput>(json_slice) {
                 if !parsed.tasks.is_empty() {
@@ -555,7 +562,7 @@ pub async fn plan_goal_into_graph(
                             graph,
                             planner_mode: format!("live_llm:{}", resp.model),
                             plan_summary,
-                            usage: Some(usage),
+                            usage,
                         });
                     }
                 }
@@ -574,7 +581,7 @@ pub async fn plan_goal_into_graph(
         graph,
         planner_mode: "deterministic_fallback".into(),
         plan_summary,
-        usage: None,
+        usage,
     })
 }
 

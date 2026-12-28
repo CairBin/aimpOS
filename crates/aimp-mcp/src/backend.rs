@@ -23,6 +23,7 @@ pub enum McpBackendError {
 
 #[async_trait]
 pub trait KernelBackend: Send + Sync {
+    async fn whoami(&self) -> Result<Value, McpBackendError>;
     async fn overview(&self) -> Result<ClusterOverview, McpBackendError>;
     async fn list_nodes(&self) -> Result<Vec<NodeInfo>, McpBackendError>;
     async fn list_leases(&self) -> Result<Value, McpBackendError>;
@@ -114,6 +115,17 @@ impl HttpKernelClient {
 
 #[async_trait]
 impl KernelBackend for HttpKernelClient {
+    async fn whoami(&self) -> Result<Value, McpBackendError> {
+        let resp = self
+            .apply_auth(
+                self.client
+                    .get(format!("{}/api/v1/auth/whoami", self.base_url)),
+            )
+            .send()
+            .await?;
+        Self::parse_json(resp).await
+    }
+
     async fn overview(&self) -> Result<ClusterOverview, McpBackendError> {
         let resp = self
             .apply_auth(
@@ -346,6 +358,12 @@ impl DirectKernelBackend {
 
 #[async_trait]
 impl KernelBackend for DirectKernelBackend {
+    async fn whoami(&self) -> Result<Value, McpBackendError> {
+        Ok(
+            json!({"auth_mode":"in_process", "role":"admin", "user_id":"admin", "can_write":true, "can_execute":true}),
+        )
+    }
+
     async fn overview(&self) -> Result<ClusterOverview, McpBackendError> {
         Ok(self.engine.overview())
     }

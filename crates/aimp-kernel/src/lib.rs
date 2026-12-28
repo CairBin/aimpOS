@@ -1,11 +1,16 @@
+#[cfg(test)]
+mod account_tests;
 pub mod api;
 pub mod artifacts;
+mod auth;
 pub mod bench;
 pub mod engine;
 pub mod milestone;
 pub mod notifier;
 pub mod object_store;
 pub mod planner;
+#[cfg(test)]
+mod quota_tests;
 pub mod scheduler;
 pub mod store;
 pub mod swarm;
@@ -17,7 +22,7 @@ pub use bench::{
     run_runtime_benchmark, BenchWorkerSample, RuntimeBenchReport, RuntimeBenchRequest,
 };
 pub use engine::{
-    bump_iteration_title, compute_line_diff, split_version_family, AssetDiffRequest,
+    bump_iteration_title, compute_line_diff, split_version_family, AccountQuota, AssetDiffRequest,
     AssetDiffResponse, AssetDiffStats, AssetItem, ClusterOverview, CostSummary, DiffLine,
     DiffLineKind, DoctorCheck, DoctorReport, DoctorStatus, FallbackSlotInput, FollowUpRequest,
     GcReport, GraphSummary, KernelEngine, KernelError, LiveLogEntry, MaskedModelSlotView,

@@ -1,3 +1,7 @@
+mod quota;
+pub use quota::AccountQuota;
+use quota::{occupies_slot, UsageBook};
+use crate::auth::Supervisor;
 use crate::artifacts::{
     archive_task_deliverable, build_zip_archive, extract_html_document, graph_deliverable_dir,
     list_graph_deliverables, read_graph_deliverable, strip_node_prefix, GraphDeliverables,
@@ -19,9 +23,9 @@ use crate::scheduler::{CreateScheduleRequest, ScheduleRegistry, ScheduledJob};
 use crate::store::{SqliteStateStore, StoreError, UsageRecord};
 use aimp_model::{
     builtin_model_presets, estimate_cost_usd, extract_origin, fetch_provider_balances, mask_secret,
-    save_config_to_toml, AimpConfig, ApprovalHandler, BalanceStatus, ChatMessage, LlmProvider,
-    LlmRequest, ModelProviderPreset, ModelSlotConfig, NotificationProviderKind,
-    ProviderBalanceInfo, ProviderKind, StorageBackendKind,
+    save_config_to_toml, AimpConfig, BalanceStatus, ChatMessage, LlmProvider, LlmRequest,
+    ModelProviderPreset, ModelSlotConfig, NotificationProviderKind, ProviderBalanceInfo,
+    ProviderKind, StorageBackendKind,
 };
 use aimp_proto::{
     decode_base64, ActionKind, ArtifactFileEntry, ArtifactFilePayload, AuditEvent, AutonomyMode,
@@ -47,6 +51,12 @@ const MAX_BUFFERED_LOGS: usize = 500;
 pub enum KernelError {
     #[error("invalid task graph: {0}")]
     InvalidGraph(#[from] IrValidationError),
+    #[error("graph id already submitted: {0}")]
+    DuplicateGraph(Uuid),
+    #[error("this supervisor is not allowed to execute code or use worker files")]
+    ExecutionDenied,
+    #[error("supervisor quota exceeded: {0}")]
+    QuotaExceeded(&'static str),
     #[error("graph not found: {0}")]
     GraphNotFound(Uuid),
     #[error("process not found: {0}")]
@@ -110,6 +120,8 @@ pub struct CostSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterOverview {
+    #[serde(default)]
+    pub account_quotas: Vec<AccountQuota>,
     pub persistence: String,
     #[serde(default)]
     pub storage_backend: String,
@@ -178,6 +190,8 @@ pub struct GcReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphSummary {
+    #[serde(default)]
+    pub owner_id: Option<String>,
     pub graph_id: Uuid,
     pub title: String,
     pub created_at: DateTime<Utc>,
@@ -550,7 +564,19 @@ struct ConnectedNode {
     tx: mpsc::UnboundedSender<KernelToNode>,
 }
 
+struct ReadyTask {
+    pid: ProcessId,
+    graph_id: Uuid,
+    task_id: String,
+    prev_node: Option<NodeId>,
+    is_orphan: bool,
+    submitted: DateTime<Utc>,
+}
+
 struct KernelInner {
+    // Last successful owner across dispatch passes. None is the system queue.
+    schedule_lock: std::sync::Mutex<Option<String>>,
+    accounts: RwLock<Option<BTreeMap<String, aimp_model::SupervisorAccount>>>,
     nodes: RwLock<HashMap<NodeId, ConnectedNode>>,
     graphs: RwLock<HashMap<Uuid, TaskGraph>>,
     archived_graphs: RwLock<HashSet<Uuid>>,
@@ -561,7 +587,7 @@ struct KernelInner {
     pending_approvals: RwLock<HashMap<Uuid, PendingHumanApproval>>,
     logs: RwLock<VecDeque<LiveLogEntry>>,
     log_tx: broadcast::Sender<LiveLogEntry>,
-    usage: RwLock<Vec<UsageRecord>>,
+    usage: RwLock<UsageBook>,
     leases: LeaseManager,
     audit: AuditLedger,
     store: Option<SqliteStateStore>,
@@ -590,10 +616,103 @@ struct KernelInner {
 /// - Binds an autonomous TaskSupervisor & SHA-256 AuditLedger to every task
 #[derive(Clone)]
 pub struct KernelEngine {
+    // A request clone shares the cluster, but never changes another caller's identity.
+    supervisor: Option<Supervisor>,
     inner: Arc<KernelInner>,
 }
 
 impl KernelEngine {
+    pub(crate) fn scoped(&self, supervisor: Option<Supervisor>) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            supervisor,
+        }
+    }
+
+    fn actor(&self, fallback: &str) -> String {
+        self.supervisor
+            .as_ref()
+            .map(|s| format!("user:{}", s.id))
+            .unwrap_or_else(|| fallback.into())
+    }
+
+    fn restricted_execution(&self) -> bool {
+        self.supervisor.as_ref().is_some_and(|s| !s.allow_execution)
+    }
+
+    fn text_only(unit: &TaskUnit) -> bool {
+        use aimp_proto::RuntimeSpec;
+        matches!(unit.worker, WorkerKind::LlmApi { .. })
+            && match &unit.runtime {
+                RuntimeSpec::HostProcess { workdir: None, env } => env.is_empty(),
+                RuntimeSpec::Mock => true,
+                _ => false,
+            }
+            && unit.git_worktree.is_none()
+            && unit.acceptance.verify_commands.is_empty()
+            && unit.resource_claims.is_empty()
+    }
+
+    fn visible(&self, graph: &TaskGraph) -> bool {
+        self.supervisor
+            .as_ref()
+            .is_none_or(|s| graph.owner_id.as_ref() == Some(&s.id))
+    }
+
+    // Missing ownership is reserved for the system and legacy data. Never resolve it from a client.
+    pub(crate) fn can_access_graph(&self, id: Uuid) -> bool {
+        self.supervisor.is_none()
+            || self
+                .inner
+                .graphs
+                .read()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|g| self.visible(g))
+    }
+
+    fn check_process(&self, id: ProcessId) -> Result<(), KernelError> {
+        if self.supervisor.is_none() {
+            return Ok(());
+        }
+        let graph = self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .get(&id)
+            .map(|p| p.graph_id);
+        if graph.is_some_and(|gid| self.can_access_graph(gid)) {
+            Ok(())
+        } else {
+            Err(KernelError::ProcessNotFound(id))
+        }
+    }
+
+    pub(crate) fn visible_log(&self, log: &LiveLogEntry) -> bool {
+        self.supervisor.is_none()
+            || log
+                .process_id
+                .is_some_and(|pid| self.check_process(pid).is_ok())
+    }
+
+    pub(crate) fn visible_leases(&self) -> Vec<aimp_workspace::Lease> {
+        let mut leases = self.inner.leases.active_leases();
+        if self.supervisor.is_some() {
+            leases.retain(|l| l.owner.strip_prefix("proc:").and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|pid| self.check_process(pid).is_ok()));
+        }
+        leases
+    }
+
+    pub(crate) fn visible_audit(&self) -> Vec<aimp_proto::AuditRecord> {
+        let mut records = self.inner.audit.records();
+        if self.supervisor.is_some() {
+            records.retain(|r| r.graph_id.is_some_and(|id| self.can_access_graph(id)));
+        }
+        records
+    }
+
     pub fn new(
         audit: AuditLedger,
         strong_provider: Option<Arc<dyn LlmProvider>>,
@@ -605,7 +724,10 @@ impl KernelEngine {
         let default_obj_store: Arc<dyn ObjectStore> =
             Arc::new(LocalObjectStore::new(&deliverables_root));
         Self {
+            supervisor: None,
             inner: Arc::new(KernelInner {
+                schedule_lock: std::sync::Mutex::new(None),
+                accounts: RwLock::new(None),
                 nodes: RwLock::new(HashMap::new()),
                 graphs: RwLock::new(HashMap::new()),
                 archived_graphs: RwLock::new(HashSet::new()),
@@ -616,7 +738,7 @@ impl KernelEngine {
                 pending_approvals: RwLock::new(HashMap::new()),
                 logs: RwLock::new(VecDeque::with_capacity(MAX_BUFFERED_LOGS)),
                 log_tx,
-                usage: RwLock::new(Vec::new()),
+                usage: RwLock::new(UsageBook::default()),
                 leases: LeaseManager::new(),
                 audit,
                 store: None,
@@ -719,10 +841,13 @@ impl KernelEngine {
             ScheduleRegistry::open_file("aimp-schedules.json")
         };
         Ok(Self {
+            supervisor: None,
             inner: Arc::new(KernelInner {
+                schedule_lock: std::sync::Mutex::new(None),
+                accounts: RwLock::new(None),
                 nodes: RwLock::new(HashMap::new()),
                 graphs: RwLock::new(snapshot.graphs),
-                archived_graphs: RwLock::new(HashSet::new()),
+                archived_graphs: RwLock::new(snapshot.archived_graphs),
                 milestones: RwLock::new(HashMap::new()),
                 processes: RwLock::new(processes),
                 task_units: RwLock::new(snapshot.task_units),
@@ -730,7 +855,7 @@ impl KernelEngine {
                 pending_approvals: RwLock::new(HashMap::new()),
                 logs: RwLock::new(VecDeque::with_capacity(MAX_BUFFERED_LOGS)),
                 log_tx,
-                usage: RwLock::new(snapshot.usage_records),
+                usage: RwLock::new(UsageBook::restore(snapshot.usage_records)),
                 leases: LeaseManager::new(),
                 audit,
                 store: Some(store),
@@ -874,6 +999,7 @@ impl KernelEngine {
     /// Attaches the loaded `AimpConfig` to the kernel for masked runtime inspection,
     /// provider balance polling, and live storage/model hot-reconfiguration.
     pub fn attach_runtime_config(&self, cfg: AimpConfig, source: Option<String>) {
+        self.set_accounts(&cfg.kernel.supervisors);
         *self.inner.runtime_config.write().unwrap() = cfg;
         *self.inner.config_source.write().unwrap() =
             source.unwrap_or_else(|| "<defaults>".to_string());
@@ -928,7 +1054,9 @@ impl KernelEngine {
     }
 
     pub fn recent_logs(&self) -> Vec<LiveLogEntry> {
-        self.inner.logs.read().unwrap().iter().cloned().collect()
+        let mut logs: Vec<_> = self.inner.logs.read().unwrap().iter().cloned().collect();
+        logs.retain(|log| self.visible_log(log));
+        logs
     }
 
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LiveLogEntry> {
@@ -949,6 +1077,7 @@ impl KernelEngine {
     ) {
         let estimated_cost_usd = estimate_cost_usd(&model, prompt_tokens, completion_tokens);
         let rec = UsageRecord {
+            owner_id: self.owner_for_usage(graph_id),
             timestamp: Utc::now(),
             graph_id,
             task_id: task_id.clone(),
@@ -960,12 +1089,7 @@ impl KernelEngine {
             latency_ms,
             estimated_cost_usd,
         };
-        if let Some(store) = &self.inner.store {
-            if let Err(err) = store.record_usage(&rec) {
-                warn!("failed to persist usage record: {err}");
-            }
-        }
-        self.inner.usage.write().unwrap().push(rec);
+        self.save_usage(rec);
         let _ = self.inner.audit.append(
             graph_id,
             task_id,
@@ -997,7 +1121,16 @@ impl KernelEngine {
         }
 
         let mut grouped: BTreeMap<(String, String), Acc> = BTreeMap::new();
-        for r in records.iter() {
+        let mut total_calls = 0;
+        for r in &records.records {
+            if self
+                .supervisor
+                .as_ref()
+                .is_some_and(|s| r.owner_id.as_ref() != Some(&s.id))
+            {
+                continue;
+            }
+            total_calls += 1;
             total_prompt += r.prompt_tokens;
             total_completion += r.completion_tokens;
             total_cost += r.estimated_cost_usd;
@@ -1029,7 +1162,7 @@ impl KernelEngine {
             .collect();
 
         CostSummary {
-            total_calls: records.len(),
+            total_calls,
             total_prompt_tokens: total_prompt,
             total_completion_tokens: total_completion,
             total_tokens: total_prompt + total_completion,
@@ -1054,6 +1187,7 @@ impl KernelEngine {
         metrics: NodeMetrics,
         tx: mpsc::UnboundedSender<KernelToNode>,
     ) -> Uuid {
+        let schedule = self.inner.schedule_lock.lock().unwrap();
         let session_id = Uuid::new_v4();
         let info = NodeInfo {
             node_id: node_id.clone(),
@@ -1078,12 +1212,64 @@ impl KernelEngine {
             "kernel",
             format!("node '{name}' ({node_id}) connected to relay"),
         );
+        drop(schedule);
         self.schedule_ready_tasks();
         session_id
     }
 
-    pub fn heartbeat(&self, node_id: &str, metrics: NodeMetrics) {
+    pub(crate) fn current_node_channel(
+        &self,
+        node_id: &str,
+        channel: &mpsc::UnboundedSender<KernelToNode>,
+    ) -> bool {
+        self.inner
+            .nodes
+            .read()
+            .unwrap()
+            .get(node_id)
+            .is_some_and(|node| node.tx.same_channel(channel))
+    }
+
+    pub(crate) fn accepts_node_event(
+        &self,
+        node_id: &str,
+        pid: Option<ProcessId>,
+        task: Option<(Uuid, &str)>,
+    ) -> bool {
+        let procs = self.inner.processes.read().unwrap();
+        let assigned = |p: &ProcessRecord| {
+            p.node_id.as_deref() == Some(node_id)
+                && matches!(
+                    p.state,
+                    ProcessState::Running
+                        | ProcessState::Scheduled
+                        | ProcessState::WaitingApproval
+                        | ProcessState::Migrating
+                )
+                && task.is_none_or(|(gid, tid)| p.graph_id == gid && p.task_id == tid)
+        };
+        match pid {
+            Some(id) => procs.get(&id).is_some_and(assigned),
+            None => task.is_some() && procs.values().any(assigned),
+        }
+    }
+
+    pub fn heartbeat(&self, node_id: &str, mut metrics: NodeMetrics) {
+        let schedule = self.inner.schedule_lock.lock().unwrap();
+        // A heartbeat can arrive before a worker starts the jobs just assigned to it.
+        let reserved = self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|p| p.node_id.as_deref() == Some(node_id) && occupies_slot(p.state))
+            .count() as u32;
+        metrics.active_processes = metrics.active_processes.max(reserved);
+        let available = |m: &NodeMetrics| m.max_processes.saturating_sub(m.active_processes);
+        let mut gained_slots = false;
         if let Some(node) = self.inner.nodes.write().unwrap().get_mut(node_id) {
+            gained_slots = available(&metrics) > available(&node.info.metrics);
             node.info.metrics = metrics;
             node.info.last_heartbeat = Utc::now();
             node.info.online = true;
@@ -1091,9 +1277,14 @@ impl KernelEngine {
                 let _ = store.save_node_snapshot(&node.info);
             }
         }
+        drop(schedule);
+        if gained_slots {
+            self.schedule_ready_tasks();
+        }
     }
 
     pub fn mark_node_offline(&self, node_id: &str) -> usize {
+        let schedule = self.inner.schedule_lock.lock().unwrap();
         {
             let mut nodes = self.inner.nodes.write().unwrap();
             if let Some(node) = nodes.get_mut(node_id) {
@@ -1116,7 +1307,7 @@ impl KernelEngine {
         {
             let mut procs = self.inner.processes.write().unwrap();
             for proc in procs.values_mut() {
-                if proc.node_id.as_deref() == Some(node_id) && !proc.state.is_terminal() {
+                if proc.node_id.as_deref() == Some(node_id) && occupies_slot(proc.state) {
                     proc.state = ProcessState::Orphaned;
                     proc.updated_at = Utc::now();
                     orphaned.push(proc.clone());
@@ -1157,6 +1348,7 @@ impl KernelEngine {
             format!("node '{node_id}' went offline (orphaned={})", orphaned.len()),
         );
 
+        drop(schedule);
         if !orphaned.is_empty() {
             warn!(
                 %node_id,
@@ -1169,33 +1361,22 @@ impl KernelEngine {
     }
 
     pub fn submit_graph(&self, graph: TaskGraph) -> Result<Vec<ProcessRecord>, KernelError> {
+        self.check_budget()?;
+        self.submit_admitted_graph(graph)
+    }
+
+    fn submit_admitted_graph(
+        &self,
+        mut graph: TaskGraph,
+    ) -> Result<Vec<ProcessRecord>, KernelError> {
         graph.validate()?;
-
-        let graph_id = graph.graph_id;
-        if let Some(store) = &self.inner.store {
-            store.save_graph(&graph)?;
+        graph.owner_id = self.supervisor.as_ref().map(|s| s.id.clone());
+        if self.restricted_execution() && graph.units.iter().any(|unit| !Self::text_only(unit)) {
+            return Err(KernelError::ExecutionDenied);
         }
-
-        let _ = self.inner.audit.append(
-            Some(graph_id),
-            None,
-            "compiler",
-            AuditEvent::GraphSubmitted {
-                title: graph.title.clone(),
-                unit_count: graph.units.len(),
-            },
-        );
-        self.push_log(
-            None,
-            None,
-            "kernel",
-            format!(
-                "submitted graph '{}' ({} units)",
-                graph.title,
-                graph.units.len()
-            ),
-        );
-
+        let graph_id = graph.graph_id;
+        let mut records = Vec::with_capacity(graph.units.len());
+        let mut supervisors = Vec::with_capacity(graph.units.len());
         let now = Utc::now();
         for unit in &graph.units {
             let pid = Uuid::new_v4();
@@ -1236,24 +1417,48 @@ impl KernelEngine {
             )
             .map_err(|e| KernelError::SupervisorInit(e.to_string()))?;
 
-            if let Some(store) = &self.inner.store {
-                store.save_process(&rec, unit)?;
-            }
-
-            self.inner
-                .supervisors
-                .write()
-                .unwrap()
-                .insert(format!("{graph_id}:{}", unit.id), sup);
-            self.inner
-                .task_units
-                .write()
-                .unwrap()
-                .insert(pid, unit.clone());
-            self.inner.processes.write().unwrap().insert(pid, rec);
+            records.push(rec);
+            supervisors.push((format!("{graph_id}:{}", unit.id), sup));
         }
 
+        // Publish processes last, so even a concurrent scheduler sees complete metadata.
+        let _schedule = self.inner.schedule_lock.lock().unwrap();
+        if self.inner.graphs.read().unwrap().contains_key(&graph_id) {
+            return Err(KernelError::DuplicateGraph(graph_id));
+        }
+        if let Some(store) = &self.inner.store {
+            store.save_submission(&graph, &records)?;
+        }
+        let _ = self.inner.audit.append(
+            Some(graph_id),
+            None,
+            self.actor("compiler"),
+            AuditEvent::GraphSubmitted {
+                title: graph.title.clone(),
+                unit_count: graph.units.len(),
+            },
+        );
+        let submitted = format!(
+            "submitted graph '{}' ({} units)",
+            graph.title,
+            graph.units.len()
+        );
+        let first_pid = records.first().map(|p| p.process_id);
+        self.inner.supervisors.write().unwrap().extend(supervisors);
+        self.inner.task_units.write().unwrap().extend(
+            records
+                .iter()
+                .zip(&graph.units)
+                .map(|(p, unit)| (p.process_id, unit.clone())),
+        );
         self.inner.graphs.write().unwrap().insert(graph_id, graph);
+        self.inner
+            .processes
+            .write()
+            .unwrap()
+            .extend(records.into_iter().map(|p| (p.process_id, p)));
+        self.push_log(first_pid, None, "kernel", submitted);
+        drop(_schedule);
         self.schedule_ready_tasks();
 
         Ok(self.graph_processes(graph_id))
@@ -1264,13 +1469,18 @@ impl KernelEngine {
         process_id: ProcessId,
         reason: impl Into<String>,
     ) -> Result<ProcessRecord, KernelError> {
+        self.check_process(process_id)?;
         let reason = reason.into();
+        let schedule = self.inner.schedule_lock.lock().unwrap();
         let (updated, assigned_node) = {
             let mut procs = self.inner.processes.write().unwrap();
             let proc = procs
                 .get_mut(&process_id)
                 .ok_or(KernelError::ProcessNotFound(process_id))?;
-            let node_id = proc.node_id.clone();
+            if proc.state.is_terminal() {
+                return Ok(proc.clone());
+            }
+            let node_id = proc.node_id.clone().filter(|_| occupies_slot(proc.state));
             proc.state = ProcessState::Killed;
             proc.error = Some(reason.clone());
             proc.updated_at = Utc::now();
@@ -1312,7 +1522,7 @@ impl KernelEngine {
         let _ = self.inner.audit.append(
             Some(updated.graph_id),
             Some(updated.task_id.clone()),
-            "operator",
+            self.actor("operator"),
             AuditEvent::ProcessFinished {
                 process_id,
                 final_state: ProcessState::Killed,
@@ -1326,6 +1536,7 @@ impl KernelEngine {
             format!("process killed: {reason}"),
         );
 
+        drop(schedule);
         self.schedule_ready_tasks();
         Ok(updated)
     }
@@ -1333,6 +1544,19 @@ impl KernelEngine {
     /// Manually (or automatically) resumes a `PausedQuota`, `Failed`, `Orphaned`, or `Killed`
     /// process back to `Pending` so the scheduler immediately re-dispatches it.
     pub fn resume_process(&self, process_id: ProcessId) -> Result<ProcessRecord, KernelError> {
+        self.check_process(process_id)?;
+        if self.restricted_execution()
+            && !self
+                .inner
+                .task_units
+                .read()
+                .unwrap()
+                .get(&process_id)
+                .is_some_and(Self::text_only)
+        {
+            return Err(KernelError::ExecutionDenied);
+        }
+        let schedule = self.inner.schedule_lock.lock().unwrap();
         let (updated, needs_supervisor) = {
             let mut procs = self.inner.processes.write().unwrap();
             let proc = procs
@@ -1343,6 +1567,7 @@ impl KernelEngine {
                 ProcessState::Running
                     | ProcessState::Scheduled
                     | ProcessState::Migrating
+                    | ProcessState::WaitingApproval
                     | ProcessState::Completed
             ) {
                 return Ok(proc.clone());
@@ -1387,6 +1612,7 @@ impl KernelEngine {
             "quota",
             "resumed hibernated/failed process -> Pending",
         );
+        drop(schedule);
         self.schedule_ready_tasks();
         Ok(updated)
     }
@@ -1397,7 +1623,7 @@ impl KernelEngine {
             let procs = self.inner.processes.read().unwrap();
             procs
                 .values()
-                .filter(|p| p.state == ProcessState::PausedQuota)
+                .filter(|p| p.state == ProcessState::PausedQuota && self.can_access_graph(p.graph_id))
                 .map(|p| p.process_id)
                 .collect()
         };
@@ -1466,7 +1692,30 @@ impl KernelEngine {
     }
 
     pub fn schedule_ready_tasks(&self) {
-        let candidates: Vec<(ProcessId, Uuid, String, Option<NodeId>, bool)> = {
+        // Concurrent submissions and worker completions must not dispatch the same PID twice.
+        let mut cursor = self.inner.schedule_lock.lock().unwrap();
+        let mut free_slots: u64 = self
+            .inner
+            .nodes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|n| n.info.online && !n.tx.is_closed())
+            .map(|n| {
+                u64::from(
+                    n.info
+                        .metrics
+                        .max_processes
+                        .saturating_sub(n.info.metrics.active_processes),
+                )
+            })
+            .sum();
+        if free_slots == 0 {
+            return;
+        }
+        let mut quotas = self.quota_snapshot(Utc::now());
+        let mut queues: BTreeMap<Option<String>, VecDeque<ReadyTask>> = BTreeMap::new();
+        {
             let procs = self.inner.processes.read().unwrap();
             let mut completed_by_graph: HashMap<Uuid, HashSet<String>> = HashMap::new();
             for p in procs.values() {
@@ -1479,7 +1728,7 @@ impl KernelEngine {
             }
 
             let units = self.inner.task_units.read().unwrap();
-            let mut ready = Vec::new();
+            let graphs = self.inner.graphs.read().unwrap();
             for p in procs.values() {
                 let is_orphan = p.state == ProcessState::Orphaned;
                 if p.state != ProcessState::Pending && !is_orphan {
@@ -1492,179 +1741,241 @@ impl KernelEngine {
                         .iter()
                         .all(|d| completed.map(|s| s.contains(d)).unwrap_or(false));
                     if deps_met {
-                        ready.push((
-                            p.process_id,
-                            p.graph_id,
-                            p.task_id.clone(),
-                            p.node_id.clone(),
-                            is_orphan,
-                        ));
+                        let Some(graph) = graphs.get(&p.graph_id) else {
+                            continue;
+                        };
+                        if let Some(id) = &graph.owner_id {
+                            let Some(quota) = quotas.get(id) else {
+                                continue;
+                            };
+                            if quota.blocked_by.is_some()
+                                || (!quota.can_execute && !Self::text_only(unit))
+                            {
+                                continue;
+                            }
+                        }
+                        queues
+                            .entry(graph.owner_id.clone())
+                            .or_default()
+                            .push_back(ReadyTask {
+                                pid: p.process_id,
+                                graph_id: p.graph_id,
+                                task_id: p.task_id.clone(),
+                                prev_node: p.node_id.clone(),
+                                is_orphan,
+                                submitted: p.created_at,
+                            });
                     }
                 }
             }
-            ready
-        };
+        }
 
-        for (pid, graph_id, task_id, prev_node, is_orphan) in candidates {
-            let Some(unit) = self.inner.task_units.read().unwrap().get(&pid).cloned() else {
-                continue;
-            };
-            let required_runtime = unit.runtime.kind();
-
-            let selected = {
-                let mut nodes = self.inner.nodes.write().unwrap();
-                let best_id = nodes
-                    .values()
-                    .filter(|n| {
-                        n.info.online
-                            && n.info.capabilities.runtimes.contains(&required_runtime)
-                            && n.info.metrics.active_processes < n.info.metrics.max_processes
-                            && unit
-                                .required_labels
-                                .iter()
-                                .all(|(k, v)| n.info.capabilities.labels.get(k) == Some(v))
-                    })
-                    .max_by(|a, b| {
-                        let score = |m: &NodeMetrics| -> f32 {
-                            (100.0 - m.cpu_usage_pct)
-                                + (m.free_memory_mb as f32 / 256.0)
-                                - (m.active_processes as f32 * 15.0)
-                        };
-                        score(&a.info.metrics)
-                            .partial_cmp(&score(&b.info.metrics))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|n| n.info.node_id.clone());
-
-                if let Some(nid) = best_id {
-                    let owner = format!("proc:{pid}");
-                    match self.inner.leases.acquire_batch(&owner, &unit.resource_claims) {
-                        Ok(leases) => {
-                            for lease in leases {
-                                let _ = self.inner.audit.append(
-                                    Some(graph_id),
-                                    Some(task_id.clone()),
-                                    "kernel",
-                                    AuditEvent::LeaseAcquired {
-                                        lease_id: lease.lease_id,
-                                        resource: lease.resource_id(),
-                                        owner: lease.owner,
-                                    },
-                                );
-                            }
-                            let node = nodes.get_mut(&nid).unwrap();
-                            node.info.metrics.active_processes += 1;
-                            Some((nid, node.tx.clone()))
+        let mut turns: VecDeque<_> = queues.into_iter().collect();
+        for (_, queue) in &mut turns {
+            queue
+                .make_contiguous()
+                .sort_by_key(|task| (task.submitted, task.graph_id, task.pid));
+        }
+        let offset = turns.partition_point(|(owner, _)| owner <= &*cursor);
+        turns.rotate_left(offset);
+        while let Some((owner, mut queue)) = turns.pop_front() {
+            // Skip an incompatible runtime or held lease without costing the user their turn.
+            while let Some(task) = queue.pop_front() {
+                if self.try_dispatch(task) {
+                    *cursor = owner.clone();
+                    free_slots -= 1;
+                    if free_slots == 0 {
+                        return;
+                    }
+                    if let Some(quota) = owner.as_ref().and_then(|id| quotas.get_mut(id)) {
+                        quota.active += 1;
+                        quota.refresh();
+                        if quota.blocked_by.is_some() {
+                            break;
                         }
-                        Err(err) => {
+                    }
+                    if !queue.is_empty() {
+                        turns.push_back((owner, queue));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn try_dispatch(&self, task: ReadyTask) -> bool {
+        let ReadyTask {
+            pid,
+            graph_id,
+            task_id,
+            prev_node,
+            is_orphan,
+            ..
+        } = task;
+        let Some(unit) = self.inner.task_units.read().unwrap().get(&pid).cloned() else {
+            return false;
+        };
+        let required_runtime = unit.runtime.kind();
+
+        let selected = {
+            let mut nodes = self.inner.nodes.write().unwrap();
+            let best_id = nodes
+                .values()
+                .filter(|n| {
+                    n.info.online
+                        && !n.tx.is_closed()
+                        && n.info.capabilities.runtimes.contains(&required_runtime)
+                        && n.info.metrics.active_processes < n.info.metrics.max_processes
+                        && unit
+                            .required_labels
+                            .iter()
+                            .all(|(k, v)| n.info.capabilities.labels.get(k) == Some(v))
+                })
+                .max_by(|a, b| {
+                    let score = |m: &NodeMetrics| -> f32 {
+                        (100.0 - m.cpu_usage_pct) + (m.free_memory_mb as f32 / 256.0)
+                            - (m.active_processes as f32 * 15.0)
+                    };
+                    score(&a.info.metrics)
+                        .partial_cmp(&score(&b.info.metrics))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|n| n.info.node_id.clone());
+
+            if let Some(nid) = best_id {
+                let owner = format!("proc:{pid}");
+                match self
+                    .inner
+                    .leases
+                    .acquire_batch(&owner, &unit.resource_claims)
+                {
+                    Ok(leases) => {
+                        for lease in leases {
                             let _ = self.inner.audit.append(
                                 Some(graph_id),
                                 Some(task_id.clone()),
                                 "kernel",
-                                AuditEvent::LeaseDenied {
-                                    resource: format!("{:?}", unit.resource_claims),
-                                    owner,
-                                    reason: err.to_string(),
+                                AuditEvent::LeaseAcquired {
+                                    lease_id: lease.lease_id,
+                                    resource: lease.resource_id(),
+                                    owner: lease.owner,
                                 },
                             );
-                            None
                         }
+                        let node = nodes.get_mut(&nid).unwrap();
+                        node.info.metrics.active_processes += 1;
+                        Some((nid, node.tx.clone()))
                     }
-                } else {
-                    None
+                    Err(err) => {
+                        let _ = self.inner.audit.append(
+                            Some(graph_id),
+                            Some(task_id.clone()),
+                            "kernel",
+                            AuditEvent::LeaseDenied {
+                                resource: format!("{:?}", unit.resource_claims),
+                                owner,
+                                reason: err.to_string(),
+                            },
+                        );
+                        None
+                    }
                 }
+            } else {
+                None
+            }
+        };
+
+        if let Some((target_node, tx)) = selected {
+            let updated_proc = {
+                let mut procs = self.inner.processes.write().unwrap();
+                let p = procs.get_mut(&pid).unwrap();
+                p.node_id = Some(target_node.clone());
+                p.state = if is_orphan {
+                    ProcessState::Migrating
+                } else {
+                    ProcessState::Scheduled
+                };
+                p.attempt += 1;
+                p.updated_at = Utc::now();
+                p.clone()
             };
 
-            if let Some((target_node, tx)) = selected {
-                let updated_proc = {
-                    let mut procs = self.inner.processes.write().unwrap();
-                    let p = procs.get_mut(&pid).unwrap();
-                    p.node_id = Some(target_node.clone());
-                    p.state = if is_orphan {
-                        ProcessState::Migrating
-                    } else {
-                        ProcessState::Scheduled
-                    };
-                    p.attempt += 1;
-                    p.updated_at = Utc::now();
-                    p.clone()
-                };
+            self.persist_process_update(&updated_proc);
 
-                self.persist_process_update(&updated_proc);
+            if is_orphan {
+                let from = prev_node.unwrap_or_else(|| "recovered-state".to_string());
+                let _ = self.inner.audit.append(
+                    Some(graph_id),
+                    Some(task_id.clone()),
+                    "kernel",
+                    AuditEvent::TaskMigrated {
+                        process_id: pid,
+                        from_node: from.clone(),
+                        to_node: target_node.clone(),
+                        attempt: updated_proc.attempt,
+                    },
+                );
+                self.push_log(
+                    Some(pid),
+                    Some(task_id.clone()),
+                    "scheduler",
+                    format!("migrated task from {from} -> {target_node}"),
+                );
+            } else {
+                let _ = self.inner.audit.append(
+                    Some(graph_id),
+                    Some(task_id.clone()),
+                    "kernel",
+                    AuditEvent::TaskScheduled {
+                        process_id: pid,
+                        node_id: target_node.clone(),
+                        model_tier: unit.model_tier,
+                        attempt: updated_proc.attempt,
+                    },
+                );
+                self.push_log(
+                    Some(pid),
+                    Some(task_id.clone()),
+                    "scheduler",
+                    format!("dispatched to {target_node} (tier={:?})", unit.model_tier),
+                );
+            }
 
-                if is_orphan {
-                    let from = prev_node.unwrap_or_else(|| "recovered-state".to_string());
-                    let _ = self.inner.audit.append(
-                        Some(graph_id),
-                        Some(task_id.clone()),
-                        "kernel",
-                        AuditEvent::TaskMigrated {
-                            process_id: pid,
-                            from_node: from.clone(),
-                            to_node: target_node.clone(),
-                            attempt: updated_proc.attempt,
-                        },
-                    );
-                    self.push_log(
-                        Some(pid),
-                        Some(task_id.clone()),
-                        "scheduler",
-                        format!("migrated task from {from} -> {target_node}"),
-                    );
-                } else {
-                    let _ = self.inner.audit.append(
-                        Some(graph_id),
-                        Some(task_id.clone()),
-                        "kernel",
-                        AuditEvent::TaskScheduled {
-                            process_id: pid,
-                            node_id: target_node.clone(),
-                            model_tier: unit.model_tier,
-                            attempt: updated_proc.attempt,
-                        },
-                    );
-                    self.push_log(
-                        Some(pid),
-                        Some(task_id.clone()),
-                        "scheduler",
-                        format!("dispatched to {target_node} (tier={:?})", unit.model_tier),
-                    );
-                }
-
-                let dep_count = unit.depends_on.len().max(1);
-                let per_dep_budget = (12_000 / dep_count).max(3_000);
-                let upstream_outputs: BTreeMap<String, String> = {
-                    let procs = self.inner.processes.read().unwrap();
-                    let recent = self.inner.recent_full_outputs.read().unwrap();
-                    let mut map = BTreeMap::new();
-                    for dep_id in &unit.depends_on {
-                        if let Some(dep_proc) = procs
-                            .values()
-                            .find(|p| p.graph_id == graph_id && &p.task_id == dep_id)
-                        {
-                            let raw_opt = recent
-                                .get(&dep_proc.process_id)
-                                .or(dep_proc.output.as_ref());
-                            if let Some(out) = raw_opt {
-                                map.insert(
-                                    dep_id.clone(),
-                                    compact_upstream_output(out, per_dep_budget),
-                                );
-                            }
+            let dep_count = unit.depends_on.len().max(1);
+            let per_dep_budget = (12_000 / dep_count).max(3_000);
+            let upstream_outputs: BTreeMap<String, String> = {
+                let procs = self.inner.processes.read().unwrap();
+                let recent = self.inner.recent_full_outputs.read().unwrap();
+                let mut map = BTreeMap::new();
+                for dep_id in &unit.depends_on {
+                    if let Some(dep_proc) = procs
+                        .values()
+                        .find(|p| p.graph_id == graph_id && &p.task_id == dep_id)
+                    {
+                        let raw_opt = recent
+                            .get(&dep_proc.process_id)
+                            .or(dep_proc.output.as_ref());
+                        if let Some(out) = raw_opt {
+                            map.insert(
+                                dep_id.clone(),
+                                compact_upstream_output(out, per_dep_budget),
+                            );
                         }
                     }
-                    map
-                };
+                }
+                map
+            };
 
-                let _ = tx.send(KernelToNode::DispatchTask {
-                    process_id: pid,
-                    graph_id,
-                    task: Box::new(unit),
-                    resume_checkpoint: updated_proc.checkpoint,
-                    upstream_outputs,
-                });
-            }
+            let _ = tx.send(KernelToNode::DispatchTask {
+                process_id: pid,
+                graph_id,
+                task: Box::new(unit),
+                resume_checkpoint: updated_proc.checkpoint,
+                upstream_outputs,
+            });
+            return true;
         }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1709,6 +2020,14 @@ impl KernelEngine {
         {
             let mut procs = self.inner.processes.write().unwrap();
             if let Some(proc) = procs.get_mut(&process_id) {
+                if proc.state == ProcessState::Killed
+                    || proc
+                        .node_id
+                        .as_deref()
+                        .is_some_and(|assigned| assigned != node_id)
+                {
+                    return;
+                }
                 let was_terminal = proc.state.is_terminal();
                 let was_paused_quota = proc.state == ProcessState::PausedQuota;
                 proc.state = state;
@@ -2143,7 +2462,7 @@ impl KernelEngine {
         };
 
         let store = self.object_store();
-        let short = &graph_id.simple().to_string()[..8];
+        let graph_key = graph_id.simple();
         let safe_task: String = task_id
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '_' })
@@ -2154,9 +2473,9 @@ impl KernelEngine {
             .take(28)
             .collect();
         let folder = if safe_title.is_empty() {
-            short.to_string()
+            graph_key.to_string()
         } else {
-            format!("{short}_{safe_title}")
+            format!("{graph_key}_{safe_title}")
         };
 
         let clean_body = strip_node_prefix(raw_output);
@@ -2209,7 +2528,7 @@ impl KernelEngine {
         };
 
         let store = self.object_store();
-        let short = &graph_id.simple().to_string()[..8];
+        let graph_key = graph_id.simple();
         let safe_task: String = task_id
             .chars()
             .map(|c| {
@@ -2231,9 +2550,9 @@ impl KernelEngine {
             .take(28)
             .collect();
         let folder = if safe_title.is_empty() {
-            short.to_string()
+            graph_key.to_string()
         } else {
-            format!("{short}_{safe_title}")
+            format!("{graph_key}_{safe_title}")
         };
         let task_prefix = format!("{folder}/{:02}_{safe_task}", unit_idx + 1);
 
@@ -2297,6 +2616,7 @@ impl KernelEngine {
     /// Lists all real archived files for a process (synthesizing virtual `output.md` / `preview.html`
     /// entries for text-only tasks so the universal Artifact Explorer handles every task uniformly).
     pub fn process_files(&self, process_id: ProcessId) -> Result<ProcessFilesResponse, KernelError> {
+        self.check_process(process_id)?;
         let proc = self
             .inner
             .processes
@@ -2348,6 +2668,7 @@ impl KernelEngine {
         process_id: ProcessId,
         rel_path: &str,
     ) -> Result<(Vec<u8>, String, String), KernelError> {
+        self.check_process(process_id)?;
         let clean_rel = rel_path
             .replace('\\', "/")
             .split('/')
@@ -2426,6 +2747,7 @@ impl KernelEngine {
         &self,
         process_id: ProcessId,
     ) -> Result<(Vec<u8>, String), KernelError> {
+        self.check_process(process_id)?;
         let proc = self
             .inner
             .processes
@@ -2482,6 +2804,9 @@ impl KernelEngine {
 
     /// Packs every squad's real files and deliverable reports for a TaskGraph into one `.zip`.
     pub async fn build_graph_zip(&self, graph_id: Uuid) -> Result<(Vec<u8>, String), KernelError> {
+        if !self.can_access_graph(graph_id) {
+            return Err(KernelError::GraphNotFound(graph_id));
+        }
         let graph = self
             .inner
             .graphs
@@ -2561,6 +2886,7 @@ impl KernelEngine {
         &self,
         process_id: ProcessId,
     ) -> Result<ProcessOutputResponse, KernelError> {
+        self.check_process(process_id)?;
         let proc = self
             .inner
             .processes
@@ -2748,10 +3074,8 @@ impl KernelEngine {
     pub async fn handle_supervision_ask(&self, node_id: &str, request: SupervisionRequest) {
         let key = format!("{}:{}", request.graph_id, request.task_id);
         let supervisor = self.inner.supervisors.read().unwrap().get(&key).cloned();
-        let before_count = self.inner.audit.records().len();
-
-        let verdict = match supervisor {
-            Some(sup) => sup.evaluate(request.clone()).await,
+        let (verdict, usage) = match supervisor {
+            Some(sup) => sup.evaluate_with_usage(request.clone()).await,
             None => {
                 let fallback = TaskSupervisor::new(
                     request.task_id.clone(),
@@ -2763,13 +3087,11 @@ impl KernelEngine {
                     self.inner.audit.clone(),
                 )
                 .unwrap();
-                fallback.evaluate(request.clone()).await
+                fallback.evaluate_with_usage(request.clone()).await
             }
         };
 
-        // Sync any supervisor LLM ModelInvoked records into the SQLite cost ledger.
-        let new_records = self.inner.audit.records();
-        for rec in new_records.iter().skip(before_count) {
+        if let Some(rec) = usage {
             if let AuditEvent::ModelInvoked {
                 provider,
                 model,
@@ -2781,6 +3103,7 @@ impl KernelEngine {
             {
                 let cost = estimate_cost_usd(model, *prompt_tokens, *completion_tokens);
                 let urec = UsageRecord {
+                    owner_id: self.owner_for_usage(rec.graph_id),
                     timestamp: rec.timestamp,
                     graph_id: rec.graph_id,
                     task_id: rec.task_id.clone(),
@@ -2792,15 +3115,29 @@ impl KernelEngine {
                     latency_ms: *latency_ms,
                     estimated_cost_usd: cost,
                 };
-                if let Some(store) = &self.inner.store {
-                    let _ = store.record_usage(&urec);
-                }
-                self.inner.usage.write().unwrap().push(urec);
+                self.save_usage(urec);
             }
         }
 
         // Human-in-the-Loop: suspend process in `WaitingApproval` instead of killing it immediately!
         if let SupervisionVerdict::EscalateHuman { reason } = verdict {
+            // The operator may have killed the process while the reviewer was awaiting the model.
+            let _schedule = self.inner.schedule_lock.lock().unwrap();
+            if !self
+                .inner
+                .processes
+                .read()
+                .unwrap()
+                .get(&request.process_id)
+                .is_some_and(|p| {
+                    !p.state.is_terminal()
+                        && p.graph_id == request.graph_id
+                        && p.task_id == request.task_id
+                        && p.node_id.as_deref().is_none_or(|id| id == node_id)
+                })
+            {
+                return;
+            }
             let pending = PendingHumanApproval {
                 request_id: request.request_id,
                 graph_id: request.graph_id,
@@ -2814,11 +3151,13 @@ impl KernelEngine {
                 reason: reason.clone(),
                 created_at: Utc::now(),
             };
-            self.inner
-                .pending_approvals
-                .write()
-                .unwrap()
-                .insert(request.request_id, pending);
+            {
+                let mut approvals = self.inner.pending_approvals.write().unwrap();
+                if approvals.contains_key(&request.request_id) {
+                    return;
+                }
+                approvals.insert(request.request_id, pending);
+            }
 
             let updated = {
                 let mut procs = self.inner.processes.write().unwrap();
@@ -2866,6 +3205,7 @@ impl KernelEngine {
             .read()
             .unwrap()
             .values()
+            .filter(|a| self.can_access_graph(a.graph_id))
             .cloned()
             .collect();
         list.sort_by_key(|a| a.created_at);
@@ -2879,18 +3219,23 @@ impl KernelEngine {
         request_id: Uuid,
         verdict: SupervisionVerdict,
     ) -> Result<PendingHumanApproval, KernelError> {
-        let pending = self
-            .inner
-            .pending_approvals
-            .write()
-            .unwrap()
-            .remove(&request_id)
-            .ok_or(KernelError::ApprovalNotFound(request_id))?;
+        let pending = {
+            let mut pending = self.inner.pending_approvals.write().unwrap();
+            if !pending
+                .get(&request_id)
+                .is_some_and(|a| self.can_access_graph(a.graph_id))
+            {
+                return Err(KernelError::ApprovalNotFound(request_id));
+            }
+            pending
+                .remove(&request_id)
+                .ok_or(KernelError::ApprovalNotFound(request_id))?
+        };
 
         let _ = self.inner.audit.append(
             Some(pending.graph_id),
             Some(pending.task_id.clone()),
-            "human-operator",
+            self.actor("human-operator"),
             AuditEvent::SupervisionDecided {
                 request_id,
                 verdict: verdict.clone(),
@@ -2942,6 +3287,9 @@ impl KernelEngine {
     }
 
     pub fn graph_processes(&self, graph_id: Uuid) -> Vec<ProcessRecord> {
+        if !self.can_access_graph(graph_id) {
+            return Vec::new();
+        }
         let mut list: Vec<ProcessRecord> = self
             .inner
             .processes
@@ -2967,24 +3315,35 @@ impl KernelEngine {
         let graphs = self.inner.graphs.read().unwrap();
         let archived = self.inner.archived_graphs.read().unwrap();
         let procs = self.inner.processes.read().unwrap();
-        let mut summaries = Vec::with_capacity(graphs.len());
-
-        for g in graphs.values() {
-            let is_archived = archived.contains(&g.graph_id);
-            if !include_archived && is_archived {
-                continue;
+        // Filter and limit before cloning processes. A console refresh should not materialize
+        // the entire cluster history or scan every PID for every graph.
+        let mut selected: Vec<_> = graphs
+            .values()
+            .filter(|g| self.visible(g) && (include_archived || !archived.contains(&g.graph_id)))
+            .collect();
+        selected.sort_by_key(|g| std::cmp::Reverse(g.created_at));
+        if let Some(limit) = limit {
+            selected.truncate(limit);
+        }
+        let mut by_graph: HashMap<Uuid, Vec<ProcessRecord>> =
+            selected.iter().map(|g| (g.graph_id, Vec::new())).collect();
+        for process in procs.values() {
+            if let Some(group) = by_graph.get_mut(&process.graph_id) {
+                group.push(process.clone());
             }
+        }
+        drop(procs);
+        let mut summaries = Vec::with_capacity(selected.len());
+
+        for g in selected {
+            let is_archived = archived.contains(&g.graph_id);
             let unit_order: HashMap<&str, usize> = g
                 .units
                 .iter()
                 .enumerate()
                 .map(|(idx, u)| (u.id.as_str(), idx))
                 .collect();
-            let mut g_procs: Vec<ProcessRecord> = procs
-                .values()
-                .filter(|p| p.graph_id == g.graph_id)
-                .cloned()
-                .collect();
+            let mut g_procs = by_graph.remove(&g.graph_id).unwrap_or_default();
             g_procs.sort_by(|a, b| {
                 let ia = unit_order
                     .get(a.task_id.as_str())
@@ -3037,6 +3396,7 @@ impl KernelEngine {
             let dir_path = graph_deliverable_dir(&self.inner.deliverables_root, g.graph_id, &g.title);
             let deliverable_dir = dir_path.exists().then(|| dir_path.display().to_string());
             summaries.push(GraphSummary {
+                owner_id: g.owner_id.clone(),
                 graph_id: g.graph_id,
                 title: g.title.clone(),
                 created_at: g.created_at,
@@ -3049,16 +3409,14 @@ impl KernelEngine {
                 processes: g_procs,
             });
         }
-        summaries.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-        if let Some(lim) = limit {
-            summaries.truncate(lim);
-        }
         summaries
     }
 
-    /// Marks a graph archived, persists any remaining completed outputs to disk, and offloads
-    /// bulky output payloads from RAM to keep long-running kernels lean.
+    /// Persists the archive flag and compacts duplicated output previews in memory.
     pub fn archive_graph(&self, graph_id: Uuid) -> Result<GcReport, KernelError> {
+        if !self.can_access_graph(graph_id) {
+            return Err(KernelError::GraphNotFound(graph_id));
+        }
         let title = self
             .inner
             .graphs
@@ -3068,51 +3426,48 @@ impl KernelEngine {
             .map(|g| g.title.clone())
             .ok_or(KernelError::GraphNotFound(graph_id))?;
 
+        if let Some(store) = &self.inner.store {
+            store.mark_archived(graph_id)?;
+        }
         self.inner.archived_graphs.write().unwrap().insert(graph_id);
 
-        let unit_indices: HashMap<String, usize> = self
-            .inner
-            .graphs
-            .read()
-            .unwrap()
-            .get(&graph_id)
-            .map(|g| {
-                g.units
-                    .iter()
-                    .enumerate()
-                    .map(|(i, u)| (u.id.clone(), i))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut offloaded = 0usize;
+        // Only evict copies already backed by an object. Truncating the last inline
+        // copy would permanently change downloads and the next follow-up's context.
+        let mut offloaded = 0;
         {
             let mut procs = self.inner.processes.write().unwrap();
             for p in procs.values_mut().filter(|p| p.graph_id == graph_id) {
-                if let Some(out) = p.output.as_ref() {
-                    if p.state == ProcessState::Completed && out.len() > 256 {
-                        let idx = unit_indices.get(&p.task_id).copied().unwrap_or(0);
-                        let _ = archive_task_deliverable(
-                            &self.inner.deliverables_root,
-                            graph_id,
-                            &title,
-                            idx,
-                            &p.task_id,
-                            out,
-                        );
-                        let preview: String = out.chars().take(180).collect();
-                        p.output = Some(format!(
-                            "{preview}...\n\n[Archived to disk: deliverables/{}_{}]",
-                            &graph_id.simple().to_string()[..8],
-                            title
-                        ));
+                if p.state == ProcessState::Completed && p.artifact_uri.is_some() {
+                    if let Some(out) = p.output.as_mut().filter(|out| out.chars().count() > 256) {
+                        *out = make_inline_preview(out, 180);
                         offloaded += 1;
                     }
                 }
             }
         }
 
-        let mut report = self.run_gc();
+        // A supervisor may archive its own graph without triggering cluster-wide GC.
+        let mut report = if self.supervisor.is_some() {
+            GcReport {
+                offloaded_outputs: 0,
+                archived_graphs: self
+                    .inner
+                    .archived_graphs
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .filter(|id| self.can_access_graph(**id))
+                    .count(),
+                active_supervisors: self
+                    .graph_processes(graph_id)
+                    .iter()
+                    .filter(|p| !p.state.is_terminal())
+                    .count(),
+                reclaimed_supervisors: 0,
+            }
+        } else {
+            self.run_gc()
+        };
         report.offloaded_outputs += offloaded;
         self.push_log(
             None,
@@ -3158,6 +3513,9 @@ impl KernelEngine {
     }
 
     pub fn list_graph_deliverables(&self, graph_id: Uuid) -> Result<GraphDeliverables, KernelError> {
+        if !self.can_access_graph(graph_id) {
+            return Err(KernelError::GraphNotFound(graph_id));
+        }
         let title = self
             .inner
             .graphs
@@ -3178,6 +3536,9 @@ impl KernelEngine {
         graph_id: Uuid,
         filename: &str,
     ) -> Result<(String, String), KernelError> {
+        if !self.can_access_graph(graph_id) {
+            return Err(KernelError::GraphNotFound(graph_id));
+        }
         let title = self
             .inner
             .graphs
@@ -3196,15 +3557,33 @@ impl KernelEngine {
         &self,
         req: MilestoneStartRequest,
     ) -> Result<MilestoneProject, KernelError> {
+        if self.restricted_execution()
+            && req
+                .workspace_dir
+                .as_deref()
+                .is_some_and(|dir| !dir.trim().is_empty())
+        {
+            return Err(KernelError::ExecutionDenied);
+        }
+        self.check_budget()?;
         let sup_model = self.current_supervisor_model();
-        let (title, mut stages) = plan_milestone_roadmap(
-            &req,
-            self.current_strong_provider(),
-            &sup_model,
-        )
-        .await
-        .map_err(KernelError::PlanningFailed)?;
+        let (title, mut stages, usage) =
+            plan_milestone_roadmap(&req, self.current_strong_provider(), &sup_model)
+                .await
+                .map_err(KernelError::PlanningFailed)?;
 
+        if let Some(usage) = usage {
+            self.record_model_usage(
+                None,
+                Some("00_milestone_director".into()),
+                usage.provider,
+                usage.model,
+                ModelTier::Strong,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.latency_ms,
+            );
+        }
         let project_id = Uuid::new_v4();
         let now = Utc::now();
         let squads_per_milestone = req.squads_per_milestone.unwrap_or(4).clamp(2, 8);
@@ -3233,6 +3612,8 @@ impl KernelEngine {
         first_stage.graph_id = Some(m1_resp.graph_id);
 
         let project = MilestoneProject {
+            owner_id: self.supervisor.as_ref().map(|s| s.id.clone()),
+            allow_execution: !self.restricted_execution(),
             project_id,
             title,
             goal: req.goal,
@@ -3273,6 +3654,7 @@ impl KernelEngine {
             .read()
             .unwrap()
             .values()
+            .filter(|p| self.supervisor.as_ref().is_none_or(|s| p.owner_id.as_ref() == Some(&s.id)))
             .cloned()
             .collect();
         list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -3384,6 +3766,10 @@ impl KernelEngine {
                     st.status = MilestoneStatus::Running;
                 }
                 Some((
+                    proj.owner_id.clone().map(|id| Supervisor {
+                        id,
+                        allow_execution: proj.allow_execution,
+                    }),
                     proj.title.clone(),
                     proj.goal.clone(),
                     proj.autonomy,
@@ -3397,6 +3783,7 @@ impl KernelEngine {
         };
 
         let Some((
+            supervisor,
             proj_title,
             proj_goal,
             autonomy,
@@ -3416,7 +3803,7 @@ impl KernelEngine {
             return;
         };
 
-        let engine = self.clone();
+        let engine = self.scoped(supervisor);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let next_goal = format!(
@@ -3482,15 +3869,27 @@ impl KernelEngine {
         &self,
         req: GoalPlanRequest,
     ) -> Result<GoalPlanResponse, KernelError> {
+        if self.restricted_execution()
+            && req
+                .workspace_dir
+                .as_deref()
+                .is_some_and(|dir| !dir.trim().is_empty())
+        {
+            return Err(KernelError::ExecutionDenied);
+        }
+        self.check_budget()?;
         let sup_model = self.current_supervisor_model();
-        let planned = plan_goal_into_graph(
-            &req,
-            self.current_strong_provider(),
-            &sup_model,
-        )
-        .await
-        .map_err(KernelError::PlanningFailed)?;
+        let mut planned = plan_goal_into_graph(&req, self.current_strong_provider(), &sup_model)
+            .await
+            .map_err(KernelError::PlanningFailed)?;
 
+        if self.restricted_execution() {
+            // Generated plans cannot introduce shell verification or host resource locks.
+            for unit in &mut planned.graph.units {
+                unit.acceptance.verify_commands.clear();
+                unit.resource_claims.clear();
+            }
+        }
         let graph_id = planned.graph.graph_id;
         let title = planned.graph.title.clone();
         let compiled_units = planned.graph.units.len();
@@ -3531,7 +3930,9 @@ impl KernelEngine {
         );
 
         let processes = if req.auto_dispatch {
-            self.submit_graph(planned.graph)?
+            // The planner itself may have crossed a monthly threshold. Keep
+            // the accepted graph queued, and gate its workers at dispatch.
+            self.submit_admitted_graph(planned.graph)?
         } else {
             Vec::new()
         };
@@ -3557,11 +3958,26 @@ impl KernelEngine {
             .values()
             .filter(|n| n.info.online)
             .count();
-        let graphs_total = self.inner.graphs.read().unwrap().len();
-        let procs = self.inner.processes.read().unwrap();
+        let graphs_total = self
+            .inner
+            .graphs
+            .read()
+            .unwrap()
+            .values()
+            .filter(|g| self.visible(g))
+            .count();
+        let mut processes_total = 0;
         let mut processes_by_state = BTreeMap::new();
         let mut paused_quota_processes = 0usize;
-        for p in procs.values() {
+        for p in self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|p| self.can_access_graph(p.graph_id))
+        {
+            processes_total += 1;
             if p.state == ProcessState::PausedQuota {
                 paused_quota_processes += 1;
             }
@@ -3571,6 +3987,12 @@ impl KernelEngine {
         }
         let audit_records_vec = self.inner.audit.records();
         let audit_verified = AuditLedger::verify_records(&audit_records_vec).is_ok();
+        // Verify the original chain; a filtered sequence alone cannot be verified.
+        let mut audit_records_vec = audit_records_vec;
+        if self.supervisor.is_some() {
+            let graphs = self.inner.graphs.read().unwrap();
+            audit_records_vec.retain(|r| r.graph_id.and_then(|id| graphs.get(&id)).is_some_and(|g| self.visible(g)));
+        }
         let audit_head_hash = audit_records_vec
             .last()
             .map(|r| r.entry_hash.clone())
@@ -3578,12 +4000,16 @@ impl KernelEngine {
         let costs = self.cost_summary();
 
         ClusterOverview {
-            persistence: self
-                .inner
-                .store
-                .as_ref()
-                .map(|s| format!("sqlite:{}", s.path_label()))
-                .unwrap_or_else(|| "in-memory".to_string()),
+            account_quotas: self.account_quotas(),
+            persistence: if self.supervisor.is_some() {
+                "managed".to_string()
+            } else {
+                self.inner
+                    .store
+                    .as_ref()
+                    .map(|s| format!("sqlite:{}", s.path_label()))
+                    .unwrap_or_else(|| "in-memory".to_string())
+            },
             storage_backend: self.object_store().backend_label(),
             db_size_bytes: self
                 .inner
@@ -3595,11 +4021,11 @@ impl KernelEngine {
             supervisor_llm_active: self.current_strong_provider().is_some(),
             nodes_online,
             graphs_total,
-            processes_total: procs.len(),
+            processes_total,
             processes_by_state,
             paused_quota_processes,
-            active_leases: self.inner.leases.active_leases().len(),
-            pending_approvals: self.inner.pending_approvals.read().unwrap().len(),
+            active_leases: self.visible_leases().len(),
+            pending_approvals: self.list_pending_approvals().len(),
             total_tokens: costs.total_tokens,
             total_estimated_cost_usd: costs.total_estimated_cost_usd,
             audit_records: audit_records_vec.len(),
@@ -3616,6 +4042,9 @@ impl KernelEngine {
         source_graph_id: Uuid,
         req: FollowUpRequest,
     ) -> Result<GoalPlanResponse, KernelError> {
+        if !self.can_access_graph(source_graph_id) {
+            return Err(KernelError::GraphNotFound(source_graph_id));
+        }
         let instruction = req.instruction.trim().to_string();
         if instruction.is_empty() {
             return Err(KernelError::PlanningFailed(
@@ -4561,10 +4990,17 @@ impl KernelEngine {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             let mut tick_count: u64 = 0;
+            let mut month = Utc::now().format("%Y-%m").to_string();
             loop {
                 ticker.tick().await;
                 tick_count = tick_count.wrapping_add(1);
-                let due = engine.inner.schedules.due_jobs(Utc::now());
+                let now = Utc::now();
+                let current_month = now.format("%Y-%m").to_string();
+                if current_month != month {
+                    month = current_month;
+                    engine.schedule_ready_tasks();
+                }
+                let due = engine.inner.schedules.due_jobs(now);
                 for job in due {
                     engine.push_log(
                         None,
@@ -4792,7 +5228,7 @@ impl KernelEngine {
                         .unwrap_or(false)
             })
             .filter_map(|p| {
-                let g = graphs.get(&p.graph_id)?;
+                let g = graphs.get(&p.graph_id).filter(|g| self.visible(g))?;
                 let (family, vtag) = split_version_family(&g.title);
                 let task_name = units
                     .get(&p.process_id)
@@ -5498,7 +5934,11 @@ mod tests {
             tx,
         );
 
-        let proj = engine
+        let owner = engine.scoped(Some(Supervisor {
+            id: "alice".into(),
+            allow_execution: false,
+        }));
+        let proj = owner
             .start_milestone_project(MilestoneStartRequest {
                 goal: "Build a huge multi-stage AI RPG".into(),
                 title: Some("Huge RPG".into()),
@@ -5556,6 +5996,11 @@ mod tests {
         assert_eq!(updated[0].current_stage, 2);
         assert_eq!(updated[0].stages[0].status, MilestoneStatus::Completed);
         assert!(updated[0].stages[1].graph_id.is_some());
+        assert_eq!(owner.list_graphs().len(), 2);
+        assert!(owner
+            .list_graphs()
+            .iter()
+            .all(|g| g.owner_id.as_deref() == Some("alice")));
     }
 
     #[tokio::test]
