@@ -37,7 +37,7 @@ flowchart TB
     Sched["DAG 调度器\n账号轮转 + 配额 + 标签亲和 + 负载均衡 + 租约锁 + 故障迁移"]
     Sup["独立 TaskSupervisor\n确定性 PolicyGuard + 强模型自动审批 + HITL 队列"]
     Cron["7×24 后台 Cron 调度器\n(aimp-schedules.json)"]
-    Relay["WebSocket Relay Hub\nNAT 穿透 + 实时日志 + 模型热广播"]
+    Relay["WebSocket Relay Hub\nNAT 穿透 + 实时日志 + 模型按授权同步"]
   end
 
   subgraph Data["存储、审计与通知"]
@@ -66,7 +66,7 @@ flowchart TB
 - **三档路由与自动升级**：支持 `Weak` / `Medium` / `Strong` 分层配置与同档位主备容灾；弱模型输出未通过校验或监管者裁决 `Escalate` 时，自动携带失败诊断向高档模型升级重试。
 - **推理模型与截断自愈**：针对推理模型（如 `deepseek-reasoner`）自动放宽 `max_tokens` 至 `32_768` 并省略不支持的参数；检测 `finish_reason == "length"` 时自动触发最多 **3 跳无缝续写（Auto-Continuation）**，同时受 `max_tokens_budget` 硬上限保护。
 - **上游上下文浓缩（SPEC Compaction）**：多阶段 DAG 传递上游产物时自动头尾浓缩，防止下游 Token 雪球式膨胀。
-- **免重启热同步 & 真实余额监控**：支持在运维页直接热切换任意档位协议/模型/BaseURL，并通过 `KernelToNode::UpdateModelTier` 广播给所有在线节点；内置 DeepSeek `/user/balance` 与 OpenRouter `/api/v1/auth/key` 真实账户余额查询与低余额告警。
+- **免重启热同步 & 真实余额监控**：支持在运维页直接热切换任意档位协议/模型/BaseURL，并通过 `KernelToNode::UpdateModelTier` 同步给持有专属凭据且获该主档位授权的在线节点；内置 DeepSeek `/user/balance` 与 OpenRouter `/api/v1/auth/key` 真实账户余额查询与低余额告警。
 
 ### 3.2 混合 Worker 与自动化测试门禁 (`aimp-node` + `aimp-model`)
 1. **`LlmApiWorker`**：支持 2 轮 Supervisor 自动返工与升级。
@@ -87,8 +87,13 @@ flowchart TB
 - **二级防线（`PausedQuota` 休眠与自动复活）**：全线模型均耗尽时转入非终态 `ProcessState::PausedQuota`（跨重启持久化），立即释放租约锁与临时容器并推送 Webhook；15 秒后台调度器在冷却到期或 60 秒余额探针检测到上游恢复 `Available` 时全自动唤醒续跑。
 
 ### 3.5 Web 管理密码门禁、多角色 RBAC 与防篡改审计 (`api.rs` + `aimp-supervisor`)
-- **多用户调度**。调度锁保护最近一次成功派发的账号和进程分配。每个账号每轮派发一个可执行进程，系统任务共享一个队列。节点心跳以 Kernel 已分配进程数为下限。并发按进程状态计算，等待审批占用槽位，上游配额休眠释放槽位。
-- **用量归属**。SQLite v4 在 `usage_ledger` 保存账号 ID。`engine/quota.rs` 从账本恢复 UTC 月度索引，按进程记录计算交付物容量。并发上限约束派发，月度和容量阈值在记账后约束新提交、新规划和后续派发。详见[配额说明](DEPLOYMENT.md#按账号分配计算资源)。
+- **执行授权**。Kernel 按图的所有者构造 `ExecutionScope`，提交和派发时检查 `WorkerAccess`。调度器按节点名、已注册模型、运行环境和标签选取可用节点。Worker 在创建目录前复核授权，模型路由在每次调用时保留授权端点并共享原有 RPM 计数。节点口令可绑定到稳定的名称。详见[节点授权与工作区](DEPLOYMENT.md#节点授权与独立工作区)。
+- **节点运维**。登录凭据和调度器共享 `engine/fleet.rs` 的节点目录。身份与维护策略按节点名持久化，实际执行和心跳按临时会话 ID 隔离。WebSocket 注册在调度锁下复核凭据版本。停用前同时检查上报槽位和已分配进程。维护节点不计入可派发空位，选定执行节点时也会再次排除。节点离线告警有 10 秒重连宽限期。详见[节点运维](DEPLOYMENT.md#节点运维与维护模式)。
+- **多用户调度**。调度锁保护最近一次成功派发的账号和进程分配。每个账号每轮派发一个可执行进程，系统任务共享一个队列。节点心跳以 Kernel 已分配进程数为下限。并发按进程状态计算，在线等待审批占用槽位，审批会话中断和上游配额休眠释放槽位。
+- **跨节点工作区**。`engine/workspace_sync.rs` 在调度时按图所有者和项目名查找最新成功版本，并识别正在使用的工作区。SQLite 的进程 JSON 保留版本、摘要和对象引用。Worker 在独立临时目录里恢复，成功时回传文件集，配额休眠时回传私有进度。Kernel 管理对象存储，下载时核对摘要，按进程尝试次数过滤过期回传。详见[同步与恢复](DEPLOYMENT.md#跨节点工作区同步)。
+- **Worker 资源**。每轮调度从已分配的进程重建账号和节点的 Docker 预留，成功派发后立即计入本轮。Kernel 和 Worker 共用 `aimp-proto/src/resources.rs` 的任务和交付物检查。受限 Worker 每次通过内置路由调用模型前，经 WebSocket 发送 `ModelPermitRequest`。Kernel 根据当前进程和连接查找所有者，在 SQLite v6 的 `worker_permits` 表中写入许可时间后再回复。详见[配置示例](DEPLOYMENT.md#按账号限制-worker-资源)。
+- **中断恢复**。SQLite v5 增加 `pending_approvals` 和 `milestone_projects`。进程和审批一起提交，阶段与任务图一起提交。Kernel 对中断审批等待人工选择，对未完成的阶段定期复查。节点通过双向心跳检测中断，连接标识隔离新旧会话。详见[恢复与密钥说明](DEPLOYMENT.md#故障恢复与节点密钥)。
+- **用量归属**。SQLite 从 v4 起在 `usage_ledger` 保存账号 ID。`engine/quota.rs` 从账本恢复 UTC 月度索引，按进程记录计算交付物容量。并发上限约束派发，月度和容量阈值在记账后约束新提交、新规划和后续派发。详见[配额说明](DEPLOYMENT.md#按账号分配计算资源)。
 - **外部 Supervisor 账号与权限**。每个 `[[kernel.supervisors]]` 对应一个稳定 ID。任务图的 `owner_id` 由认证结果决定，子进程和产物通过图继承归属。里程碑推进、迭代、批量唤醒、日志流和费用统计遵守同一范围。全局只读观察者可跨用户查看数据。
 - Web 登录使用随机 `HttpOnly; SameSite=Strict` 会话，退出后服务端撤销。单独配置的节点口令只允许连接节点中继。参见[部署与权限说明](DEPLOYMENT.md#5-为每个外部-supervisor-分配独立账号)。
 - **SHA-256 哈希链**：所有调度、锁获取、监管裁决、模型调用与进程终态事件串联写入 `aimp-audit.jsonl`，可通过 `aimp audit verify` 离线校验防篡改。

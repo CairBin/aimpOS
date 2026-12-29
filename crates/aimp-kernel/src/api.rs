@@ -1,7 +1,10 @@
-use crate::auth::{session_cookie, Principal, SESSION_COOKIE_NAME, SESSION_SECONDS};
+use crate::auth::{
+    session_cookie, AccountChange, DirectoryError, GroupChange, Principal, SESSION_COOKIE_NAME,
+    SESSION_SECONDS,
+};
 pub use crate::auth::{AuthPolicy, AuthRole};
 use crate::bench::{run_runtime_benchmark, RuntimeBenchRequest};
-use crate::engine::KernelError;
+use crate::engine::{fleet, KernelError};
 use crate::engine::{
     AssetDiffRequest, FollowUpRequest, KernelEngine, ModelTestChatRequest,
     ModelTierHotUpdateRequest, NotificationHotUpdateRequest, StorageHotUpdateRequest,
@@ -59,6 +62,26 @@ struct GraphsQuery {
 struct AuditQuery {
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StoragePurgeRequest {
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,9 +118,20 @@ pub fn build_router_with_auth(engine: KernelEngine, auth_token: Option<String>) 
 
 /// Routes exposed to supervisors must use the scoped engine supplied by the auth middleware.
 pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Router {
-    if let Some(accounts) = &policy.accounts {
-        engine.set_accounts(accounts);
-    }
+    try_build_router_with_rbac(engine, policy).expect("invalid Kernel account directory")
+}
+
+/// Validate persisted grants before the listener and background scheduler start.
+pub fn try_build_router_with_rbac(
+    engine: KernelEngine,
+    mut policy: AuthPolicy,
+) -> Result<Router, String> {
+    policy.bind_registry(&engine)?;
+    policy.initialize_directory(&engine)?;
+    Ok(router_with_directory(engine, policy))
+}
+
+fn router_with_directory(engine: KernelEngine, policy: AuthPolicy) -> Router {
     let policy_arc = Arc::new(policy);
 
     let tasks = Router::new()
@@ -154,7 +188,25 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
         .route("/api/v1/costs", get(cost_summary))
         .route("/api/v1/logs", get(list_logs))
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/audit/summary", get(audit_summary))
+        .route("/api/v1/storage/users", get(list_user_storage))
+        .route(
+            "/api/v1/storage/users/:user_id/purge",
+            post(purge_user_storage),
+        )
         .route("/ws/logs", get(ws_logs_stream));
+
+    let admin = Router::new()
+        .route("/api/v1/admin/nodes", get(admin_nodes).post(change_node))
+        .route(
+            "/api/v1/admin/accounts",
+            get(admin_accounts).post(change_account),
+        )
+        .route(
+            "/api/v1/admin/groups",
+            get(admin_groups).post(change_group),
+        )
+        .route_layer(middleware::from_fn(require_protected_admin));
 
     let cluster = Router::new()
         .route("/api/v1/bench/runtime", post(bench_runtime))
@@ -189,6 +241,7 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
 
     let protected = tasks
         .merge(cluster)
+        .merge(admin)
         .route_layer(middleware::from_fn_with_state(
             (policy_arc.clone(), engine),
             require_rbac_auth,
@@ -208,12 +261,28 @@ pub fn build_router_with_rbac(engine: KernelEngine, policy: AuthPolicy) -> Route
         .merge(protected)
 }
 
+fn worker_denied(reason: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({"error":reason}))).into_response()
+}
+
 fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(json!({"error":"forbidden for this account"})),
     )
         .into_response()
+}
+
+async fn require_protected_admin(
+    Extension(principal): Extension<Principal>,
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if principal.role != AuthRole::Admin || !policy.is_protected() {
+        return forbidden();
+    }
+    next.run(req).await
 }
 
 async fn require_cluster_role(
@@ -336,9 +405,118 @@ async fn auth_whoami(
 ) -> impl IntoResponse {
     let mut info = auth_info(&policy, Some(&principal));
     if principal.supervisor.is_some() {
-        info["quota"] = json!(engine.account_quotas().first());
+        if let Some(row) = engine.account_quotas().first() {
+            info["access"] = json!(row.access);
+            info["quota"] = json!(row);
+        }
     }
     Json(info)
+}
+
+async fn admin_nodes(Extension(engine): Extension<KernelEngine>) -> Response {
+    Json(engine.fleet_view()).into_response()
+}
+
+async fn change_node(
+    Extension(engine): Extension<KernelEngine>,
+    Json(command): Json<fleet::Command>,
+) -> Response {
+    use fleet::Failure::*;
+    match engine.fleet_change(command) {
+        Ok(view) => Json(view).into_response(),
+        Err(Conflict(error)) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
+        Err(Invalid(error)) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
+        Err(Storage) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"节点设置无法写入 SQLite"}))).into_response(),
+    }
+}
+
+async fn admin_accounts(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    Extension(engine): Extension<KernelEngine>,
+) -> Response {
+    if engine.account_store().is_none() {
+        return directory_unavailable();
+    }
+    Json(policy.directory_view()).into_response()
+}
+
+fn directory_unavailable() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"用户管理需要可用的 SQLite 状态库"}))).into_response()
+}
+
+async fn change_account(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    Extension(engine): Extension<KernelEngine>,
+    Json(change): Json<AccountChange>,
+) -> Response {
+    if engine.account_store().is_none() {
+        return directory_unavailable();
+    }
+    match policy.change_account(&engine, change) {
+        Ok(view) => Json(view).into_response(),
+        Err(DirectoryError::Conflict) => (StatusCode::CONFLICT, Json(json!({"error":"用户列表已更新，请重新加载后再修改"}))).into_response(),
+        Err(DirectoryError::Invalid(error)) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
+        Err(DirectoryError::Storage) => directory_unavailable(),
+    }
+}
+
+async fn admin_groups(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    Extension(engine): Extension<KernelEngine>,
+) -> Response {
+    if engine.account_store().is_none() {
+        return directory_unavailable();
+    }
+    Json(policy.groups_view()).into_response()
+}
+
+async fn change_group(
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    Extension(engine): Extension<KernelEngine>,
+    Json(change): Json<GroupChange>,
+) -> Response {
+    if engine.account_store().is_none() {
+        return directory_unavailable();
+    }
+    match policy.change_group(&engine, change) {
+        Ok(view) => Json(view).into_response(),
+        Err(DirectoryError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"用户组或账号目录已更新，请重新加载后再操作"})),
+        )
+            .into_response(),
+        Err(DirectoryError::Invalid(error)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
+        }
+        Err(DirectoryError::Storage) => directory_unavailable(),
+    }
+}
+
+async fn list_user_storage(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
+    Json(engine.list_user_storage())
+}
+
+async fn purge_user_storage(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Path(user_id): Path<String>,
+    req: Option<Json<StoragePurgeRequest>>,
+) -> Response {
+    let scope = req
+        .and_then(|Json(r)| r.scope)
+        .unwrap_or_else(|| "all".to_owned());
+    match engine
+        .purge_user_storage(&user_id, &scope, principal.user_id())
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_assets(
@@ -481,6 +659,7 @@ async fn start_milestone(
     match engine.start_milestone_project(req).await {
         Ok(proj) => (StatusCode::ACCEPTED, Json(proj)).into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::WorkerDenied(reason)) => worker_denied(reason),
         Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -494,13 +673,33 @@ async fn list_approvals(Extension(engine): Extension<KernelEngine>) -> impl Into
     Json(engine.list_pending_approvals())
 }
 
+#[derive(Deserialize)]
+struct ApprovalQuery {
+    #[serde(default)]
+    expected_detached: bool,
+}
+
 async fn decide_approval(
     Extension(engine): Extension<KernelEngine>,
     Path(request_id): Path<Uuid>,
+    Query(reviewed): Query<ApprovalQuery>,
     Json(verdict): Json<SupervisionVerdict>,
 ) -> impl IntoResponse {
-    match engine.decide_human_approval(request_id, verdict) {
+    match engine.decide_reviewed_approval(request_id, verdict, reviewed.expected_detached) {
+        Err(err @ KernelError::ApprovalSessionChanged) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
         Ok(resolved) => (StatusCode::OK, Json(resolved)).into_response(),
+        Err(KernelError::Store(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"could not persist approval decision"})),
+        )
+            .into_response(),
+        Err(KernelError::InvalidConfig(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error":msg}))).into_response()
+        }
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -534,6 +733,7 @@ async fn submit_graph(
         )
             .into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::WorkerDenied(reason)) => worker_denied(reason),
         Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -550,6 +750,7 @@ async fn plan_and_run_goal(
     match engine.plan_and_run_goal(req).await {
         Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::WorkerDenied(reason)) => worker_denied(reason),
         Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -586,6 +787,7 @@ async fn swarm_compile_submit(
         )
             .into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::WorkerDenied(reason)) => worker_denied(reason),
         Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -604,6 +806,11 @@ async fn kill_process(
         .and_then(|Json(b)| b.reason)
         .unwrap_or_else(|| "killed via operator API".to_string());
     match engine.kill_process(process_id, reason) {
+        Err(KernelError::Store(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"could not persist process termination"})),
+        )
+            .into_response(),
         Ok(proc) => (StatusCode::OK, Json(proc)).into_response(),
         Err(err) => (
             StatusCode::NOT_FOUND,
@@ -620,6 +827,7 @@ async fn resume_process(
     match engine.resume_process(process_id) {
         Ok(proc) => (StatusCode::OK, Json(proc)).into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::WorkerDenied(reason)) => worker_denied(reason),
         Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::NOT_FOUND,
@@ -802,6 +1010,7 @@ async fn follow_up_graph(
         )
             .into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(KernelError::WorkerDenied(reason)) => worker_denied(reason),
         Err(KernelError::QuotaExceeded(reason)) => quota_exceeded(reason),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -989,16 +1198,35 @@ async fn list_audit(
     Extension(engine): Extension<KernelEngine>,
     Query(q): Query<AuditQuery>,
 ) -> impl IntoResponse {
-    let mut records = engine.visible_audit();
-    if let Some(lim) = q.limit {
-        if records.len() > lim {
-            records = records.split_off(records.len() - lim);
-        }
-    }
-    Json(records)
+    let since = q
+        .since
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    let until = q
+        .until
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    let filter = crate::AuditFilter {
+        category: q.category,
+        actor: q.actor,
+        user_id: q.user_id,
+        kind: q.kind,
+        q: q.q,
+        since,
+        until,
+        limit: q.limit,
+    };
+    Json(engine.filtered_audit(&filter))
+}
+
+async fn audit_summary(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
+    Json(engine.audit_center_summary())
 }
 
 async fn ws_logs_stream(
+    Extension(principal): Extension<Principal>,
     ws: WebSocketUpgrade,
     Extension(engine): Extension<KernelEngine>,
     Extension(policy): Extension<Arc<AuthPolicy>>,
@@ -1009,7 +1237,7 @@ async fn ws_logs_stream(
     } else {
         None
     };
-    ws.on_upgrade(move |socket| handle_logs_socket(socket, engine, policy, cookie))
+    ws.on_upgrade(move |socket| handle_logs_socket(socket, engine, policy, cookie, principal))
 }
 
 async fn handle_logs_socket(
@@ -1017,10 +1245,18 @@ async fn handle_logs_socket(
     engine: KernelEngine,
     policy: Arc<AuthPolicy>,
     cookie: Option<String>,
+    principal: Principal,
 ) {
+    let valid = || policy.is_current(&principal)
+        && cookie.as_ref().is_none_or(|key| policy.session_principal(key).is_some());
+    // Revoke idle sockets too, even when no new log entry arrives.
+    let mut check_session = tokio::time::interval(std::time::Duration::from_secs(5));
     let mut rx = engine.subscribe_logs();
     let history = engine.recent_logs();
     for entry in history.iter().rev().take(40).rev() {
+        if !valid() {
+            return;
+        }
         if let Ok(text) = serde_json::to_string(entry) {
             if socket.send(Message::Text(text)).await.is_err() {
                 return;
@@ -1029,6 +1265,10 @@ async fn handle_logs_socket(
     }
     loop {
         let entry = tokio::select! {
+            _ = check_session.tick() => {
+                if !valid() { break; }
+                continue;
+            }
             result = rx.recv() => match result {
                 Ok(entry) => entry,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1039,10 +1279,7 @@ async fn handle_logs_socket(
                 _ => continue,
             },
         };
-        if cookie
-            .as_ref()
-            .is_some_and(|key| policy.session_principal(key).is_none())
-        {
+        if !valid() {
             break;
         }
         if !engine.visible_log(&entry) {
@@ -1057,13 +1294,15 @@ async fn handle_logs_socket(
 }
 
 async fn ws_node_relay(
+    Extension(principal): Extension<Principal>,
     ws: WebSocketUpgrade,
     Extension(engine): Extension<KernelEngine>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_node_socket(socket, engine))
+    ws.on_upgrade(move |socket| handle_node_socket(socket, engine, principal))
 }
 
-async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
+async fn handle_node_socket(socket: WebSocket, engine: KernelEngine, principal: Principal) {
+    let expected_name = principal.node_name;
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<KernelToNode>();
 
@@ -1077,9 +1316,33 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
         }
     });
 
+    let (close, mut closed) = tokio::sync::oneshot::channel();
+    let mut close = Some(close);
     let mut registered_node_id: Option<String> = None;
+    let mut wire_id: Option<String> = None;
+    let heartbeat_timeout_secs = engine.heartbeat_timeout_secs();
+    let timeout = std::time::Duration::from_secs(heartbeat_timeout_secs);
+    let mut deadline = tokio::time::Instant::now() + timeout;
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        // Only a valid heartbeat advances the deadline. Traffic such as log messages
+        // must not keep a stalled worker alive indefinitely.
+        if tokio::time::Instant::now() >= deadline {
+            warn!(node = ?registered_node_id, "worker heartbeat timed out");
+            break;
+        }
+        let incoming = tokio::select! {
+            _ = &mut closed => break,
+            frame = tokio::time::timeout_at(deadline, ws_rx.next()) => frame,
+        };
+        let frame = match incoming {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(_) => break,
+            Err(_) => {
+                warn!(node = ?registered_node_id, "worker heartbeat timed out");
+                break;
+            }
+        };
         let Message::Text(text) = frame else {
             continue;
         };
@@ -1094,20 +1357,67 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                 capabilities,
                 metrics,
             }) => {
-                if registered_node_id.is_some() || node_id.trim().is_empty() {
+                if registered_node_id.is_some()
+                    || node_id.trim().is_empty()
+                    || expected_name
+                        .as_ref()
+                        .is_some_and(|expected| expected != &name)
+                {
                     break;
                 }
-                let session_id =
-                    engine.register_node(node_id.clone(), name, capabilities, metrics, tx.clone());
+                wire_id = Some(node_id.clone());
+                // Separate relay identities even when two machines send the same client ID.
+                let node_id = match &expected_name {
+                    Some(bound) => format!("{bound}:{node_id}"),
+                    None => node_id,
+                };
+                // Fence callbacks from an earlier session of the same worker.
+                let node_id = format!("{node_id}@{}", Uuid::new_v4().simple());
+                let Some(session_id) = engine.register_session(
+                    node_id.clone(),
+                    name,
+                    capabilities,
+                    metrics,
+                    tx.clone(),
+                    fleet::Admission {
+                        tiers: principal.model_tiers.clone(),
+                        generation: principal.generation,
+                        bound: expected_name.is_some(),
+                        disconnect: close.take(),
+                    },
+                ) else {
+                    break;
+                };
                 registered_node_id = Some(node_id);
-                let _ = tx.send(KernelToNode::Registered { session_id });
+                deadline = tokio::time::Instant::now() + timeout;
+                let _ = tx.send(KernelToNode::Registered {
+                    session_id,
+                    heartbeat_timeout_secs: Some(heartbeat_timeout_secs),
+                });
+            }
+            Ok(NodeToKernel::ModelPermitRequest { process_id, request_id }) => {
+                if let Some(id) = node_id {
+                    let permit = engine.worker_permit(id, process_id);
+                    let _ = tx.send(KernelToNode::ModelPermitReply { request_id, permit });
+                }
+            }
+            Ok(NodeToKernel::ModelCatalogUpdated { models }) => {
+                if let Some(id) = node_id {
+                    engine.update_node_catalog(id, models);
+                }
             }
             Ok(NodeToKernel::Heartbeat { node_id, metrics }) => {
-                if registered_node_id.as_ref() == Some(&node_id) {
-                    engine.heartbeat(&node_id, metrics);
+                if let Some(id) = registered_node_id
+                    .as_deref()
+                    .filter(|_| wire_id.as_ref() == Some(&node_id))
+                {
+                    deadline = tokio::time::Instant::now() + timeout;
+                    engine.heartbeat(id, metrics);
+                    let _ = tx.send(KernelToNode::Ping);
                 }
             }
             Ok(NodeToKernel::ProcessUpdate {
+                workspace_image,
                 process_id,
                 state,
                 container_id,
@@ -1137,7 +1447,10 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                     }
                     let eng = engine.clone();
                     tokio::spawn(async move {
-                        eng.handle_process_update_full(
+                        if !eng.accepts_node_event(&nid, Some(process_id), None) {
+                            return;
+                        }
+                        eng.receive_worker_result(
                             &nid,
                             process_id,
                             state,
@@ -1148,6 +1461,7 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine) {
                             patch,
                             resume_after,
                             artifact_files,
+                            workspace_image,
                         )
                         .await;
                     });

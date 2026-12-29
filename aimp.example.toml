@@ -18,13 +18,26 @@ audit = "aimp-audit.jsonl"
 
 # Optional dedicated node credential for /ws/node only.
 # node_token_env = "AIMP_NODE_TOKEN"
+# For named nodes use individual credentials instead of the shared option above.
+# node_tokens = { win-main = "AIMP_NODE_WIN", mac = "AIMP_NODE_MAC", docker-worker = "AIMP_NODE_LINUX", win-wsl = "AIMP_NODE_WSL" }
+# Opt in to receiving specific primary model credentials on named nodes only.
+# node_model_tiers = { win-main = ["weak"], mac = ["medium", "strong"] }
+# Disconnect silent workers after 10 to 3600 seconds, default 30.
+heartbeat_timeout_secs = 30
 # One external supervisor per account. Use distinct random secrets in the Kernel environment.
 # [[kernel.supervisors]]
 # id = "gemini-win"
 # token_env = "AIMP_SUP_GEMINI"
-# allow_execution = false  # true grants trusted code execution on workers
+# group_id = "core-priority"  # optional permission group ID
+# allow_execution = false     # true grants trusted code execution on workers
 # Optional per-account limits. Omitted fields are unlimited. Months use UTC.
-# limits = { max_concurrent = 2, monthly_tokens = 5000000, monthly_cost_usd = 15.0, max_output_bytes = 1073741824 }
+# priority (-100..=100), reserved_slots, reserved_docker_*, and max_storage_bytes protect compute & NAS capacity.
+# Nested limits.worker applies across this account's workers. Supply cpus and memory_mb for Docker.
+# limits = { max_concurrent = 2, priority = 50, reserved_slots = 1, max_storage_bytes = 2147483648, monthly_tokens = 5000000, monthly_cost_usd = 15.0, max_output_bytes = 1073741824, worker = { docker_cpu_millis = 2000, docker_memory_mb = 4096, docker_gpus = 0, max_rpm = 30, max_task_output_bytes = 8388608 } }
+# To synchronize named managed workspaces, set allow_execution = true and add
+# sync_workspaces = true inside access. Use private Kernel storage. Max 256 files / 4 MiB.
+# Optional. Skip nodes when using a shared node credential.
+# access = { nodes = ["win-main", "mac"], runtimes = ["host_process"], tiers = ["weak"], models = ["deepseek-chat"] }
 # [[kernel.supervisors]]
 # id = "codex-mac"
 # token_env = "AIMP_SUP_CODEX"
@@ -58,10 +71,13 @@ api_key_env = "GEMINI_API_KEY"
 max_rpm = 30
 
 [node]
+workspace_root = "aimp-workspaces"
 name = "local-node-1"
 kernel_ws_url = "ws://127.0.0.1:7070/ws/node"
 runtimes = ["host_process", "docker", "wsl", "mock"]
 max_processes = 8
+# Number of GPUs available to this worker for Docker scheduling.
+gpu_count = 0
 # Optional affinity labels for label-based scheduling (e.g. role = "gpu", env = "wsl")
 [node.labels]
 role = "primary"
@@ -76,6 +92,8 @@ notify_on_complete = true
 notify_on_failure = true
 notify_on_approval = true
 notify_on_low_balance = true
+# 绑定独立凭据的活跃节点断开 10 秒仍未重连时推送。
+notify_on_node_offline = false
 
 [storage]
 # Control-plane SQLite stores only lightweight metadata + <=240-char preview;

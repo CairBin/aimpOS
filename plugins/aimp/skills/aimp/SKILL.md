@@ -39,11 +39,28 @@ Antigravity (`/swarm`, `/run-workflow`, or subagents) to their AIMP cluster.
 - **`aimp_cluster_status` / `aimp_get_graph_status` / `aimp_list_approvals` / `aimp_decide_approval` / `aimp_audit_trail`**:
   Inspect nodes, per-process states & captured real files, approve/reject
   escalated actions, and verify SHA-256 hash-chained audit logs.
+  When `detached` is true, the original worker session is gone. Check for
+  prior side effects and pass `expected_detached: true` when deciding.
+  Approving requeues the task. It can repeat steps and ask
+  for approval again. Reject marks the task failed, terminate marks it killed.
 
 ## Auth & Troubleshooting
 
 Use a separate `AIMP_SUPERVISOR_TOKEN` per client. Call `aimp_whoami` to check
 the user ID and `can_execute` before assigning local workspaces or commands.
+Read `access` for permitted nodes, worker tiers, model names, runtimes, Docker
+images and WSL distributions. Use a relative project name such as `demo/game`
+for managed workspaces. Absolute paths, Git worktrees and custom mounts require
+explicit external workspace permission. CLI workers require `host_process`.
+When `access.sync_workspaces` is enabled, reuse the same relative `workdir`
+(or planner `workspace_dir`) for tasks that share files. Set dependencies for
+ordered edits. The first run starts empty. Successful tasks publish a snapshot
+of up to 256 files and 4 MiB. Quota pauses save private progress. Interrupted
+commands may run again. Keep credentials outside the project. For local-only
+accounts, use a stable worker if the next task needs the same files.
+Check `quota.limits.worker` before dispatch. When Docker CPU or memory limits
+are set, specify `cpus` in cores and `memory_mb` in MiB. Omit `gpus` for CPU-only
+work. A per-user model permit wait clears automatically across workers.
 Inspect `quota.blocked_by` when work is queued. A full concurrency limit clears
 when a slot opens. If submission returns HTTP 429, report the account limit and
 avoid resubmitting the same work. Waking upstream quota pauses cannot override

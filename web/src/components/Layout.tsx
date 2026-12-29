@@ -9,7 +9,10 @@ import {
   LayoutDashboard,
   ListChecks,
   LogOut,
+  Menu,
   Moon,
+  Users,
+  X,
   Pause,
   Play,
   RefreshCw,
@@ -21,7 +24,6 @@ import {
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAimp } from '../context/AimpContext';
 import { ProcessDrawer } from './ProcessDrawer';
-import { TaskPickerPopover } from './TaskPickerPopover';
 
 interface NavItem {
   to: string;
@@ -57,8 +59,9 @@ export const Layout: React.FC = () => {
     { to: '/artifacts', label: '产物中心', icon: FolderArchive },
   ];
   const infraNav: NavItem[] = [
+    ...(auth?.protected && auth.role === 'admin' ? [{ to: '/accounts', label: '用户与节点', icon: Users }] : []),
     { to: '/models', label: '模型管理', icon: Cpu },
-    { to: '/cluster', label: supervisor ? '计算节点' : '节点与压测', icon: Boxes, badge: overview?.nodes_online },
+    { to: '/cluster', label: supervisor ? '计算节点' : '节点运维', icon: Boxes, badge: overview?.nodes_online },
     { to: '/automation', label: '定时与通知', icon: Bell },
     { to: '/storage', label: '存储与体检', icon: Database },
     { to: '/audit', label: '日志与审计', icon: ScrollText },
@@ -73,210 +76,140 @@ export const Layout: React.FC = () => {
     '/overview': '团队指挥',
     '/tasks': '任务中心',
     '/artifacts': '产物中心',
+    '/accounts': '用户与节点',
     '/models': '模型管理中心',
-    '/cluster': supervisor ? '计算节点' : '计算节点与隔离压测',
+    '/cluster': supervisor ? '计算节点' : '节点运维与压测',
     '/automation': '7×24 定时自治与通知',
     '/storage': '对象存储与系统体检',
     '/audit': '实时日志与 SHA-256 审计',
   };
   const pageTitle = pageTitleMap[location.pathname] || 'AIMP 工作台';
 
-  return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* Left Sidebar */}
-      <aside className="sticky top-0 flex h-screen w-56 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex h-14 items-center gap-2.5 border-b border-slate-200 px-4 dark:border-slate-800">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs">
-            <Activity className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-bold tracking-tight">AIMP OS</div>
-            <div className="truncate font-mono text-[10px] text-slate-500">
-              {overview?.storage_backend || 'connecting...'}
-            </div>
+  const drawer = React.useRef<HTMLDialogElement>(null);
+  const [mobile, setMobile] = React.useState(() => window.matchMedia('(width < 64rem)').matches);
+  const [syncing, setSyncing] = React.useState(false);
+  React.useEffect(() => {
+    const query = window.matchMedia('(width < 64rem)');
+    const onChange = () => setMobile(query.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+  React.useEffect(() => {
+    drawer.current?.close();
+    window.scrollTo(0, 0);
+  }, [location.pathname]);
+
+  const navigation = (
+    <aside className="flex h-dvh flex-col bg-white dark:bg-slate-900">
+      <div className="flex min-h-20 items-center gap-3 px-5">
+        <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-blue-600 text-white">
+          <Activity className="size-6" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-lg font-bold tracking-tight">AIMP OS</div>
+          <div className="truncate text-xs text-slate-500 dark:text-slate-400" title={overview?.storage_backend}>
+            {overview?.storage_backend || '正在连接内核'}
           </div>
         </div>
+        {mobile && <button className="ui-icon" aria-label="关闭导航" onClick={() => drawer.current?.close()}><X /></button>}
+      </div>
 
-        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-          <div>
-            <div className="mb-1.5 px-2.5 text-[10.5px] font-bold tracking-wider text-slate-400 uppercase">
-              工作台
+      <nav aria-label="主导航" className="flex-1 space-y-8 overflow-y-auto px-3 py-5">
+        {[primaryNav, infraNav.filter(item => !supervisor || ['/cluster', '/audit'].includes(item.to))].map((group, i) => (
+          <div key={i}>
+            <div className="mb-3 px-4 text-xs font-medium tracking-wider text-slate-500 dark:text-slate-400">
+              {i === 0 ? '工作台' : '集群与治理'}
             </div>
-            <div className="space-y-0.5">
-              {primaryNav.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    className={({ isActive }) =>
-                      `flex items-center justify-between rounded-xl px-2.5 py-2 text-xs font-semibold transition ${
-                        isActive
-                          ? 'bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
-                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
-                      }`
-                    }
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className="h-4 w-4" />
-                      {item.label}
-                    </span>
-                    {item.badge != null && item.badge > 0 && (
-                      <span className="rounded-full bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
-                        {item.badge}
-                      </span>
-                    )}
-                  </NavLink>
-                );
-              })}
+            <div className="space-y-1">
+              {group.map(({ to, label, icon: Icon, badge }) => (
+                <NavLink key={to} to={to} onClick={() => drawer.current?.close()}
+                  className={({ isActive }) => `flex min-h-12 items-center gap-3 rounded-xl px-4 text-sm font-medium transition-colors ${
+                    isActive ? 'bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}>
+                  <Icon className="size-[19px]" />
+                  <span className="flex-1">{label}</span>
+                  {!!badge && <span className={`rounded-md px-2 py-0.5 text-xs tabular-nums ${
+                    to === '/cluster' ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'}`}>{badge}</span>}
+                </NavLink>
+              ))}
             </div>
           </div>
+        ))}
+      </nav>
 
-          <div>
-            <div className="mb-1.5 px-2.5 text-[10.5px] font-bold tracking-wider text-slate-400 uppercase">
-              集群与治理
-            </div>
-            <div className="space-y-0.5">
-              {infraNav.filter((item) => !supervisor || ['/cluster', '/audit'].includes(item.to)).map((item) => {
-                const Icon = item.icon;
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    className={({ isActive }) =>
-                      `flex items-center justify-between rounded-xl px-2.5 py-2 text-xs font-semibold transition ${
-                        isActive
-                          ? 'bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
-                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
-                      }`
-                    }
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className="h-4 w-4" />
-                      {item.label}
-                    </span>
-                    {item.badge != null && item.badge > 0 && (
-                      <span className="rounded-full bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                        {item.badge}
-                      </span>
-                    )}
-                  </NavLink>
-                );
-              })}
-            </div>
+      <div className="space-y-3 border-t border-slate-200 p-4 dark:border-slate-800">
+        <div className="flex items-center gap-2 px-1 text-xs text-slate-500 dark:text-slate-400">
+          <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+          {connected ? `${polling ? '已同步' : '已暂停'} · ${lastSync}` : '等待连接'}
+        </div>
+        <div className="flex items-center gap-3">
+          <ShieldCheck className="size-5 shrink-0 text-blue-600 dark:text-blue-400" />
+          <div className="min-w-0 flex-1">
+            {supervisor && <div className="truncate font-mono text-sm font-semibold" title={auth.user_id || ''}>{auth.user_id}</div>}
+            <span id="rbacRoleText" className="text-sm font-medium">
+              {auth?.protected ? supervisor ? 'Supervisor' : auth.can_write ? 'RBAC 管理员' : '只读观察者' : '开放模式'}
+            </span>
           </div>
-        </nav>
-
-        <div className="border-t border-slate-200 p-3 dark:border-slate-800">
-          {supervisor && (
-            <div className="mb-1 truncate px-2 font-mono text-xs font-semibold" title={auth.user_id || ''}>
-              {auth.user_id}
-            </div>
+          {auth?.protected && (
+            <button id="logoutBtn" onClick={logout} title="退出登录" aria-label="退出登录" className="ui-icon hover:text-red-600">
+              <LogOut />
+            </button>
           )}
-          <div className="flex items-center justify-between rounded-xl bg-slate-50 px-2.5 py-2 text-[11px] dark:bg-slate-950">
-            <span className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-              <ShieldCheck
-                className={`h-3.5 w-3.5 ${overview?.audit_verified === false ? 'text-red-500' : 'text-emerald-500'}`}
-              />
-              <span id="rbacRoleText" className="font-semibold">
-                {auth?.protected
-                  ? supervisor ? 'Supervisor' : auth.can_write
-                    ? 'RBAC 管理员'
-                    : '只读观察者'
-                  : '开放模式'}
-              </span>
-            </span>
-            {auth?.protected && (
-              <button
-                id="logoutBtn"
-                type="button"
-                onClick={logout}
-                title="退出登录"
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-slate-500 hover:bg-slate-200 hover:text-red-600 dark:hover:bg-slate-800"
-              >
-                <LogOut className="h-3 w-3" />
-                退出
-              </button>
-            )}
-          </div>
         </div>
-      </aside>
+      </div>
+    </aside>
+  );
 
-      {/* Main Content Shell */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/90 px-6 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/90">
-          <div className="flex min-w-0 items-center gap-3">
-            <h1 className="truncate text-sm font-bold text-slate-900 dark:text-slate-100">{pageTitle}</h1>
-            {location.pathname === '/overview' && <TaskPickerPopover />}
-          </div>
-
-          <div className="flex items-center gap-2">
-            {quota && (
-              <NavLink
-                to="/cluster"
-                title="查看账号用量和调度限制"
-                className={`whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium ${
-                  quota.blocked_by
-                    ? 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
-                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                }`}
-              >
-                {quota.blocked_by && quota.blocked_by !== 'max_concurrent'
-                  ? '配额已满'
-                  : `并发 ${quota.active} / ${quota.limits.max_concurrent ?? '∞'}`}
+  return (
+    <div className="min-h-dvh bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {mobile ? (
+        <dialog ref={drawer} aria-label="工作台导航" className="fixed inset-y-0 left-0 m-0 max-h-dvh w-72 max-w-[88vw] text-inherit backdrop:bg-slate-950/45"
+          onClick={e => { if (e.target === e.currentTarget) drawer.current?.close(); }}>
+          {navigation}
+        </dialog>
+      ) : (
+        <div className="fixed inset-y-0 left-0 z-40 w-60 border-r border-slate-200 dark:border-slate-800">{navigation}</div>
+      )}
+      <div className="lg:pl-60">
+        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="mx-auto flex min-h-16 max-w-[1440px] items-center justify-between gap-2 px-2 sm:min-h-20 sm:px-6 xl:px-8">
+            <div className="flex min-w-0 items-center gap-2">
+              {mobile && <button aria-label="打开导航" className="ui-icon" onClick={() => drawer.current?.showModal()}><Menu /></button>}
+              <h1 className="truncate text-lg font-semibold sm:text-xl">{pageTitle}</h1>
+            </div>
+            <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+              {quota && <NavLink to="/cluster" className="ui-btn hidden md:inline-flex">
+                {quota.blocked_by && quota.blocked_by !== 'max_concurrent' ? '配额已满' : `并发 ${quota.active} / ${quota.limits.max_concurrent ?? '∞'}`}
                 {quota.queued > 0 && ` · 等待 ${quota.queued}`}
-              </NavLink>
-            )}
-            {balanceText && (
-              <button
-                type="button"
-                onClick={() => refreshConfigAndBalances(true)}
-                title="点击刷新上游账户余额"
-                className="hidden items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 sm:inline-flex dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
-              >
-                <Wallet className="h-3 w-3" />
-                {balanceText}
+              </NavLink>}
+              {balanceText && <button className="ui-btn hidden max-w-56 md:inline-flex" onClick={() => refreshConfigAndBalances(true)} title="刷新上游余额">
+                <Wallet className="size-4 shrink-0" /><span className="truncate">{balanceText}</span>
+              </button>}
+              {!connected && <span className="hidden text-sm text-amber-700 sm:block dark:text-amber-400">等待连接</span>}
+              <button className="ui-icon" onClick={() => setPolling(!polling)} aria-pressed={!polling}
+                title={polling ? '暂停自动刷新' : '恢复自动刷新'} aria-label={polling ? '暂停自动刷新' : '恢复自动刷新'}>
+                {polling ? <Pause /> : <Play className="text-amber-600" />}
               </button>
-            )}
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
-              <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-red-500'}`} />
-              {connected ? `已连接 · ${lastSync}` : '连接中断'}
-            </span>
-            <button
-              type="button"
-              onClick={() => setPolling(!polling)}
-              title={polling ? '暂停自动刷新' : '恢复自动刷新'}
-              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              {polling ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                refreshAll();
-                refreshConfigAndBalances(false);
-              }}
-              title="立即刷新"
-              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={toggleDark}
-              title="切换浅色 / 深色主题"
-              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            </button>
+              <button className="ui-icon" disabled={syncing} onClick={async () => {
+                setSyncing(true);
+                try { await Promise.all([refreshAll(), refreshConfigAndBalances(false)]); }
+                finally { setSyncing(false); }
+              }} title="立即刷新" aria-label="立即刷新">
+                <RefreshCw className={syncing ? 'animate-spin' : ''} />
+              </button>
+              <button className="ui-icon" onClick={toggleDark} title="切换浅色 / 深色主题" aria-label="切换浅色 / 深色主题">
+                {dark ? <Sun /> : <Moon />}
+              </button>
+            </div>
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-6">
+        <main className="mx-auto w-full max-w-[1440px] p-4 sm:p-6 xl:p-8">
           <Outlet />
         </main>
       </div>
-
       <ProcessDrawer />
     </div>
   );

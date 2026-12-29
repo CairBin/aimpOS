@@ -22,11 +22,21 @@ audit = "aimp-audit.jsonl"
 
 # Optional dedicated node credential for /ws/node only.
 # node_token_env = "AIMP_NODE_TOKEN"
+# For named nodes use individual credentials instead of the shared option above.
+# node_tokens = { win-main = "AIMP_NODE_WIN", mac = "AIMP_NODE_MAC", docker-worker = "AIMP_NODE_LINUX", win-wsl = "AIMP_NODE_WSL" }
+# Opt in to receiving specific primary model credentials on named nodes only.
+# node_model_tiers = { win-main = ["weak"], mac = ["medium", "strong"] }
+# Disconnect silent workers after 10 to 3600 seconds, default 30.
+heartbeat_timeout_secs = 30
 # One external supervisor per account. Use distinct random secrets in the Kernel environment.
 # [[kernel.supervisors]]
 # id = "gemini-win"
 # token_env = "AIMP_SUP_GEMINI"
 # allow_execution = false  # true grants trusted code execution on workers
+# Nested limits.worker applies across this account's workers. Supply cpus and memory_mb for Docker.
+# limits = { max_concurrent = 2, monthly_tokens = 5000000, monthly_cost_usd = 15.0, max_output_bytes = 1073741824, worker = { docker_cpu_millis = 2000, docker_memory_mb = 4096, docker_gpus = 0, max_rpm = 30, max_task_output_bytes = 8388608 } }
+# Optional. Skip nodes when using a shared node credential.
+# access = { nodes = ["win-main", "mac"], runtimes = ["host_process"], tiers = ["weak"], models = ["deepseek-chat"] }
 # [[kernel.supervisors]]
 # id = "codex-mac"
 # token_env = "AIMP_SUP_CODEX"
@@ -60,10 +70,13 @@ api_key_env = "GEMINI_API_KEY"
 max_rpm = 30
 
 [node]
+workspace_root = "aimp-workspaces"
 name = "local-node-1"
 kernel_ws_url = "ws://127.0.0.1:7070/ws/node"
 runtimes = ["host_process", "docker", "wsl", "mock"]
 max_processes = 8
+# Number of GPUs available to this worker for Docker scheduling.
+gpu_count = 0
 
 [storage]
 # Control-plane SQLite stores only lightweight metadata + <=240-char preview;
@@ -140,8 +153,8 @@ fn default_rpm() -> usize {
 }
 
 impl ModelSlotConfig {
-    /// Resolves API key from inline config, explicit `api_key_env`, or provider default env var.
-    pub fn resolve_api_key(&self) -> Option<String> {
+    /// This is the only credential eligible for opt-in forwarding to remote workers.
+    pub fn explicit_api_key(&self) -> Option<String> {
         if let Some(inline) = &self.api_key {
             let trimmed = inline.trim();
             if !trimmed.is_empty() {
@@ -156,35 +169,45 @@ impl ModelSlotConfig {
                 }
             }
         }
-        let fallback_env = match self.provider {
-            ProviderKind::OpenaiCompat => Some("OPENAI_API_KEY"),
-            ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY"),
-            ProviderKind::Gemini => Some("GEMINI_API_KEY"),
-            ProviderKind::Mock => None,
-        };
-        if let Some(env_name) = fallback_env {
-            if let Ok(val) = std::env::var(env_name) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
         None
     }
 
-    pub fn build_provider(&self) -> Option<Arc<dyn LlmProvider>> {
-        self.build_provider_with_fallback(None)
+    /// Implicit vendor credentials are only valid at that vendor's default endpoint.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let explicit = self.explicit_api_key();
+        if explicit.is_some() || self.api_key_env.is_some() {
+            return explicit;
+        }
+        let (env_name, default_url) = match self.provider {
+            ProviderKind::OpenaiCompat => ("OPENAI_API_KEY", "https://api.openai.com/v1"),
+            ProviderKind::Anthropic => ("ANTHROPIC_API_KEY", "https://api.anthropic.com"),
+            ProviderKind::Gemini => ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta"),
+            ProviderKind::Mock => return None,
+        };
+        if self.base_url.as_deref().is_some_and(|url| url.trim_end_matches('/') != default_url) {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
     }
 
-    pub fn build_provider_with_fallback(
-        &self,
-        fallback_key: Option<&str>,
-    ) -> Option<Arc<dyn LlmProvider>> {
-        let resolve_key = || {
-            self.resolve_api_key()
-                .or_else(|| fallback_key.map(ToString::to_string))
-        };
+    /// Preserve local same-endpoint inheritance without borrowing keys across providers.
+    pub fn local_api_key(&self, supervisor: Option<&Self>) -> Option<String> {
+        self.resolve_api_key().or_else(|| {
+            supervisor
+                .filter(|s| self.api_key_env.is_none() && s.provider == self.provider && s.base_url == self.base_url)
+                .and_then(Self::resolve_api_key)
+        })
+    }
+
+    pub fn build_provider(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.build_local_provider(None)
+    }
+
+    pub fn build_local_provider(&self, supervisor: Option<&Self>) -> Option<Arc<dyn LlmProvider>> {
+        let resolve_key = || self.local_api_key(supervisor);
         match self.provider {
             ProviderKind::Mock => Some(Arc::new(MockLlmProvider::new("mock-config", |req| {
                 Ok(format!(
@@ -226,14 +249,35 @@ impl ModelSlotConfig {
     }
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 /// Admission limits per external identity. Omitted fields are unlimited.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SupervisorLimits {
+    #[serde(skip_serializing_if = "aimp_proto::WorkerLimits::is_default")]
+    pub worker: aimp_proto::WorkerLimits,
     pub max_concurrent: Option<usize>,
     pub monthly_tokens: Option<u64>,
     pub monthly_cost_usd: Option<f64>,
     pub max_output_bytes: Option<u64>,
+    /// Scheduling priority in range -100..=100 (higher runs first; equal priority uses fair-share round-robin).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+    /// Guaranteed minimum cluster process slots reserved for this user when enabled and within budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_slots: Option<usize>,
+    /// Optional guaranteed Docker CPU millicores reserved for this user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_docker_cpu_millis: Option<u64>,
+    /// Optional guaranteed Docker RAM (MB) reserved for this user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_docker_memory_mb: Option<u64>,
+    /// Hard NAS / Object Storage capacity cap (deliverables + workspace sync snapshots) in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,8 +287,12 @@ pub struct SupervisorAccount {
     pub token_env: String,
     #[serde(default)]
     pub allow_execution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     #[serde(default, skip_serializing_if = "SupervisorLimits::is_unlimited")]
     pub limits: SupervisorLimits,
+    #[serde(default, skip_serializing_if = "aimp_proto::WorkerAccess::is_default")]
+    pub access: aimp_proto::WorkerAccess,
 }
 
 impl SupervisorLimits {
@@ -259,6 +307,12 @@ pub struct KernelSection {
     pub supervisors: Vec<SupervisorAccount>,
     #[serde(default)]
     pub node_token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_tokens: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_model_tiers: BTreeMap<String, Vec<ModelTier>>,
+    #[serde(default = "default_heartbeat_timeout")]
+    pub heartbeat_timeout_secs: u64,
     #[serde(default = "default_bind")]
     pub bind: String,
     #[serde(default = "default_db")]
@@ -345,11 +399,18 @@ fn default_audit() -> String {
     "aimp-audit.jsonl".to_string()
 }
 
+fn default_heartbeat_timeout() -> u64 {
+    30
+}
+
 impl Default for KernelSection {
     fn default() -> Self {
         Self {
             supervisors: vec![],
             node_token_env: None,
+            node_tokens: BTreeMap::new(),
+            node_model_tiers: BTreeMap::new(),
+            heartbeat_timeout_secs: default_heartbeat_timeout(),
             bind: default_bind(),
             db: default_db(),
             audit: default_audit(),
@@ -381,6 +442,10 @@ pub struct ModelsSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSection {
+    #[serde(default)]
+    pub gpu_count: u32,
+    #[serde(default = "default_workspace_root")]
+    pub workspace_root: std::path::PathBuf,
     #[serde(default = "default_node_name")]
     pub name: String,
     #[serde(default = "default_ws_url")]
@@ -407,6 +472,10 @@ impl NodeSection {
     }
 }
 
+fn default_workspace_root() -> std::path::PathBuf {
+    "aimp-workspaces".into()
+}
+
 fn default_node_name() -> String {
     "local-node-1".to_string()
 }
@@ -424,6 +493,8 @@ impl Default for NodeSection {
     fn default() -> Self {
         Self {
             name: default_node_name(),
+            gpu_count: 0,
+            workspace_root: default_workspace_root(),
             kernel_ws_url: default_ws_url(),
             runtimes: default_runtimes(),
             max_processes: default_max_procs(),
@@ -464,6 +535,8 @@ pub struct NotificationSection {
     pub notify_on_approval: bool,
     #[serde(default = "default_notif_true")]
     pub notify_on_low_balance: bool,
+    #[serde(default)]
+    pub notify_on_node_offline: bool,
 }
 
 fn default_notif_true() -> bool {
@@ -481,6 +554,7 @@ impl Default for NotificationSection {
             notify_on_failure: true,
             notify_on_approval: true,
             notify_on_low_balance: true,
+            notify_on_node_offline: false,
         }
     }
 }
@@ -766,16 +840,11 @@ impl AimpConfig {
     }
 
     /// Builds a `ModelRouter` populated with every tier that has a configured provider/API key.
-    /// If a tier omits `api_key` but shares the same `(provider, base_url)` as `[supervisor]`,
+    /// If a tier omits `api_key` and `api_key_env` but shares the same `(provider, base_url)` as `[supervisor]`,
     /// it automatically inherits the supervisor's resolved API key so users don't have to paste it 4 times.
     pub fn build_model_router(&self) -> (ModelRouter, Vec<LoadedTierStatus>) {
         let router = ModelRouter::new();
         let mut statuses = Vec::new();
-        let sup_fallback = self.supervisor.as_ref().and_then(|s| {
-            s.resolve_api_key()
-                .map(|k| (s.provider, s.base_url.clone(), k))
-        });
-
         for (tier, slot_opt, fallbacks) in [
             (ModelTier::Weak, &self.models.weak, &self.models.weak_fallbacks),
             (
@@ -790,14 +859,7 @@ impl AimpConfig {
             ),
         ] {
             if let Some(slot) = slot_opt {
-                let inherited_key = sup_fallback.as_ref().and_then(|(p, base, k)| {
-                    if *p == slot.provider && *base == slot.base_url {
-                        Some(k.as_str())
-                    } else {
-                        None
-                    }
-                });
-                let provider = slot.build_provider_with_fallback(inherited_key);
+                let provider = slot.build_local_provider(self.supervisor.as_ref());
                 let key_configured = provider.is_some();
                 if let Some(p) = provider {
                     router.register(TierEndpoint {
@@ -815,14 +877,7 @@ impl AimpConfig {
                 });
             }
             for fb in fallbacks {
-                let inherited_key = sup_fallback.as_ref().and_then(|(p, base, k)| {
-                    if *p == fb.provider && *base == fb.base_url {
-                        Some(k.as_str())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(p) = fb.build_provider_with_fallback(inherited_key) {
+                if let Some(p) = fb.build_local_provider(self.supervisor.as_ref()) {
                     router.register_fallback(TierEndpoint {
                         tier,
                         model_name: fb.model.clone(),
@@ -915,5 +970,28 @@ base_url = "https://api.deepseek.com/v1"
         assert!(statuses.iter().all(|s| s.key_configured));
         assert!(router.endpoint(ModelTier::Weak).is_some());
         assert!(router.endpoint(ModelTier::Strong).is_some());
+    }
+
+    #[test]
+    fn local_credentials_require_matching_provider_and_url() {
+        let supervisor = ModelSlotConfig {
+            provider: ProviderKind::OpenaiCompat,
+            model: "review".into(),
+            base_url: Some("https://first.invalid/v1".into()),
+            api_key: Some("review-only".into()),
+            api_key_env: None,
+            max_rpm: 5,
+        };
+        let mut slot = ModelSlotConfig { api_key: None, ..supervisor.clone() };
+        assert!(slot.explicit_api_key().is_none());
+        assert_eq!(slot.local_api_key(Some(&supervisor)), supervisor.api_key);
+        slot.provider = ProviderKind::Anthropic;
+        assert!(slot.local_api_key(Some(&supervisor)).is_none());
+        slot.provider = supervisor.provider;
+        slot.base_url = Some("https://second.invalid/v1".into());
+        assert!(slot.build_local_provider(Some(&supervisor)).is_none());
+        slot.base_url = supervisor.base_url.clone();
+        slot.api_key_env = Some("AIMP_TEST_UNSET_MODEL_KEY_037914".into());
+        assert!(slot.local_api_key(Some(&supervisor)).is_none());
     }
 }

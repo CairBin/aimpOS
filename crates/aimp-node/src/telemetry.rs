@@ -7,7 +7,7 @@ pub struct HostTelemetry {
     pub cpu_usage_pct: f32,
 }
 
-/// Zero-dependency native OS telemetry sampler (Win32 kernel32 / Linux `/proc`)
+/// Native OS telemetry sampler (Win32 kernel32, Linux /proc, macOS Mach)
 /// reporting live host CPU utilization and available memory for cluster load-balancing.
 #[derive(Default)]
 pub struct HostTelemetrySampler {
@@ -85,7 +85,7 @@ fn sample_memory_mb() -> (u64, u64) {
             status.ull_avail_phys / (1024 * 1024),
         )
     } else {
-        (16_384, 8_192)
+        (0, 0)
     }
 }
 
@@ -103,11 +103,7 @@ fn sample_cpu_ticks() -> Option<(u64, u64)> {
         }
     }
     extern "system" {
-        fn GetSystemTimes(
-            idle: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     }
     let mut idle = FileTime {
         dw_low_date_time: 0,
@@ -134,7 +130,7 @@ fn sample_cpu_ticks() -> Option<(u64, u64)> {
 #[cfg(target_os = "linux")]
 fn sample_memory_mb() -> (u64, u64) {
     let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
-        return (16_384, 8_192);
+        return (0, 0);
     };
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;
@@ -154,7 +150,7 @@ fn sample_memory_mb() -> (u64, u64) {
         }
     }
     if total_kb == 0 {
-        (16_384, 8_192)
+        (0, 0)
     } else {
         (total_kb / 1024, avail_kb / 1024)
     }
@@ -177,18 +173,127 @@ fn sample_cpu_ticks() -> Option<(u64, u64)> {
     Some((idle, total))
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn sample_memory_mb() -> (u64, u64) {
-    (16_384, 8_192)
+    (0, 0)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn sample_cpu_ticks() -> Option<(u64, u64)> {
     None
 }
 
+// Retain one host port for this process instead of acquiring a send right on each tick.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn mac_host() -> libc::mach_port_t {
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
+}
+
+#[cfg(target_os = "macos")]
+fn sample_memory_mb() -> (u64, u64) {
+    let mut total = 0u64;
+    let mut size = std::mem::size_of_val(&total);
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics>::zeroed();
+    let mut count = (std::mem::size_of::<libc::vm_statistics>()
+        / std::mem::size_of::<libc::integer_t>()) as u32;
+    // SAFETY: each output buffer matches its selector, with byte and word counts respectively.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        if page <= 0
+            || libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                std::ptr::addr_of_mut!(total).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            || libc::host_statistics(
+                mac_host(),
+                libc::HOST_VM_INFO,
+                stats.as_mut_ptr().cast(),
+                &mut count,
+            ) != libc::KERN_SUCCESS
+        {
+            return (0, 0);
+        }
+        let stats = stats.assume_init();
+        let reclaimable =
+            (u64::from(stats.free_count) + u64::from(stats.inactive_count)) * page as u64;
+        (total >> 20, reclaimable.min(total) >> 20)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_cpu_ticks() -> Option<(u64, u64)> {
+    let mut load = std::mem::MaybeUninit::<libc::host_cpu_load_info>::zeroed();
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: HOST_CPU_LOAD_INFO fills exactly the four integer counters in this structure.
+    unsafe {
+        if libc::host_statistics(
+            mac_host(),
+            libc::HOST_CPU_LOAD_INFO,
+            load.as_mut_ptr().cast(),
+            &mut count,
+        ) != libc::KERN_SUCCESS
+        {
+            return None;
+        }
+        let ticks = load.assume_init().cpu_ticks.map(u64::from);
+        Some((
+            ticks[libc::CPU_STATE_IDLE as usize],
+            ticks.into_iter().sum(),
+        ))
+    }
+}
+
+/// Best effort, only used by workers advertising GPUs. Unknown is distinct from zero load.
+pub(crate) async fn gpu_load() -> Option<f32> {
+    let mut cmd = tokio::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ])
+    .kill_on_drop(true)
+    .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    gpu_average(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn gpu_average(raw: &str) -> Option<f32> {
+    let mut total = 0.0;
+    let mut count = 0;
+    for row in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let pct: f32 = row.trim().parse().ok()?;
+        if !(0.0..=100.0).contains(&pct) {
+            return None;
+        }
+        total += pct;
+        count += 1;
+    }
+    (count > 0).then(|| total / count as f32)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_reports_distinguish_idle_from_unavailable() {
+        assert_eq!(super::gpu_average("0"), Some(0.0));
+        assert_eq!(super::gpu_average("30\r\n70\r\n"), Some(50.0));
+        for raw in ["", "N/A", "101", "NaN", "20\nN/A"] {
+            assert_eq!(super::gpu_average(raw), None);
+        }
+    }
+
     use super::*;
 
     #[test]

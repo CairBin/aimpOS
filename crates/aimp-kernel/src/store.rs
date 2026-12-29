@@ -1,3 +1,5 @@
+use crate::engine::PendingHumanApproval;
+use crate::milestone::MilestoneProject;
 use aimp_proto::{NodeInfo, ProcessId, ProcessRecord, TaskGraph, TaskUnit};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
@@ -35,12 +37,15 @@ pub struct UsageRecord {
 }
 
 pub struct PersistedSnapshot {
+    pub pending_approvals: HashMap<Uuid, PendingHumanApproval>,
+    pub milestones: HashMap<Uuid, MilestoneProject>,
     pub archived_graphs: HashSet<Uuid>,
     pub graphs: HashMap<Uuid, TaskGraph>,
     pub processes: HashMap<ProcessId, ProcessRecord>,
     pub task_units: HashMap<ProcessId, TaskUnit>,
     pub nodes_history: Vec<NodeInfo>,
     pub usage_records: Vec<UsageRecord>,
+    pub worker_permits: Vec<(String, i64)>,
 }
 
 /// WAL-backed SQLite persistence layer for the AIMP Kernel OS state machine & cost ledger.
@@ -176,8 +181,25 @@ impl SqliteStateStore {
                  );",
             )?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS worker_permits (
+                owner_id TEXT NOT NULL,
+                granted_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS worker_permits_time ON worker_permits(granted_ms);
+            CREATE TABLE IF NOT EXISTS pending_approvals (
+                request_id TEXT PRIMARY KEY,
+                process_id TEXT NOT NULL UNIQUE REFERENCES processes(process_id),
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS milestone_projects (
+                project_id TEXT PRIMARY KEY,
+                allow_execution INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );",
+        )?;
         tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')",
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')",
             [],
         )?;
         tx.commit()?;
@@ -190,8 +212,20 @@ impl SqliteStateStore {
         graph: &TaskGraph,
         records: &[ProcessRecord],
     ) -> Result<(), StoreError> {
+        self.save_stage_submission(graph, records, None)
+    }
+
+    pub(crate) fn save_stage_submission(
+        &self,
+        graph: &TaskGraph,
+        records: &[ProcessRecord],
+        project: Option<&MilestoneProject>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(project) = project {
+            Self::upsert_project(&tx, project)?;
+        }
         tx.execute(
             "INSERT INTO graphs (graph_id, title, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![graph.graph_id.to_string(), graph.title, serde_json::to_string(graph)?, graph.created_at.to_rfc3339()],
@@ -217,6 +251,24 @@ impl SqliteStateStore {
         Ok(())
     }
 
+    fn upsert_project(conn: &Connection, project: &MilestoneProject) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT INTO milestone_projects (project_id,allow_execution,payload_json)
+             VALUES (?1,?2,?3) ON CONFLICT(project_id) DO UPDATE SET
+             allow_execution=excluded.allow_execution,payload_json=excluded.payload_json",
+            params![
+                project.project_id.to_string(),
+                project.allow_execution,
+                serde_json::to_string(project)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn save_project(&self, project: &MilestoneProject) -> Result<(), StoreError> {
+        Self::upsert_project(&self.conn.lock().unwrap(), project)
+    }
+
     pub fn mark_archived(&self, id: Uuid) -> Result<(), StoreError> {
         self.conn.lock().unwrap().execute(
             "INSERT OR IGNORE INTO archived_graphs (graph_id) VALUES (?1)",
@@ -226,10 +278,30 @@ impl SqliteStateStore {
     }
 
     pub fn update_process_record(&self, record: &ProcessRecord) -> Result<(), StoreError> {
+        self.save_process_and_approval(record, None)
+    }
+
+    pub(crate) fn save_process_and_approval(
+        &self,
+        record: &ProcessRecord,
+        pending: Option<&PendingHumanApproval>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(approval) = pending {
+            tx.execute(
+                "INSERT INTO pending_approvals (request_id,process_id,payload_json) VALUES (?1,?2,?3)",
+                params![approval.request_id.to_string(), record.process_id.to_string(), serde_json::to_string(approval)?],
+            )?;
+        } else if record.state != aimp_proto::ProcessState::WaitingApproval {
+            tx.execute(
+                "DELETE FROM pending_approvals WHERE process_id=?1",
+                [record.process_id.to_string()],
+            )?;
+        }
         let record_json = serde_json::to_string(record)?;
         let state = format!("{:?}", record.state);
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let updated = tx.execute(
             "UPDATE processes
              SET state = ?2, attempt = ?3, record_json = ?4, updated_at = ?5
              WHERE process_id = ?1",
@@ -241,6 +313,10 @@ impl SqliteStateStore {
                 record.updated_at.to_rfc3339()
             ],
         )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -257,6 +333,15 @@ impl SqliteStateStore {
                 info.last_heartbeat.to_rfc3339()
             ],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_worker_permit(&self, owner: &str, now_ms: i64) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM worker_permits WHERE granted_ms <= ?1", [now_ms - 60_000])?;
+        tx.execute("INSERT INTO worker_permits(owner_id, granted_ms) VALUES (?1, ?2)", params![owner, now_ms])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -279,6 +364,57 @@ impl SqliteStateStore {
                 rec.estimated_cost_usd,
                 rec.owner_id
             ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn node_registry(&self) -> Result<Option<String>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT value FROM meta WHERE key = 'node_registry_v1'",
+            [],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn save_node_registry(&self, data: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('node_registry_v1', ?1)",
+            [data],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn account_directory(&self) -> Result<Option<String>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT value FROM meta WHERE key = 'supervisor_directory_v1'",
+            [],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn save_account_directory(&self, data: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('supervisor_directory_v1', ?1)",
+            [data],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_groups(&self) -> Result<Option<String>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT value FROM meta WHERE key = 'supervisor_groups_v1'",
+            [],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn save_supervisor_groups(&self, data: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('supervisor_groups_v1', ?1)",
+            [data],
         )?;
         Ok(())
     }
@@ -364,7 +500,41 @@ impl SqliteStateStore {
                 archived_graphs.insert(id);
             }
         }
+        let mut pending_approvals = HashMap::new();
+        let mut stmt = conn.prepare("SELECT payload_json FROM pending_approvals")?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            let mut pending: PendingHumanApproval = serde_json::from_str(&row?)?;
+            if processes.get(&pending.process_id).is_some_and(|p| {
+                p.state == aimp_proto::ProcessState::WaitingApproval
+                    && p.graph_id == pending.graph_id
+                    && p.task_id == pending.task_id
+            }) {
+                // The original WebSocket and its in-memory reply channel are gone.
+                pending.detached = true;
+                pending_approvals.insert(pending.request_id, pending);
+            }
+        }
+        let mut milestones = HashMap::new();
+        let mut stmt =
+            conn.prepare("SELECT payload_json,allow_execution FROM milestone_projects")?;
+        for row in stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })? {
+            let (payload, allowed) = row?;
+            let mut project: MilestoneProject = serde_json::from_str(&payload)?;
+            project.allow_execution = allowed;
+            milestones.insert(project.project_id, project);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT owner_id, granted_ms FROM worker_permits WHERE granted_ms > ?1 ORDER BY granted_ms"
+        )?;
+        let worker_permits = stmt.query_map([Utc::now().timestamp_millis() - 60_000], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?.collect::<Result<Vec<_>, _>>()?;
         Ok(PersistedSnapshot {
+            worker_permits,
+            pending_approvals,
+            milestones,
             archived_graphs,
             graphs,
             processes,

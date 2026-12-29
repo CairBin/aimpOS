@@ -64,6 +64,40 @@ pub enum SupervisionVerdict {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuditEvent {
+    NodePolicyChanged {
+        name: String,
+        action: String,
+        mode: String,
+        revision: Uuid,
+    },
+    SupervisorAccountChanged {
+        user_id: String,
+        action: String,
+        enabled: bool,
+        revision: Uuid,
+    },
+    PermissionGroupChanged {
+        group_id: String,
+        action: String,
+        affected_users: Vec<String>,
+        revision: Uuid,
+    },
+    StorageQuotaExceeded {
+        user_id: String,
+        used_bytes: u64,
+        incoming_bytes: u64,
+        limit_bytes: u64,
+        resource: String,
+    },
+    UserStoragePurged {
+        user_id: String,
+        deleted_objects: usize,
+        reclaimed_bytes: u64,
+    },
+    ConfigChanged {
+        section: String,
+        summary: String,
+    },
     GraphSubmitted {
         title: String,
         unit_count: usize,
@@ -147,6 +181,71 @@ pub enum AuditEvent {
         final_state: ProcessState,
         summary: String,
     },
+}
+
+impl AuditEvent {
+    /// Classifies each audit event into a governance category for the System Admin Audit Center.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::SupervisorAccountChanged { .. }
+            | Self::PermissionGroupChanged { .. }
+            | Self::ConfigChanged { .. } => "permissions",
+            Self::NodePolicyChanged { .. } | Self::NodeOffline { .. } => "nodes",
+            Self::ModelInvoked { .. } | Self::ModelEscalated { .. } => "resources",
+            Self::StorageQuotaExceeded { .. } | Self::UserStoragePurged { .. } => "storage",
+            Self::GraphSubmitted { .. }
+            | Self::TaskScheduled { .. }
+            | Self::LeaseAcquired { .. }
+            | Self::LeaseDenied { .. }
+            | Self::LeaseReleased { .. }
+            | Self::WorktreeCreated { .. }
+            | Self::WorktreeMerged { .. }
+            | Self::WorktreeConflict { .. }
+            | Self::ProcessSpawned { .. }
+            | Self::SupervisionRequested { .. }
+            | Self::SupervisionDecided { .. }
+            | Self::CheckpointSaved { .. }
+            | Self::TaskMigrated { .. }
+            | Self::ProcessFinished { .. } => "tasks",
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::NodePolicyChanged { .. } => "node_policy_changed",
+            Self::SupervisorAccountChanged { .. } => "supervisor_account_changed",
+            Self::PermissionGroupChanged { .. } => "permission_group_changed",
+            Self::StorageQuotaExceeded { .. } => "storage_quota_exceeded",
+            Self::UserStoragePurged { .. } => "user_storage_purged",
+            Self::ConfigChanged { .. } => "config_changed",
+            Self::GraphSubmitted { .. } => "graph_submitted",
+            Self::TaskScheduled { .. } => "task_scheduled",
+            Self::LeaseAcquired { .. } => "lease_acquired",
+            Self::LeaseDenied { .. } => "lease_denied",
+            Self::LeaseReleased { .. } => "lease_released",
+            Self::WorktreeCreated { .. } => "worktree_created",
+            Self::WorktreeMerged { .. } => "worktree_merged",
+            Self::WorktreeConflict { .. } => "worktree_conflict",
+            Self::ProcessSpawned { .. } => "process_spawned",
+            Self::ModelInvoked { .. } => "model_invoked",
+            Self::ModelEscalated { .. } => "model_escalated",
+            Self::SupervisionRequested { .. } => "supervision_requested",
+            Self::SupervisionDecided { .. } => "supervision_decided",
+            Self::CheckpointSaved { .. } => "checkpoint_saved",
+            Self::NodeOffline { .. } => "node_offline",
+            Self::TaskMigrated { .. } => "task_migrated",
+            Self::ProcessFinished { .. } => "process_finished",
+        }
+    }
+
+    pub fn subject_user_id(&self) -> Option<&str> {
+        match self {
+            Self::SupervisorAccountChanged { user_id, .. }
+            | Self::StorageQuotaExceeded { user_id, .. }
+            | Self::UserStoragePurged { user_id, .. } => Some(user_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

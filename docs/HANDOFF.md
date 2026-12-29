@@ -8,11 +8,13 @@
 
 - **项目名称**：AIMP (`All In My Power`) — 纯 Rust 编写的分布式多模型 AI 任务操作系统（Control Plane Kernel + 跨机 Compute Nodes + Web 管理控制台 + MCP 插件）。
 - **代码仓库**：`git@github.com:CairBin/aimpOS.git`（本地路径：`e:\myprogram\rust\all_in_my_power`）
-- **当前基线 Commit**：`2472c3b`（工作区干净，已完成 Phase 1–17 全部核心功能及多架构 Docker CI）
+- **当前 Git 基线为 `3accd20`**。本地工作区在此基础上继续开发多用户权限、调度恢复、工作区同步、Web 用户管理和节点运维。接手前请先核对 `git status`，保留已有改动。
+  - `3accd20 feat: 添加账户配额和公平调度`
   - `2472c3b feat: 支持Github Action 构建`
   - `8f99f70 feat: 重构UI并支持产物下载热配置模型等功能`
   - `074dcae first commit`
-- **最近一次完整验证基线**：
+- **当前工作区验证**。Web 单文件构建、Clippy 严格检查和 123 个 Rust 测试通过。Windows 发布版已在临时内核、双 Worker、本机模拟 Webhook 环境验证账号与节点隔离、维护与恢复派发、重启、令牌轮换和离线通知。真实六机、macOS 采样、GPU、NAS、Docker 和触屏实机验收仍待进行。
+- **历史验证记录（2472c3b）**
   - `pnpm --dir web run build`：0 TypeScript 错误，单文件输出 `crates/aimp-kernel/assets/dashboard.html`
   - `cargo clippy --workspace --all-targets --offline -- -D warnings`：0 warnings
   - `cargo test --workspace --offline`：**69/69 passed**
@@ -40,16 +42,18 @@
 
 - 技术栈：**React 18 + TypeScript + Vite 6 + Tailwind CSS v4 + Lucide React + HashRouter**。
 - 通过 `vite-plugin-singlefile` 编译为单个离线 HTML：`crates/aimp-kernel/assets/dashboard.html`，由 `aimp-kernel` 编译期内嵌（无需 Node 运行时即可部署）。
-- 8 个左侧导航页面（`web/src/pages/`）：
+- `web/src/pages/` 包含 9 个按角色展示的页面。小屏使用抽屉导航。
   1. `OverviewPage`（`#/overview`）：集群总览 + 可搜索任务切换弹窗 `TaskPickerPopover`
   2. `TasksPage`（`#/tasks`）：任务图列表、下发、审批、休眠唤醒与详情抽屉 `ProcessDrawer`
   3. `ArtifactsPage`（`#/artifacts`）：通用多文件树预览、单文件/整包 `.zip` 下载、`v1 vs v2` 并排 Diff
   4. `ModelsPage`（`#/models`）：4 档位（`supervisor`/`weak`/`medium`/`strong`）模型热更新、8 预设、Fallback 链、Write-only Key、在线测试对话与 `persist_to_toml` 落盘
-  5. `ClusterPage`（`#/cluster`）：在线算力节点、运行时能力与亲和标签视图
+  5. `ClusterPage`（`#/cluster`）：节点连接视图、运行时能力、标签、负载趋势和维护操作。管理逻辑见 `NodeOperations.tsx` 和[节点运维说明](DEPLOYMENT.md#节点运维与维护模式)
   6. `AutomationPage`（`#/automation`）：定时任务与 Webhook 通知配置
   7. `StoragePage`（`#/storage`）：本地 / OSS / Hybrid 存储与资产库状态
   8. `AuditPage`（`#/audit`）：防篡改 SHA-256 审计链日志
-- 安全门禁：`LoginGate.tsx` 全屏密码登录，后端签发 SHA-256 派生的 `HttpOnly; SameSite=Lax` Cookie（`aimp_session`），支持 `admin_password`（管理员）与 `readonly_token`（只读观察者）。
+  9. `AccountsPage`（`#/accounts`）仅对受保护的管理员开放，可创建用户、轮换令牌、分配节点、调整权限与配额。
+- `LoginGate.tsx` 支持管理员、只读观察者和独立 Supervisor 口令。服务端随机生成 `aimp_session`，Cookie 设置 HttpOnly 和 SameSite=Strict。计算节点凭据仅用于节点接入。
+- Kernel 的 `auth/directory.rs` 负责合并配置和 SQLite 账号记录。CLI 在启动监听和调度前校验目录。用户 ID 关联任务、里程碑、用量和工作区。详见[管理步骤与恢复规则](DEPLOYMENT.md#用控制台管理-supervisor)。
 
 ### 2.3 Antigravity 插件与交付脚本
 

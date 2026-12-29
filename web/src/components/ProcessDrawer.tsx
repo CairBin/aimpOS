@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Download, FileArchive, FileCode2, FolderOpen, X } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { apiFetch, apiJson, downloadWithAuth, extractHtmlDocument, fmtBytes, fmtTime, stripNodePrefix } from '../api/client';
+import { apiJson, downloadWithAuth, extractHtmlDocument, fmtBytes, fmtTime, stripNodePrefix } from '../api/client';
 import { useAimp } from '../context/AimpContext';
 import { StatusPill, TierBadge } from './StatusPill';
 
@@ -12,6 +12,11 @@ export const ProcessDrawer: React.FC = () => {
   const [viewMode, setViewMode] = useState<'raw' | 'html'>('raw');
   const [fullOutput, setFullOutput] = useState<string | null>(null);
   const [loadingOut, setLoadingOut] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const [decisionError, setDecisionError] = useState('');
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const [commandError, setCommandError] = useState('');
+  const [commandBusy, setCommandBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const match = React.useMemo(() => {
@@ -27,7 +32,9 @@ export const ProcessDrawer: React.FC = () => {
   }, [drawerProcessId, graphs]);
 
   useEffect(() => {
+    setLoadingOut(false);
     setTab('output');
+    setDecisionError('');
     setViewMode('raw');
     setFullOutput(null);
     if (!match?.proc.artifact_uri) return;
@@ -46,12 +53,21 @@ export const ProcessDrawer: React.FC = () => {
     };
   }, [match?.proc.process_id, match?.proc.artifact_uri]);
 
+  useEffect(() => {
+    const panel = dialog.current;
+    if (!panel) return;
+    setCommandError('');
+    panel.showModal();
+    return () => panel.close();
+  }, [match?.proc.process_id]);
+
   if (!drawerProcessId || !match) return null;
   const { graph, proc, unit } = match;
+  const snapshot = proc.workspace?.checkpoint ?? proc.workspace?.head;
   const outText = stripNodePrefix(fullOutput ?? proc.output ?? '');
   const htmlDoc = extractHtmlDocument(outText);
   const procApprovals = approvals.filter((a) => a.process_id === proc.process_id);
-  const procAudits = audit.filter((a) => a.task_id === proc.task_id).slice().reverse();
+  const procAudits = audit.filter((a) => a.graph_id === graph.graph_id && a.task_id === proc.task_id).slice().reverse();
   const files = proc.artifact_files?.length
     ? proc.artifact_files
     : outText
@@ -59,33 +75,47 @@ export const ProcessDrawer: React.FC = () => {
       : [];
   const terminal = ['completed', 'failed', 'killed'].includes(proc.state);
 
-  const handleKill = async () => {
-    await apiFetch(`/api/v1/processes/${proc.process_id}/kill`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: 'killed from Web Console' }),
-    });
-    await refreshAll();
+  const runCommand = async (action: 'kill' | 'resume') => {
+    if (commandBusy) return;
+    if (action === 'kill' && !window.confirm(`确定终止进程「${proc.task_id}」吗？`)) return;
+    setCommandBusy(true);
+    setCommandError('');
+    try {
+      await apiJson(`/api/v1/processes/${proc.process_id}/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: action === 'kill' ? JSON.stringify({ reason: 'killed from Web Console' }) : undefined,
+      });
+      await refreshAll();
+    } catch (err) {
+      setCommandError(err instanceof Error ? err.message : '进程操作失败');
+    } finally {
+      setCommandBusy(false);
+    }
   };
 
-  const handleResume = async () => {
-    await apiFetch(`/api/v1/processes/${proc.process_id}/resume`, { method: 'POST' });
-    await refreshAll();
-  };
-
-  const handleDecide = async (reqId: string, decision: 'approve' | 'reject' | 'terminate') => {
+  const handleDecide = async (reqId: string, decision: 'approve' | 'reject' | 'terminate', detached = false) => {
     const verdict =
       decision === 'approve'
         ? { decision: 'approve', reason: 'approved from Web Console', stdin_response: 'y' }
         : decision === 'reject'
           ? { decision: 'reject', reason: 'rejected from Web Console', feedback: 'please revise and retry' }
           : { decision: 'terminate', reason: 'terminated from Web Console' };
-    await apiFetch(`/api/v1/approvals/${reqId}/decide`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(verdict),
-    });
-    await refreshAll();
+    if (deciding) return;
+    setDeciding(true);
+    setDecisionError('');
+    try {
+      await apiJson(`/api/v1/approvals/${reqId}/decide?expected_detached=${detached}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(verdict),
+      });
+    } catch (err) {
+      setDecisionError(err instanceof Error ? err.message : '审批提交失败，请刷新后重试。');
+    } finally {
+      setDeciding(false);
+      await refreshAll();
+    }
   };
 
   const copyOut = async () => {
@@ -99,13 +129,12 @@ export const ProcessDrawer: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end">
-      <div
-        className="fixed inset-0 bg-slate-900/35 backdrop-blur-[1px]"
-        onClick={() => openProcessDrawer(null)}
-      />
-      <aside className="relative z-10 flex h-full w-full max-w-2xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+    <dialog ref={dialog} aria-label="进程详情"
+      className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-2xl bg-white text-inherit shadow-2xl backdrop:bg-slate-950/45 dark:bg-slate-900"
+      onCancel={() => openProcessDrawer(null)}
+      onClick={e => { if (e.target === e.currentTarget) openProcessDrawer(null); }}>
+      <aside className="flex h-full flex-col">
+        <div className="flex items-center justify-between gap-3 px-5 py-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="truncate font-mono text-sm font-bold">{proc.task_id}</h2>
@@ -116,33 +145,30 @@ export const ProcessDrawer: React.FC = () => {
               {graph.title} · node={proc.node_id || '-'} · #{proc.attempt} · {fmtTime(proc.updated_at)}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <button aria-label="关闭进程详情" onClick={() => openProcessDrawer(null)} className="ui-icon">
+            <X />
+          </button>
+        </div>
+        {canWrite && !terminal && <div className="flex flex-wrap items-center justify-between gap-4 px-5 pb-4">
             {canWrite && proc.state === 'paused_quota' && (
               <button
-                onClick={handleResume}
-                className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-600"
+                disabled={commandBusy} onClick={() => void runCommand('resume')}
+                className="ui-primary"
               >
                 立即唤醒
               </button>
             )}
             {canWrite && !terminal && (
               <button
-                onClick={handleKill}
-                className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 dark:border-red-900 dark:bg-red-950 dark:text-red-300"
+                disabled={commandBusy} onClick={() => void runCommand('kill')}
+                className="ml-auto min-h-11 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 dark:border-red-900 dark:bg-red-950 dark:text-red-300"
               >
                 终止进程
               </button>
             )}
-            <button
-              onClick={() => openProcessDrawer(null)}
-              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        <div className="flex gap-1 border-b border-slate-200 bg-slate-50 px-5 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+        </div>}
+        {commandError && <p role="alert" className="ui-warning mx-5 mb-4">{commandError}</p>}
+        <div className="grid grid-cols-2 gap-1 border-y border-slate-200 bg-slate-50 p-2 sm:flex sm:flex-wrap dark:border-slate-800 dark:bg-slate-950">
           {(
             [
               ['output', '交付输出'],
@@ -154,7 +180,8 @@ export const ProcessDrawer: React.FC = () => {
             <button
               key={k}
               onClick={() => setTab(k)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              aria-pressed={tab === k}
+              className={`min-h-11 rounded-lg px-2 py-2 text-sm font-semibold transition ${
                 tab === k
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
                   : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
@@ -333,6 +360,7 @@ export const ProcessDrawer: React.FC = () => {
 
           {tab === 'checkpoint' && (
             <div className="space-y-3">
+              {decisionError && <p role="alert" className="text-sm text-red-600">{decisionError}</p>}
               {procApprovals.map((a) => (
                 <div
                   key={a.request_id}
@@ -344,6 +372,11 @@ export const ProcessDrawer: React.FC = () => {
                     </span>
                     <StatusPill state="waiting_approval" labelOverride={a.reason} />
                   </div>
+                  {a.detached && (
+                    <p className="text-sm">
+                      原执行会话已中断。批准后任务将重新排队，可能重复已执行的步骤并再次请求审批。拒绝会将任务标记为失败。
+                    </p>
+                  )}
                   <pre className="max-h-40 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-100">
                     {a.payload}
                     {a.diff_preview ? `\n--- DIFF ---\n${a.diff_preview}` : ''}
@@ -351,19 +384,22 @@ export const ProcessDrawer: React.FC = () => {
                   {canWrite && (
                     <div className="flex gap-2">
                       <button
-                        onClick={() => handleDecide(a.request_id, 'approve')}
+                        disabled={deciding}
+                        onClick={() => handleDecide(a.request_id, 'approve', a.detached)}
                         className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
                       >
-                        批准继续
+                        {a.detached ? '批准重试' : '批准继续'}
                       </button>
                       <button
-                        onClick={() => handleDecide(a.request_id, 'reject')}
+                        disabled={deciding}
+                        onClick={() => handleDecide(a.request_id, 'reject', a.detached)}
                         className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800"
                       >
-                        驳回返工
+                        {a.detached ? '拒绝重试' : '驳回返工'}
                       </button>
                       <button
-                        onClick={() => handleDecide(a.request_id, 'terminate')}
+                        disabled={deciding}
+                        onClick={() => handleDecide(a.request_id, 'terminate', a.detached)}
                         className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300"
                       >
                         终止任务
@@ -372,6 +408,16 @@ export const ProcessDrawer: React.FC = () => {
                   )}
                 </div>
               ))}
+              {proc.workspace && (
+                <div className="space-y-1 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+                  <div className="text-xs font-semibold">同步工作区 · {proc.workspace.project}</div>
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    {proc.workspace.checkpoint ? '私有休眠进度' : proc.state === 'completed' ? '已发布' : '起始版本'}
+                    {proc.workspace.generation > 0 ? ` · v${proc.workspace.generation}` : ' · 新项目'}
+                    {snapshot && ` · ${snapshot.files} 个文件 · ${fmtBytes(snapshot.bytes)}`}
+                  </div>
+                </div>
+              )}
               {proc.checkpoint ? (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
                   <div className="font-mono text-[11px] font-semibold text-slate-500">
@@ -413,6 +459,6 @@ export const ProcessDrawer: React.FC = () => {
           )}
         </div>
       </aside>
-    </div>
+    </dialog>
   );
 };

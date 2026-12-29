@@ -26,3 +26,77 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.6);
 }
+
+@layer base {
+  html { color-scheme: light; scroll-padding-top: 6rem; }
+  html.dark { color-scheme: dark; }
+  body:has(dialog[open]) { overflow: hidden; }
+  :where(button, select, summary, input[type=checkbox], input[type=radio]):not(:disabled) { cursor: pointer; }
+  :where(button, a, summary, [role=button], input, select, textarea):focus-visible {
+    outline: 3px solid var(--color-blue-500);
+    outline-offset: 3px;
+  }
+  :where(input, select, textarea) { accent-color: var(--color-blue-600); }
+}
+
+@layer components {
+  .ui-panel {
+    @apply min-w-0 rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900;
+  }
+  .ui-muted { @apply text-sm leading-relaxed text-slate-600 dark:text-slate-400; }
+  .ui-icon, .ui-btn, .ui-primary {
+    @apply inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .ui-icon {
+    @apply size-11 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800;
+    svg { @apply size-5; }
+  }
+  .ui-btn {
+    @apply border border-slate-300 bg-white px-4 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800;
+  }
+  .ui-primary { @apply bg-blue-600 px-5 text-white hover:bg-blue-700 active:bg-blue-800; }
+  .ui-input {
+    @apply min-h-12 w-full min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-base font-normal text-slate-900 placeholder:text-slate-500 focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+  }
+  .ui-label { @apply block space-y-2 text-sm font-medium; }
+  .ui-note { @apply rounded-xl bg-blue-50 p-4 text-sm leading-relaxed text-blue-800 dark:bg-blue-500/10 dark:text-blue-200; }
+  .ui-warning { @apply rounded-xl bg-amber-50 p-4 text-sm leading-relaxed text-amber-900 dark:bg-amber-400/10 dark:text-amber-200; }
+  .ui-toggle {
+    @apply flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium has-checked:border-blue-500 has-checked:bg-blue-50 has-checked:text-blue-800 dark:border-slate-700 dark:has-checked:bg-blue-500/10 dark:has-checked:text-blue-200;
+    input { @apply size-5 shrink-0; }
+  }
+}
+
+@media (pointer: coarse), (max-width: 48rem) {
+  main button:not([role=switch]), #taskPickerMenu button { min-height: 44px; }
+  main input:not([type=checkbox], [type=radio], [type=range]), main select, main textarea { font-size: 16px; min-height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+
+@media (width < 80rem) {
+  .quota-table, .quota-table tbody, .quota-table tr,
+  .task-table, .task-table tbody { display: block; }
+  .task-table tr { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; padding: 20px; }
+  .task-table td { padding: 0; min-width: 0; }
+  .task-table td:first-child, .task-table td:last-child { width: 100%; text-align: left; }
+  .task-table td:first-child button { font-size: 1rem; }
+  .task-table td:last-child { padding-top: 4px; }
+  .task-table td[colspan] { padding: 2rem; text-align: center; }
+  .task-table thead, .quota-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .quota-table th[scope=row] { display: block; }
+  .quota-table td[data-label] {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.5rem 0;
+    overflow-wrap: anywhere;
+    text-align: right;
+  }
+  .quota-table td[data-label]::before { content: attr(data-label); flex-shrink: 0; font-weight: 500; }
+  .quota-table td[colspan] { display: block; padding-top: 0.75rem; }
+  .quota-table td[colspan] > div { display: grid; gap: 0.75rem; }
+}

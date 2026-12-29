@@ -60,15 +60,37 @@ pub fn resolve_scoped_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Ok(root.to_path_buf());
     }
     let p = Path::new(trimmed);
+    let mut cursor = root.to_path_buf();
     for comp in p.components() {
         match comp {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                cursor.push(name);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        #[cfg(windows)]
+                        let is_link = {
+                            use std::os::windows::fs::MetadataExt;
+                            meta.file_attributes() & 0x400 != 0
+                        };
+                        #[cfg(not(windows))]
+                        let is_link = meta.file_type().is_symlink();
+                        if is_link {
+                            return Err(format!(
+                                "links are not allowed in assigned workdir: {rel}"
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("path escapes assigned workdir: {rel}"));
             }
         }
     }
-    Ok(root.join(p))
+    Ok(cursor)
 }
 
 fn extract_json_object(raw: &str) -> &str {

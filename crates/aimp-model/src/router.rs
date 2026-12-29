@@ -63,6 +63,12 @@ pub fn estimate_cost_usd(model: &str, prompt_tokens: u64, completion_tokens: u64
         + (completion_tokens as f64 / 1_000_000.0) * out_per_1m
 }
 
+/// A job-scoped gate shared by all tiers, fallbacks, and coding turns.
+#[async_trait::async_trait]
+pub trait ModelPermitGate: Send + Sync {
+    async fn acquire(&self) -> Result<(), ModelError>;
+}
+
 type TierEndpointMap = HashMap<ModelTier, Vec<TierEndpoint>>;
 type RpmWindowMap = HashMap<(ModelTier, usize), VecDeque<Instant>>;
 
@@ -72,6 +78,8 @@ type RpmWindowMap = HashMap<(ModelTier, usize), VecDeque<Instant>>;
 /// 3) Cross-tier automatic escalation (`Weak -> Medium -> Strong`) when lower-tier outputs fail.
 #[derive(Clone, Default)]
 pub struct ModelRouter {
+    permit: Option<Arc<dyn ModelPermitGate>>,
+    access: Option<Arc<aimp_proto::WorkerAccess>>,
     endpoints: Arc<Mutex<TierEndpointMap>>,
     rpm_windows: Arc<Mutex<RpmWindowMap>>,
 }
@@ -102,28 +110,66 @@ impl ModelRouter {
             .push(endpoint);
     }
 
-    pub fn endpoint(&self, tier: ModelTier) -> Option<TierEndpoint> {
+    /// Apply a job-specific view without copying providers or resetting shared RPM windows.
+    pub fn scoped(&self, access: &aimp_proto::WorkerAccess) -> Self {
+        Self {
+            access: Some(Arc::new(access.clone())),
+            permit: self.permit.clone(),
+            endpoints: self.endpoints.clone(),
+            rpm_windows: self.rpm_windows.clone(),
+        }
+    }
+
+    pub fn with_permit_gate(mut self, gate: Arc<dyn ModelPermitGate>) -> Self {
+        self.permit = Some(gate);
+        self
+    }
+
+    pub fn catalog(&self) -> aimp_proto::ModelCatalog {
+        [ModelTier::Weak, ModelTier::Medium, ModelTier::Strong]
+            .into_iter()
+            .map(|tier| {
+                let names = self
+                    .tier_endpoints(tier)
+                    .into_iter()
+                    .map(|e| e.model_name)
+                    .collect();
+                (tier, names)
+            })
+            .collect()
+    }
+
+    fn available(&self, tier: ModelTier) -> Vec<(usize, TierEndpoint)> {
         self.endpoints
             .lock()
             .unwrap()
             .get(&tier)
-            .and_then(|v| v.first().cloned())
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, ep)| {
+                self.access
+                    .as_ref()
+                    .is_none_or(|a| a.allows_model(tier, &ep.model_name))
+            })
+            .map(|(idx, ep)| (idx, ep.clone()))
+            .collect()
+    }
+
+    pub fn endpoint(&self, tier: ModelTier) -> Option<TierEndpoint> {
+        self.available(tier).into_iter().next().map(|(_, ep)| ep)
     }
 
     pub fn tier_endpoints(&self, tier: ModelTier) -> Vec<TierEndpoint> {
-        self.endpoints
-            .lock()
-            .unwrap()
-            .get(&tier)
-            .cloned()
-            .unwrap_or_default()
+        self.available(tier).into_iter().map(|(_, ep)| ep).collect()
     }
 
-    fn check_and_record_rpm(
+    fn check_rpm(
         &self,
         tier: ModelTier,
         idx: usize,
         max_rpm: usize,
+        record: bool,
     ) -> Result<(), ModelError> {
         if max_rpm == 0 {
             return Ok(());
@@ -141,7 +187,9 @@ impl ModelRouter {
         if q.len() >= max_rpm {
             return Err(ModelError::RateLimited(tier));
         }
-        q.push_back(now);
+        if record {
+            q.push_back(now);
+        }
         Ok(())
     }
 
@@ -161,18 +209,32 @@ impl ModelRouter {
         messages: Vec<ChatMessage>,
         on_delta: Option<StreamCallback>,
     ) -> Result<(LlmResponse, bool), ModelError> {
-        let candidates = self.tier_endpoints(tier);
+        let candidates = self.available(tier);
         if candidates.is_empty() {
             return Err(ModelError::TierUnavailable(tier));
         }
 
         let mut last_err = None;
-        for (idx, ep) in candidates.iter().enumerate() {
-            if let Err(err) = self.check_and_record_rpm(tier, idx, ep.max_rpm) {
+        let mut permitted = false;
+        for (idx, ep) in candidates {
+            if let Some(gate) = &self.permit {
+                if !permitted {
+                    // Do not charge the user for an endpoint already known to be full.
+                    if let Err(err) = self.check_rpm(tier, idx, ep.max_rpm, false) {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    gate.acquire().await?;
+                    permitted = true;
+                }
+            }
+            // A remote permit may have taken a minute. Charge the endpoint at call time.
+            if let Err(err) = self.check_rpm(tier, idx, ep.max_rpm, true) {
                 warn!(?tier, idx, model = %ep.model_name, "endpoint rate-limited; trying fallback");
                 last_err = Some(err);
                 continue;
             }
+            permitted = false;
             let lower_model = ep.model_name.to_ascii_lowercase();
             let is_reasoning = lower_model.contains("reasoner")
                 || lower_model.contains("r1")
@@ -301,6 +363,7 @@ impl ModelRouter {
                         }
                     }
                 }
+                Err(err @ ModelError::Terminated(_)) => return Err(err),
                 Err(err) => {
                     attempts.push(AttemptRecord {
                         tier: current_tier,
@@ -417,5 +480,55 @@ mod tests {
         assert_eq!(outcome.final_tier, ModelTier::Weak);
         assert_eq!(outcome.response.model, "qwen2.5-coder");
         assert_eq!(outcome.response.content, "BACKUP_OK");
+    }
+
+    #[tokio::test]
+    async fn account_router_filters_fallback_escalation_and_hot_replacement_while_sharing_rpm() {
+        let blocked = Arc::new(MockLlmProvider::new("blocked", |_| Ok("no".into())));
+        let allowed = Arc::new(MockLlmProvider::new("allowed", |_| Ok("ok".into())));
+        let router = ModelRouter::new();
+        for tier in [ModelTier::Weak, ModelTier::Strong] {
+            router.register(TierEndpoint {
+                tier,
+                model_name: "other".into(),
+                provider: blocked.clone(),
+                max_rpm: 30,
+            });
+        }
+        router.register_fallback(TierEndpoint {
+            tier: ModelTier::Weak,
+            model_name: "my-model".into(),
+            provider: allowed.clone(),
+            max_rpm: 1,
+        });
+        let scoped = router.scoped(&aimp_proto::WorkerAccess {
+            tiers: Some(vec![ModelTier::Weak]),
+            models: Some(vec!["my-model".into()]),
+            ..Default::default()
+        });
+        let first = scoped.complete_tier(ModelTier::Weak, vec![]).await.unwrap();
+        assert_eq!(first.0.content, "ok");
+        router.register(TierEndpoint {
+            tier: ModelTier::Weak,
+            model_name: "hot-change".into(),
+            provider: blocked.clone(),
+            max_rpm: 30,
+        });
+        assert!(scoped
+            .execute_with_escalation(ModelTier::Weak, true, vec![], |_| Ok(()))
+            .await
+            .is_err());
+        assert_eq!(blocked.calls_for(ModelTier::Weak), 0);
+        assert_eq!(blocked.calls_for(ModelTier::Strong), 0);
+        assert_eq!(allowed.calls_for(ModelTier::Weak), 1);
+        assert_eq!(
+            router
+                .complete_tier(ModelTier::Weak, vec![])
+                .await
+                .unwrap()
+                .0
+                .content,
+            "no"
+        );
     }
 }

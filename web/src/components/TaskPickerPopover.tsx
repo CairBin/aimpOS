@@ -68,12 +68,14 @@ export const TaskPickerPopover: React.FC = () => {
           : 'bg-blue-500';
 
   return (
-    <div ref={wrapRef} className="relative">
+    <div ref={wrapRef} className="relative min-w-0 max-sm:w-full">
       <button
         id="taskPickerBtn"
+        aria-expanded={open}
+        aria-controls={open ? 'taskPickerMenu' : undefined}
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex h-9 min-w-[210px] max-w-[320px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+        className="flex min-h-12 w-full sm:min-w-[255px] sm:max-w-[420px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-medium text-slate-800 shadow-2xs transition hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
       >
         <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
         <span className="flex-1 truncate text-left">
@@ -96,11 +98,11 @@ export const TaskPickerPopover: React.FC = () => {
       {open && (
         <div
           id="taskPickerMenu"
-          className="absolute top-11 left-0 z-50 w-[440px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          className="absolute top-14 left-0 z-20 max-h-[min(66dvh,36rem)] w-full overflow-auto sm:w-[460px] rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
         >
           <div className="space-y-2 border-b border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/70">
             <div className="relative">
-              <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-slate-400" />
+              <Search className="pointer-events-none absolute top-4 left-3 size-4 text-slate-400" />
               <input
                 id="taskPickerSearch"
                 type="search"
@@ -108,11 +110,11 @@ export const TaskPickerPopover: React.FC = () => {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索任务名称、ID 或小组名..."
-                className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-8 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
+                className="w-full rounded-xl border border-slate-200 bg-white min-h-12 py-2 pr-3 pl-10 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex gap-1">
+              <div className="flex flex-wrap gap-1">
                 {(
                   [
                     ['all', '全部'],
@@ -125,7 +127,7 @@ export const TaskPickerPopover: React.FC = () => {
                     key={k}
                     type="button"
                     onClick={() => setFilter(k)}
-                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                    className={`rounded-full border px-2.5 min-h-11 py-2 text-xs font-semibold transition ${
                       filter === k
                         ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-500/40 dark:bg-blue-500/20 dark:text-blue-300'
                         : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
@@ -135,7 +137,7 @@ export const TaskPickerPopover: React.FC = () => {
                   </button>
                 ))}
               </div>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-500">
                 <input
                   type="checkbox"
                   checked={hideDemoGraphs}
@@ -146,7 +148,7 @@ export const TaskPickerPopover: React.FC = () => {
             </div>
           </div>
 
-          <div className="max-h-80 space-y-1 overflow-y-auto p-2">
+          <div className="space-y-1 p-2">
             {filtered.length ? (
               filtered.map((g) => {
                 const st = graphState(g);
@@ -195,18 +197,18 @@ export const TaskPickerPopover: React.FC = () => {
             )}
           </div>
 
-          <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/70">
+          <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950">
             <button
               type="button"
               onClick={() => {
                 setSelectedGraphId('all');
                 setOpen(false);
               }}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold hover:border-blue-400 dark:border-slate-700 dark:bg-slate-900"
             >
               查看全部任务汇总
             </button>
-            <span className="font-mono text-[11px] text-slate-500">
+            <span className="font-mono text-xs text-slate-500">
               显示 {filtered.length} / {graphs.length}
             </span>
           </div>

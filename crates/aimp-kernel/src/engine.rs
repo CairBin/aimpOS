@@ -1,4 +1,13 @@
+pub(crate) mod fleet;
+mod governance;
+mod recovery;
 mod quota;
+mod workspace_sync;
+use workspace_sync::{StagedSnapshot, WorkspaceSchedule};
+pub use governance::{
+    AuditCategoryCounts, AuditCenterSummary, AuditFilter, UserResourceConsumption,
+    UserStoragePurgeReport, UserStorageUsage,
+};
 pub use quota::AccountQuota;
 use quota::{occupies_slot, UsageBook};
 use crate::auth::Supervisor;
@@ -55,6 +64,8 @@ pub enum KernelError {
     DuplicateGraph(Uuid),
     #[error("this supervisor is not allowed to execute code or use worker files")]
     ExecutionDenied,
+    #[error("worker access denied: {0}")]
+    WorkerDenied(&'static str),
     #[error("supervisor quota exceeded: {0}")]
     QuotaExceeded(&'static str),
     #[error("graph not found: {0}")]
@@ -63,6 +74,8 @@ pub enum KernelError {
     ProcessNotFound(ProcessId),
     #[error("pending approval request not found: {0}")]
     ApprovalNotFound(Uuid),
+    #[error("approval session changed; review the latest request before retrying")]
+    ApprovalSessionChanged,
     #[error("supervisor initialization error: {0}")]
     SupervisorInit(String),
     #[error("persistence error: {0}")]
@@ -75,6 +88,9 @@ pub enum KernelError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingHumanApproval {
+    /// No live worker is waiting. Approve retries the task without replaying a past verdict.
+    #[serde(default)]
+    pub detached: bool,
     pub request_id: Uuid,
     pub graph_id: Uuid,
     pub task_id: String,
@@ -423,6 +439,8 @@ pub struct NotificationHotUpdateRequest {
     pub notify_on_approval: Option<bool>,
     #[serde(default)]
     pub notify_on_low_balance: Option<bool>,
+    #[serde(default)]
+    pub notify_on_node_offline: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -463,6 +481,8 @@ pub struct NotificationOverride {
     pub notify_on_failure: bool,
     pub notify_on_approval: bool,
     pub notify_on_low_balance: bool,
+    #[serde(default)]
+    pub notify_on_node_offline: Option<bool>,
 }
 
 /// Secret-safe persistent runtime hot-config overrides (`aimp.overrides.json`).
@@ -560,11 +580,16 @@ pub struct AssetDiffResponse {
 }
 
 struct ConnectedNode {
+    bound: bool,
+    disconnect: Option<tokio::sync::oneshot::Sender<()>>,
+    samples: VecDeque<fleet::Sample>,
+    model_tiers: Vec<ModelTier>,
     info: NodeInfo,
     tx: mpsc::UnboundedSender<KernelToNode>,
 }
 
 struct ReadyTask {
+    resources: aimp_proto::DockerResources,
     pid: ProcessId,
     graph_id: Uuid,
     task_id: String,
@@ -576,7 +601,8 @@ struct ReadyTask {
 struct KernelInner {
     // Last successful owner across dispatch passes. None is the system queue.
     schedule_lock: std::sync::Mutex<Option<String>>,
-    accounts: RwLock<Option<BTreeMap<String, aimp_model::SupervisorAccount>>>,
+    accounts: RwLock<Option<BTreeMap<String, quota::AccountEntry>>>,
+    registry: fleet::SharedRegistry,
     nodes: RwLock<HashMap<NodeId, ConnectedNode>>,
     graphs: RwLock<HashMap<Uuid, TaskGraph>>,
     archived_graphs: RwLock<HashSet<Uuid>>,
@@ -640,17 +666,37 @@ impl KernelEngine {
         self.supervisor.as_ref().is_some_and(|s| !s.allow_execution)
     }
 
-    fn text_only(unit: &TaskUnit) -> bool {
-        use aimp_proto::RuntimeSpec;
-        matches!(unit.worker, WorkerKind::LlmApi { .. })
-            && match &unit.runtime {
-                RuntimeSpec::HostProcess { workdir: None, env } => env.is_empty(),
-                RuntimeSpec::Mock => true,
-                _ => false,
+    fn execution_scope(&self) -> Option<aimp_proto::ExecutionScope> {
+        self.supervisor.as_ref().map(|user| {
+            let accounts = self.inner.accounts.read().unwrap();
+            let account = accounts.as_ref().and_then(|map| map.get(&user.id))
+                .filter(|entry| entry.enabled).map(|entry| &entry.config);
+            // A request may still be in flight when the administrator suspends its owner.
+            let access = match account {
+                Some(a) => a.access.clone(),
+                None if accounts.is_some() => aimp_proto::WorkerAccess {
+                    nodes: Some(Vec::new()),
+                    ..Default::default()
+                },
+                None => Default::default(),
+            };
+            aimp_proto::ExecutionScope {
+                user_id: user.id.clone(),
+                allow_execution: user.allow_execution
+                    && (accounts.is_none() || account.is_some_and(|a| a.allow_execution)),
+                access,
+                worker_limits: account.map(|a| a.limits.worker.clone()).unwrap_or_default(),
             }
-            && unit.git_worktree.is_none()
-            && unit.acceptance.verify_commands.is_empty()
-            && unit.resource_claims.is_empty()
+        })
+    }
+
+    fn validate_worker_access(&self, graph: &TaskGraph) -> Result<(), KernelError> {
+        if let Some(scope) = self.execution_scope() {
+            for unit in &graph.units {
+                scope.check_task(unit).map_err(KernelError::WorkerDenied)?;
+            }
+        }
+        Ok(())
     }
 
     fn visible(&self, graph: &TaskGraph) -> bool {
@@ -728,6 +774,7 @@ impl KernelEngine {
             inner: Arc::new(KernelInner {
                 schedule_lock: std::sync::Mutex::new(None),
                 accounts: RwLock::new(None),
+                registry: Default::default(),
                 nodes: RwLock::new(HashMap::new()),
                 graphs: RwLock::new(HashMap::new()),
                 archived_graphs: RwLock::new(HashSet::new()),
@@ -782,16 +829,23 @@ impl KernelEngine {
         let mut processes = snapshot.processes;
         let mut supervisors = HashMap::new();
         let mut recovered_orphans = 0usize;
+        let waiting: HashSet<_> = snapshot.pending_approvals.values().map(|a| a.process_id).collect();
 
         for (pid, proc) in processes.iter_mut() {
             // Note: ProcessState::PausedQuota is intentionally preserved across kernel restarts
             // so the background scheduler can auto-resurrect hibernated tasks when quota recovers.
-            if matches!(
+            if proc.state == ProcessState::WaitingApproval {
+                proc.node_id = None;
+                proc.container_id = None;
+                if !waiting.contains(pid) {
+                    // Old schemas did not retain the request. Require an explicit retry.
+                    proc.state = ProcessState::Failed;
+                    proc.error = Some("interrupted approval has no saved request; review and retry manually".into());
+                }
+                store.update_process_record(proc)?;
+            } else if matches!(
                 proc.state,
-                ProcessState::Scheduled
-                    | ProcessState::Running
-                    | ProcessState::WaitingApproval
-                    | ProcessState::Migrating
+                ProcessState::Scheduled | ProcessState::Running | ProcessState::Migrating
             ) {
                 proc.state = ProcessState::Orphaned;
                 proc.updated_at = Utc::now();
@@ -845,17 +899,18 @@ impl KernelEngine {
             inner: Arc::new(KernelInner {
                 schedule_lock: std::sync::Mutex::new(None),
                 accounts: RwLock::new(None),
+                registry: fleet::Registry::restore(&store, snapshot.nodes_history)?,
                 nodes: RwLock::new(HashMap::new()),
                 graphs: RwLock::new(snapshot.graphs),
                 archived_graphs: RwLock::new(snapshot.archived_graphs),
-                milestones: RwLock::new(HashMap::new()),
+                milestones: RwLock::new(snapshot.milestones),
                 processes: RwLock::new(processes),
                 task_units: RwLock::new(snapshot.task_units),
                 supervisors: RwLock::new(supervisors),
-                pending_approvals: RwLock::new(HashMap::new()),
+                pending_approvals: RwLock::new(snapshot.pending_approvals),
                 logs: RwLock::new(VecDeque::with_capacity(MAX_BUFFERED_LOGS)),
                 log_tx,
-                usage: RwLock::new(UsageBook::restore(snapshot.usage_records)),
+                usage: RwLock::new(UsageBook::restore(snapshot.usage_records, snapshot.worker_permits)),
                 leases: LeaseManager::new(),
                 audit,
                 store: Some(store),
@@ -908,8 +963,10 @@ impl KernelEngine {
                     "strong" => &mut cfg.models.strong,
                     _ => continue,
                 };
-                let existing_key = target_slot.as_ref().and_then(|s| s.api_key.clone());
-                let existing_env = target_slot.as_ref().and_then(|s| s.api_key_env.clone());
+                let matching = target_slot.as_ref().filter(|s|
+                    s.provider == m_ov.provider && s.base_url == m_ov.base_url);
+                let existing_key = matching.and_then(|s| s.api_key.clone());
+                let existing_env = matching.and_then(|s| s.api_key_env.clone());
                 let next_slot = ModelSlotConfig {
                     provider: m_ov.provider,
                     model: m_ov.model.clone(),
@@ -949,6 +1006,9 @@ impl KernelEngine {
                 cfg.notifications.notify_on_failure = n_ov.notify_on_failure;
                 cfg.notifications.notify_on_approval = n_ov.notify_on_approval;
                 cfg.notifications.notify_on_low_balance = n_ov.notify_on_low_balance;
+                if let Some(enabled) = n_ov.notify_on_node_offline {
+                    cfg.notifications.notify_on_node_offline = enabled;
+                }
             }
         }
         if let Some(sup_p) = rebuilt_sup_provider {
@@ -1179,6 +1239,10 @@ impl KernelEngine {
         }
     }
 
+    pub(crate) fn heartbeat_timeout_secs(&self) -> u64 {
+        self.inner.runtime_config.read().unwrap().kernel.heartbeat_timeout_secs
+    }
+
     pub fn register_node(
         &self,
         node_id: NodeId,
@@ -1187,9 +1251,39 @@ impl KernelEngine {
         metrics: NodeMetrics,
         tx: mpsc::UnboundedSender<KernelToNode>,
     ) -> Uuid {
+        self.register_authenticated_node(node_id, name, capabilities, metrics, tx, Vec::new())
+    }
+
+    pub(crate) fn register_authenticated_node(
+        &self,
+        node_id: NodeId,
+        name: String,
+        capabilities: NodeCapabilities,
+        metrics: NodeMetrics,
+        tx: mpsc::UnboundedSender<KernelToNode>,
+        model_tiers: Vec<ModelTier>,
+    ) -> Uuid {
+        self.register_session(node_id, name, capabilities, metrics, tx, fleet::Admission {
+            tiers: model_tiers, generation: None, bound: true, disconnect: None,
+        }).unwrap_or_default()
+    }
+
+    pub(crate) fn register_session(
+        &self,
+        node_id: NodeId,
+        name: String,
+        capabilities: NodeCapabilities,
+        metrics: NodeMetrics,
+        tx: mpsc::UnboundedSender<KernelToNode>,
+        permit: fleet::Admission,
+    ) -> Option<Uuid> {
         let schedule = self.inner.schedule_lock.lock().unwrap();
         let session_id = Uuid::new_v4();
+        let mode = self.inner.registry.read().unwrap().admit(&name, &permit)?;
+        let samples = VecDeque::from([fleet::Sample::new(&metrics)]);
+        let model_tiers = permit.tiers;
         let info = NodeInfo {
+            maintenance: mode == fleet::Mode::Maintenance,
             node_id: node_id.clone(),
             name: name.clone(),
             capabilities,
@@ -1200,11 +1294,25 @@ impl KernelEngine {
         if let Some(store) = &self.inner.store {
             let _ = store.save_node_snapshot(&info);
         }
-        self.inner
-            .nodes
-            .write()
-            .unwrap()
-            .insert(node_id.clone(), ConnectedNode { info, tx });
+        {
+            let cfg = self.inner.runtime_config.read().unwrap();
+            for (tier, slot) in [
+                (ModelTier::Weak, &cfg.models.weak),
+                (ModelTier::Medium, &cfg.models.medium),
+                (ModelTier::Strong, &cfg.models.strong),
+            ] {
+                if model_tiers.contains(&tier) {
+                    if let Some(msg) = slot.as_ref().and_then(|s| Self::worker_update(tier, s)) {
+                        let _ = tx.send(msg);
+                    }
+                }
+            }
+            self.inner.nodes.write().unwrap().insert(
+                node_id.clone(), ConnectedNode {
+                    info, tx, model_tiers, samples, bound: permit.bound, disconnect: permit.disconnect
+                }
+            );
+        }
         info!(%node_id, %session_id, "node registered with kernel relay");
         self.push_log(
             None,
@@ -1214,7 +1322,7 @@ impl KernelEngine {
         );
         drop(schedule);
         self.schedule_ready_tasks();
-        session_id
+        Some(session_id)
     }
 
     pub(crate) fn current_node_channel(
@@ -1270,6 +1378,7 @@ impl KernelEngine {
         let mut gained_slots = false;
         if let Some(node) = self.inner.nodes.write().unwrap().get_mut(node_id) {
             gained_slots = available(&metrics) > available(&node.info.metrics);
+            fleet::Sample::record(&mut node.samples, &metrics);
             node.info.metrics = metrics;
             node.info.last_heartbeat = Utc::now();
             node.info.online = true;
@@ -1285,23 +1394,30 @@ impl KernelEngine {
 
     pub fn mark_node_offline(&self, node_id: &str) -> usize {
         let schedule = self.inner.schedule_lock.lock().unwrap();
+        let Some(mut node) = self.inner.nodes.write().unwrap().remove(node_id) else {
+            return 0;
+        };
+        node.info.online = false;
+        if let Some(store) = &self.inner.store {
+            let _ = store.save_node_snapshot(&node.info);
+        }
+        self.inner.registry.write().unwrap().remember(node.info.clone());
+
+        // Keep the operator gate, but release the lost session's slot and leases.
+        let mut detached = Vec::new();
         {
-            let mut nodes = self.inner.nodes.write().unwrap();
-            if let Some(node) = nodes.get_mut(node_id) {
-                node.info.online = false;
-                if let Some(store) = &self.inner.store {
-                    let _ = store.save_node_snapshot(&node.info);
+            let mut pending = self.inner.pending_approvals.write().unwrap();
+            let mut procs = self.inner.processes.write().unwrap();
+            for request in pending.values_mut().filter(|a| !a.detached && a.node_id == node_id) {
+                request.detached = true;
+                if let Some(proc) = procs.get_mut(&request.process_id) {
+                    proc.node_id = None;
+                    proc.container_id = None;
+                    proc.updated_at = Utc::now();
+                    detached.push(proc.clone());
                 }
             }
-            nodes.remove(node_id);
         }
-
-        // Remove any stale human approvals belonging to the disconnected node.
-        self.inner
-            .pending_approvals
-            .write()
-            .unwrap()
-            .retain(|_, a| a.node_id != node_id);
 
         let mut orphaned = Vec::new();
         {
@@ -1315,7 +1431,7 @@ impl KernelEngine {
             }
         }
 
-        for proc in &orphaned {
+        for proc in orphaned.iter().chain(&detached) {
             self.persist_process_update(proc);
             let owner = format!("proc:{}", proc.process_id);
             let released = self.inner.leases.release_owner(&owner);
@@ -1349,7 +1465,10 @@ impl KernelEngine {
         );
 
         drop(schedule);
-        if !orphaned.is_empty() {
+        if node.bound && !node.info.maintenance {
+            self.notify_lost_node(node.info.name, node.info.node_id, orphaned.len(), detached.len());
+        }
+        if !orphaned.is_empty() || !detached.is_empty() {
             warn!(
                 %node_id,
                 orphaned = orphaned.len(),
@@ -1362,18 +1481,17 @@ impl KernelEngine {
 
     pub fn submit_graph(&self, graph: TaskGraph) -> Result<Vec<ProcessRecord>, KernelError> {
         self.check_budget()?;
-        self.submit_admitted_graph(graph)
+        self.submit_admitted_graph(graph, None)
     }
 
     fn submit_admitted_graph(
         &self,
         mut graph: TaskGraph,
+        mut project: Option<MilestoneProject>,
     ) -> Result<Vec<ProcessRecord>, KernelError> {
         graph.validate()?;
         graph.owner_id = self.supervisor.as_ref().map(|s| s.id.clone());
-        if self.restricted_execution() && graph.units.iter().any(|unit| !Self::text_only(unit)) {
-            return Err(KernelError::ExecutionDenied);
-        }
+        self.validate_worker_access(&graph)?;
         let graph_id = graph.graph_id;
         let mut records = Vec::with_capacity(graph.units.len());
         let mut supervisors = Vec::with_capacity(graph.units.len());
@@ -1381,6 +1499,7 @@ impl KernelEngine {
         for unit in &graph.units {
             let pid = Uuid::new_v4();
             let rec = ProcessRecord {
+                workspace: None,
                 process_id: pid,
                 graph_id,
                 task_id: unit.id.clone(),
@@ -1426,8 +1545,24 @@ impl KernelEngine {
         if self.inner.graphs.read().unwrap().contains_key(&graph_id) {
             return Err(KernelError::DuplicateGraph(graph_id));
         }
+        if let Some(proj) = project.as_mut() {
+            if proj.owner_id != graph.owner_id {
+                return Err(KernelError::ExecutionDenied);
+            }
+            if self.inner.milestones.read().unwrap().get(&proj.project_id).is_some_and(|current| {
+                current.status != MilestoneStatus::Running || current.current_stage != proj.current_stage
+                    || current.stages[current.current_stage - 1].graph_id.is_some()
+            }) {
+                return Err(KernelError::InvalidConfig("stage already submitted".into()));
+            }
+            let stage = &mut proj.stages[proj.current_stage - 1];
+            stage.graph_id = Some(graph_id);
+            stage.status = MilestoneStatus::Running;
+            proj.updated_at = Utc::now();
+            proj.error = None;
+        }
         if let Some(store) = &self.inner.store {
-            store.save_submission(&graph, &records)?;
+            store.save_stage_submission(&graph, &records, project.as_ref())?;
         }
         let _ = self.inner.audit.append(
             Some(graph_id),
@@ -1457,6 +1592,9 @@ impl KernelEngine {
             .write()
             .unwrap()
             .extend(records.into_iter().map(|p| (p.process_id, p)));
+        if let Some(proj) = project {
+            self.inner.milestones.write().unwrap().insert(proj.project_id, proj);
+        }
         self.push_log(first_pid, None, "kernel", submitted);
         drop(_schedule);
         self.schedule_ready_tasks();
@@ -1481,10 +1619,15 @@ impl KernelEngine {
                 return Ok(proc.clone());
             }
             let node_id = proc.node_id.clone().filter(|_| occupies_slot(proc.state));
-            proc.state = ProcessState::Killed;
-            proc.error = Some(reason.clone());
-            proc.updated_at = Utc::now();
-            (proc.clone(), node_id)
+            let mut next = proc.clone();
+            next.state = ProcessState::Killed;
+            next.error = Some(reason.clone());
+            next.updated_at = Utc::now();
+            if let Some(store) = &self.inner.store {
+                store.update_process_record(&next)?;
+            }
+            *proc = next.clone();
+            (next, node_id)
         };
 
         self.inner
@@ -1492,8 +1635,6 @@ impl KernelEngine {
             .write()
             .unwrap()
             .retain(|_, a| a.process_id != process_id);
-
-        self.persist_process_update(&updated);
 
         if let Some(nid) = assigned_node {
             if let Some(node) = self.inner.nodes.write().unwrap().get_mut(&nid) {
@@ -1538,6 +1679,7 @@ impl KernelEngine {
 
         drop(schedule);
         self.schedule_ready_tasks();
+        self.maybe_advance_milestone(updated.graph_id);
         Ok(updated)
     }
 
@@ -1545,16 +1687,12 @@ impl KernelEngine {
     /// process back to `Pending` so the scheduler immediately re-dispatches it.
     pub fn resume_process(&self, process_id: ProcessId) -> Result<ProcessRecord, KernelError> {
         self.check_process(process_id)?;
-        if self.restricted_execution()
-            && !self
-                .inner
-                .task_units
-                .read()
-                .unwrap()
+        if let Some(scope) = self.execution_scope() {
+            let units = self.inner.task_units.read().unwrap();
+            let task = units
                 .get(&process_id)
-                .is_some_and(Self::text_only)
-        {
-            return Err(KernelError::ExecutionDenied);
+                .ok_or(KernelError::ProcessNotFound(process_id))?;
+            scope.check_task(task).map_err(KernelError::WorkerDenied)?;
         }
         let schedule = self.inner.schedule_lock.lock().unwrap();
         let (updated, needs_supervisor) = {
@@ -1694,26 +1832,31 @@ impl KernelEngine {
     pub fn schedule_ready_tasks(&self) {
         // Concurrent submissions and worker completions must not dispatch the same PID twice.
         let mut cursor = self.inner.schedule_lock.lock().unwrap();
-        let mut free_slots: u64 = self
-            .inner
-            .nodes
-            .read()
-            .unwrap()
-            .values()
-            .filter(|n| n.info.online && !n.tx.is_closed())
-            .map(|n| {
-                u64::from(
+        let (mut free_slots, mut total_docker_cpu_millis, mut total_docker_memory_mb): (u64, u64, u64) = {
+            let nodes = self.inner.nodes.read().unwrap();
+            let mut slots = 0u64;
+            let mut cpu = 0u64;
+            let mut mem = 0u64;
+            for n in nodes.values().filter(|n| n.info.online && !n.info.maintenance && !n.tx.is_closed()) {
+                slots = slots.saturating_add(u64::from(
                     n.info
                         .metrics
                         .max_processes
                         .saturating_sub(n.info.metrics.active_processes),
-                )
-            })
-            .sum();
+                ));
+                if n.info.capabilities.runtimes.contains(&aimp_proto::RuntimeKind::Docker) {
+                    cpu = cpu.saturating_add(u64::from(n.info.capabilities.cpu_cores) * 1000);
+                    mem = mem.saturating_add(n.info.capabilities.memory_mb);
+                }
+            }
+            (slots, cpu, mem)
+        };
         if free_slots == 0 {
             return;
         }
         let mut quotas = self.quota_snapshot(Utc::now());
+        let mut reservations = HashMap::<NodeId, aimp_proto::DockerResources>::new();
+        let mut workspaces = WorkspaceSchedule::default();
         let mut queues: BTreeMap<Option<String>, VecDeque<ReadyTask>> = BTreeMap::new();
         {
             let procs = self.inner.processes.read().unwrap();
@@ -1730,6 +1873,22 @@ impl KernelEngine {
             let units = self.inner.task_units.read().unwrap();
             let graphs = self.inner.graphs.read().unwrap();
             for p in procs.values() {
+                if let Some(owner) = graphs.get(&p.graph_id).and_then(|g| g.owner_id.as_deref()) {
+                    workspaces.observe(owner, p);
+                }
+                if occupies_slot(p.state) {
+                    if let (Some(node), Some(unit)) = (&p.node_id, units.get(&p.process_id)) {
+                        let used = reservations.entry(node.clone()).or_default();
+                        *used = used.plus(aimp_proto::DockerResources::requested(&unit.runtime));
+                    }
+                    continue;
+                }
+                if p.workspace.is_some() && !graphs.get(&p.graph_id)
+                    .and_then(|g| g.owner_id.as_ref())
+                    .and_then(|id| quotas.get(id)).is_some_and(|q| q.access.sync_workspaces) {
+                    // Never fall back to executing a synchronized task against an unrelated local directory.
+                    continue;
+                }
                 let is_orphan = p.state == ProcessState::Orphaned;
                 if p.state != ProcessState::Pending && !is_orphan {
                     continue;
@@ -1748,9 +1907,7 @@ impl KernelEngine {
                             let Some(quota) = quotas.get(id) else {
                                 continue;
                             };
-                            if quota.blocked_by.is_some()
-                                || (!quota.can_execute && !Self::text_only(unit))
-                            {
+                            if quota.blocked_by.is_some() {
                                 continue;
                             }
                         }
@@ -1758,6 +1915,7 @@ impl KernelEngine {
                             .entry(graph.owner_id.clone())
                             .or_default()
                             .push_back(ReadyTask {
+                                resources: aimp_proto::DockerResources::requested(&unit.runtime),
                                 pid: p.process_id,
                                 graph_id: p.graph_id,
                                 task_id: p.task_id.clone(),
@@ -1770,41 +1928,142 @@ impl KernelEngine {
             }
         }
 
-        let mut turns: VecDeque<_> = queues.into_iter().collect();
-        for (_, queue) in &mut turns {
+        for used in reservations.values() {
+            total_docker_cpu_millis = total_docker_cpu_millis.saturating_sub(used.cpu_millis);
+            total_docker_memory_mb = total_docker_memory_mb.saturating_sub(used.memory_mb);
+        }
+
+        // Priority-tiered fair scheduling: higher priority dispatches first; within the same
+        // priority tier, preserve round-robin cursor fairness. Admin/system tasks (owner == None)
+        // default to i32::MAX so system control tasks are never starved by user quotas.
+        type PriorityBucket = Vec<(Option<String>, VecDeque<ReadyTask>)>;
+        let mut tiers: BTreeMap<std::cmp::Reverse<i32>, PriorityBucket> = BTreeMap::new();
+        for (owner, mut queue) in queues {
             queue
                 .make_contiguous()
                 .sort_by_key(|task| (task.submitted, task.graph_id, task.pid));
+            let prio = match &owner {
+                None => 0,
+                Some(id) => quotas.get(id).map_or(0, |q| q.priority),
+            };
+            tiers
+                .entry(std::cmp::Reverse(prio))
+                .or_default()
+                .push((owner, queue));
         }
-        let offset = turns.partition_point(|(owner, _)| owner <= &*cursor);
-        turns.rotate_left(offset);
-        while let Some((owner, mut queue)) = turns.pop_front() {
-            // Skip an incompatible runtime or held lease without costing the user their turn.
-            while let Some(task) = queue.pop_front() {
-                if self.try_dispatch(task) {
-                    *cursor = owner.clone();
-                    free_slots -= 1;
-                    if free_slots == 0 {
-                        return;
+
+        for (_prio, mut bucket) in tiers {
+            let offset = bucket.partition_point(|(owner, _)| owner <= &*cursor);
+            bucket.rotate_left(offset);
+            let mut turns: VecDeque<_> = bucket.into();
+            while let Some((owner, mut queue)) = turns.pop_front() {
+                let scope = owner.as_ref().map(|id| {
+                    let quota = &quotas[id];
+                    aimp_proto::ExecutionScope {
+                        user_id: id.clone(),
+                        allow_execution: quota.can_execute,
+                        access: quota.access.clone(),
+                        worker_limits: quota.limits.worker.clone(),
                     }
-                    if let Some(quota) = owner.as_ref().and_then(|id| quotas.get_mut(id)) {
-                        quota.active += 1;
-                        quota.refresh();
-                        if quota.blocked_by.is_some() {
-                            break;
+                });
+                // Compute reserved cluster headroom held for OTHER enabled, unblocked accounts.
+                let (other_reserved_slots, other_reserved_cpu, other_reserved_mem) =
+                    if let Some(id) = owner.as_ref() {
+                        quotas.values().filter(|q| {
+                            q.user_id != *id && q.enabled && q.budget_blocker().is_none()
+                        }).fold((0u64, 0u64, 0u64), |(s, c, m), q| {
+                            (
+                                s.saturating_add(q.reserved_slots.saturating_sub(q.active) as u64),
+                                c.saturating_add(
+                                    q.reserved_docker_cpu_millis
+                                        .saturating_sub(q.docker_reserved.cpu_millis),
+                                ),
+                                m.saturating_add(
+                                    q.reserved_docker_memory_mb
+                                        .saturating_sub(q.docker_reserved.memory_mb),
+                                ),
+                            )
+                        })
+                    } else {
+                        (0, 0, 0)
+                    };
+
+                if let Some(id) = owner.as_ref() {
+                    let quota = &quotas[id];
+                    let within_own_slots = quota.active < quota.reserved_slots;
+                    if !within_own_slots && free_slots <= other_reserved_slots {
+                        continue;
+                    }
+                }
+
+                // Skip an incompatible runtime or held lease without costing the user their turn.
+                while let Some(task) = queue.pop_front() {
+                    let resources = task.resources;
+                    if let Some(id) = owner.as_ref() {
+                        let quota = &quotas[id];
+                        if !resources.fits(quota.docker_reserved, &quota.limits.worker) {
+                            continue;
+                        }
+                        if resources.cpu_millis > 0 {
+                            let projected_cpu =
+                                quota.docker_reserved.cpu_millis.saturating_add(resources.cpu_millis);
+                            let within_own_cpu = projected_cpu <= quota.reserved_docker_cpu_millis;
+                            if !within_own_cpu
+                                && total_docker_cpu_millis.saturating_sub(resources.cpu_millis)
+                                    < other_reserved_cpu
+                            {
+                                continue;
+                            }
+                        }
+                        if resources.memory_mb > 0 {
+                            let projected_mem =
+                                quota.docker_reserved.memory_mb.saturating_add(resources.memory_mb);
+                            let within_own_mem = projected_mem <= quota.reserved_docker_memory_mb;
+                            if !within_own_mem
+                                && total_docker_memory_mb.saturating_sub(resources.memory_mb)
+                                    < other_reserved_mem
+                            {
+                                continue;
+                            }
                         }
                     }
-                    if !queue.is_empty() {
-                        turns.push_back((owner, queue));
+                    if self.try_dispatch(task, scope.as_ref(), &mut reservations, &mut workspaces) {
+                        *cursor = owner.clone();
+                        free_slots -= 1;
+                        total_docker_cpu_millis =
+                            total_docker_cpu_millis.saturating_sub(resources.cpu_millis);
+                        total_docker_memory_mb =
+                            total_docker_memory_mb.saturating_sub(resources.memory_mb);
+                        if free_slots == 0 {
+                            return;
+                        }
+                        if let Some(quota) = owner.as_ref().and_then(|id| quotas.get_mut(id)) {
+                            quota.docker_reserved = quota.docker_reserved.plus(resources);
+                            quota.active += 1;
+                            quota.refresh();
+                            if quota.blocked_by.is_some() {
+                                break;
+                            }
+                        }
+                        if !queue.is_empty() {
+                            turns.push_back((owner, queue));
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
     }
 
-    fn try_dispatch(&self, task: ReadyTask) -> bool {
+    fn try_dispatch(
+        &self,
+        task: ReadyTask,
+        scope: Option<&aimp_proto::ExecutionScope>,
+        reservations: &mut HashMap<NodeId, aimp_proto::DockerResources>,
+        workspaces: &mut WorkspaceSchedule,
+    ) -> bool {
         let ReadyTask {
+            resources,
             pid,
             graph_id,
             task_id,
@@ -1815,6 +2074,14 @@ impl KernelEngine {
         let Some(unit) = self.inner.task_units.read().unwrap().get(&pid).cloned() else {
             return false;
         };
+        // Re-read the current owner's policy for queued, resumed and recovered work.
+        if scope.is_some_and(|s| s.check_task(&unit).is_err()) {
+            return false;
+        }
+        let project = scope.and_then(|s| s.synced_project(&unit).map(|name| (s.user_id.clone(), name)));
+        if project.as_ref().is_some_and(|key| workspaces.busy(key)) {
+            return false;
+        }
         let required_runtime = unit.runtime.kind();
 
         let selected = {
@@ -1823,8 +2090,21 @@ impl KernelEngine {
                 .values()
                 .filter(|n| {
                     n.info.online
+                        && !n.info.maintenance
                         && !n.tx.is_closed()
                         && n.info.capabilities.runtimes.contains(&required_runtime)
+                        && (project.is_none() || n.info.capabilities.supports_workspace_sync)
+                        && scope.is_none_or(|s| {
+                            let caps = &n.info.capabilities;
+                            if !s.worker_limits.is_default() && !caps.supports_worker_limits {
+                                return false;
+                            }
+                            let used = reservations.get(&n.info.node_id).copied().unwrap_or_default();
+                            resources.fits_node(used, caps, &s.worker_limits)
+                                && caps.worker_models.as_ref().is_some_and(|models| {
+                                    s.access.matches_worker(&n.info.name, &unit, models)
+                                })
+                        })
                         && n.info.metrics.active_processes < n.info.metrics.max_processes
                         && unit
                             .required_labels
@@ -1844,10 +2124,15 @@ impl KernelEngine {
 
             if let Some(nid) = best_id {
                 let owner = format!("proc:{pid}");
-                match self
-                    .inner
-                    .leases
-                    .acquire_batch(&owner, &unit.resource_claims)
+                let mut claims = unit.resource_claims.clone();
+                if let Some(scope) = scope.filter(|s| !s.access.external_workspaces) {
+                    for claim in &mut claims {
+                        if claim.kind == aimp_proto::ResourceKind::FilePath {
+                            claim.key = format!("user/{}/{}", scope.user_id, claim.key);
+                        }
+                    }
+                }
+                match self.inner.leases.acquire_batch(&owner, &claims)
                 {
                     Ok(leases) => {
                         for lease in leases {
@@ -1886,9 +2171,15 @@ impl KernelEngine {
         };
 
         if let Some((target_node, tx)) = selected {
+            let used = reservations.entry(target_node.clone()).or_default();
+            *used = used.plus(resources);
+            let mut valid_base = true;
             let updated_proc = {
                 let mut procs = self.inner.processes.write().unwrap();
                 let p = procs.get_mut(&pid).unwrap();
+                if let Some(key) = project {
+                    valid_base = workspaces.assign(key, p);
+                }
                 p.node_id = Some(target_node.clone());
                 p.state = if is_orphan {
                     ProcessState::Migrating
@@ -1966,13 +2257,20 @@ impl KernelEngine {
                 map
             };
 
-            let _ = tx.send(KernelToNode::DispatchTask {
+            let dispatch = KernelToNode::DispatchTask {
+                workspace_image: None,
+                scope: scope.cloned().map(Box::new),
                 process_id: pid,
                 graph_id,
                 task: Box::new(unit),
-                resume_checkpoint: updated_proc.checkpoint,
+                resume_checkpoint: updated_proc.checkpoint.clone(),
                 upstream_outputs,
-            });
+            };
+            if updated_proc.workspace.is_some() {
+                self.send_workspace_dispatch(updated_proc, valid_base, tx, dispatch);
+            } else {
+                let _ = tx.send(dispatch);
+            }
             return true;
         }
         false
@@ -2013,6 +2311,25 @@ impl KernelEngine {
         error: Option<String>,
         resume_after: Option<DateTime<Utc>>,
     ) {
+        self.commit_process_update(
+            node_id, process_id, state, container_id, checkpoint, output, error, resume_after, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_process_update(
+        &self,
+        node_id: &str,
+        process_id: ProcessId,
+        mut state: ProcessState,
+        container_id: Option<String>,
+        checkpoint: Option<Checkpoint>,
+        output: Option<String>,
+        error: Option<String>,
+        resume_after: Option<DateTime<Utc>>,
+        mut staged: Option<StagedSnapshot>,
+    ) {
+        let schedule = self.inner.schedule_lock.lock().unwrap();
         let mut updated_record = None;
         let mut became_terminal = false;
         let mut became_paused_quota = false;
@@ -2020,12 +2337,18 @@ impl KernelEngine {
         {
             let mut procs = self.inner.processes.write().unwrap();
             if let Some(proc) = procs.get_mut(&process_id) {
-                if proc.state == ProcessState::Killed
+                if proc.state.is_terminal()
+                    || proc.state == ProcessState::Orphaned
+                    || (proc.state == ProcessState::WaitingApproval && proc.node_id.is_none())
+                    || (proc.state == ProcessState::WaitingApproval && state == ProcessState::Running)
                     || proc
                         .node_id
                         .as_deref()
                         .is_some_and(|assigned| assigned != node_id)
                 {
+                    return;
+                }
+                if staged.as_ref().is_some_and(|v| v.attempt != proc.attempt) {
                     return;
                 }
                 let was_terminal = proc.state.is_terminal();
@@ -2065,6 +2388,32 @@ impl KernelEngine {
                     None
                 };
                 proc.updated_at = Utc::now();
+                if let Some(prior) = proc.workspace.clone().filter(|_| {
+                    matches!(state, ProcessState::Completed | ProcessState::PausedQuota)
+                }) {
+                    let saved = staged.take().is_some_and(|snapshot| {
+                        let mut next = prior.clone();
+                        snapshot.apply(&mut next, state);
+                        proc.workspace = Some(next);
+                        // Publish the version and state in one SQLite process record.
+                        if let Some(store) = &self.inner.store {
+                            if let Err(err) = store.update_process_record(proc) {
+                                warn!(%process_id, "workspace commit failed: {err}");
+                                return false;
+                            }
+                        }
+                        snapshot.finish(&prior, state == ProcessState::Completed);
+                        true
+                    });
+                    if !saved {
+                        proc.workspace = Some(prior);
+                        state = ProcessState::Failed;
+                        proc.state = state;
+                        proc.error = Some("workspace snapshot could not be committed".into());
+                        proc.resume_after = None;
+                        proc.output = None;
+                    }
+                }
                 updated_record = Some(proc.clone());
                 if !was_terminal && state.is_terminal() {
                     became_terminal = true;
@@ -2076,7 +2425,13 @@ impl KernelEngine {
         }
 
         if let Some(rec) = updated_record {
-            self.persist_process_update(&rec);
+            if rec.workspace.is_none() || !matches!(state, ProcessState::Completed | ProcessState::PausedQuota) {
+                self.persist_process_update(&rec);
+            }
+            if became_terminal || became_paused_quota {
+                self.inner.pending_approvals.write().unwrap().retain(|_, a| a.process_id != process_id);
+            }
+            drop(schedule);
             let graph_id = rec.graph_id;
             let task_id = rec.task_id;
             let rec_resume_after = rec.resume_after;
@@ -2188,7 +2543,8 @@ impl KernelEngine {
                         },
                     );
                 }
-                let summary: String = error
+                let summary: String = rec.error.clone()
+                    .or(error)
                     .or(output)
                     .unwrap_or_else(|| format!("{state:?}"))
                     .chars()
@@ -2278,6 +2634,26 @@ impl KernelEngine {
         &self,
         node_id: &str,
         process_id: ProcessId,
+        state: ProcessState,
+        container_id: Option<String>,
+        checkpoint: Option<Checkpoint>,
+        output: Option<String>,
+        error: Option<String>,
+        patch: Option<String>,
+        resume_after: Option<DateTime<Utc>>,
+        artifact_files: Vec<ArtifactFilePayload>,
+    ) {
+        self.receive_worker_result(
+            node_id, process_id, state, container_id, checkpoint, output, error,
+            patch, resume_after, artifact_files, None,
+        ).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn receive_worker_result(
+        &self,
+        node_id: &str,
+        process_id: ProcessId,
         mut state: ProcessState,
         container_id: Option<String>,
         checkpoint: Option<Checkpoint>,
@@ -2286,7 +2662,51 @@ impl KernelEngine {
         patch: Option<String>,
         resume_after: Option<DateTime<Utc>>,
         artifact_files: Vec<ArtifactFilePayload>,
+        workspace_image: Option<aimp_proto::WorkspaceImage>,
     ) {
+        if state == ProcessState::Completed {
+            if let Some(limits) = self.process_worker_limits(process_id) {
+                if let Err(reason) = limits.check_output(output.as_deref(), &artifact_files) {
+                    state = ProcessState::Failed;
+                    output = None;
+                    error = Some(reason.to_owned());
+                }
+            }
+        }
+        let mut staged = None;
+        if matches!(state, ProcessState::Completed | ProcessState::PausedQuota) {
+            let (expected, owner_id) = {
+                let procs = self.inner.processes.read().unwrap();
+                let graphs = self.inner.graphs.read().unwrap();
+                procs
+                    .get(&process_id)
+                    .map(|p| {
+                        let att = p.workspace.as_ref().map(|_| p.attempt);
+                        let owner = graphs.get(&p.graph_id).and_then(|g| g.owner_id.clone());
+                        (att, owner)
+                    })
+                    .unwrap_or((None, None))
+            };
+            let upload = match (expected, workspace_image) {
+                (Some(attempt), Some(image)) if image.attempt == attempt => {
+                    self.stage_workspace(owner_id.as_deref(), image)
+                        .await
+                        .map(Some)
+                }
+                (Some(_), Some(_)) => return,
+                (None, None) => Ok(None),
+                _ => Err("missing or unexpected workspace snapshot"),
+            };
+            match upload {
+                Ok(result) => staged = result,
+                Err(message) => {
+                    state = ProcessState::Failed;
+                    error = Some(message.into());
+                    output = None;
+                }
+            }
+        }
+
         if state == ProcessState::Completed {
             if let Some(patch_str) = patch.filter(|p| !p.trim().is_empty()) {
                 let unit_opt = self
@@ -2426,7 +2846,7 @@ impl KernelEngine {
             }
         }
 
-        self.handle_process_update_with_resume(
+        self.commit_process_update(
             node_id,
             process_id,
             state,
@@ -2435,6 +2855,7 @@ impl KernelEngine {
             output,
             error,
             resume_after,
+            staged,
         );
     }
 
@@ -2443,11 +2864,11 @@ impl KernelEngine {
         process_id: ProcessId,
         raw_output: &str,
     ) -> Option<(String, Option<String>, u64)> {
-        let (graph_id, task_id, graph_title, unit_idx) = {
+        let (graph_id, task_id, graph_title, unit_idx, owner_id) = {
             let procs = self.inner.processes.read().unwrap();
             let p = procs.get(&process_id)?;
             let graphs = self.inner.graphs.read().unwrap();
-            let (title, idx) = graphs
+            let (title, idx, owner) = graphs
                 .get(&p.graph_id)
                 .map(|g| {
                     let i = g
@@ -2455,10 +2876,10 @@ impl KernelEngine {
                         .iter()
                         .position(|u| u.id == p.task_id)
                         .unwrap_or(0);
-                    (g.title.clone(), i)
+                    (g.title.clone(), i, g.owner_id.clone())
                 })
-                .unwrap_or_else(|| ("graph".into(), 0));
-            (p.graph_id, p.task_id.clone(), title, idx)
+                .unwrap_or_else(|| ("graph".into(), 0, None));
+            (p.graph_id, p.task_id.clone(), title, idx, owner)
         };
 
         let store = self.object_store();
@@ -2477,10 +2898,32 @@ impl KernelEngine {
         } else {
             format!("{graph_key}_{safe_title}")
         };
+        let user_prefix = owner_id
+            .as_deref()
+            .map(|uid| format!("users/{uid}/deliverables/"))
+            .unwrap_or_default();
 
         let clean_body = strip_node_prefix(raw_output);
         let byte_len = clean_body.len() as u64;
-        let md_key = format!("{folder}/{:02}_{safe_task}.md", unit_idx + 1);
+        if let Err((used, limit)) =
+            self.check_storage_write_quota(owner_id.as_deref(), byte_len, "deliverable")
+        {
+            warn!(
+                %process_id,
+                used,
+                incoming = byte_len,
+                limit,
+                "user storage quota exceeded; skipping object store deliverable offload"
+            );
+            self.push_log(
+                Some(process_id),
+                None,
+                "storage",
+                format!("user storage quota exceeded ({used} + {byte_len} > {limit} bytes); offload skipped"),
+            );
+            return None;
+        }
+        let md_key = format!("{user_prefix}{folder}/{:02}_{safe_task}.md", unit_idx + 1);
         let art_uri = match store
             .put_object(&md_key, clean_body.as_bytes(), "text/markdown; charset=utf-8")
             .await
@@ -2495,7 +2938,7 @@ impl KernelEngine {
         let Some(html_doc) = extract_html_document(clean_body) else {
             return Some((art_uri, None, byte_len));
         };
-        let html_key = format!("{folder}/{:02}_{safe_task}.html", unit_idx + 1);
+        let html_key = format!("{user_prefix}{folder}/{:02}_{safe_task}.html", unit_idx + 1);
         let html_uri = store
             .put_object(&html_key, html_doc.as_bytes(), "text/html; charset=utf-8")
             .await
@@ -2509,11 +2952,11 @@ impl KernelEngine {
         raw_output: Option<&str>,
         payloads: &[ArtifactFilePayload],
     ) -> Option<(Vec<ArtifactFileEntry>, Option<String>)> {
-        let (graph_id, task_id, graph_title, unit_idx) = {
+        let (graph_id, task_id, graph_title, unit_idx, owner_id) = {
             let procs = self.inner.processes.read().unwrap();
             let p = procs.get(&process_id)?;
             let graphs = self.inner.graphs.read().unwrap();
-            let (title, idx) = graphs
+            let (title, idx, owner) = graphs
                 .get(&p.graph_id)
                 .map(|g| {
                     let i = g
@@ -2521,11 +2964,33 @@ impl KernelEngine {
                         .iter()
                         .position(|u| u.id == p.task_id)
                         .unwrap_or(0);
-                    (g.title.clone(), i)
+                    (g.title.clone(), i, g.owner_id.clone())
                 })
-                .unwrap_or_else(|| ("graph".into(), 0));
-            (p.graph_id, p.task_id.clone(), title, idx)
+                .unwrap_or_else(|| ("graph".into(), 0, None));
+            (p.graph_id, p.task_id.clone(), title, idx, owner)
         };
+
+        let total_incoming: u64 = payloads
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        if let Err((used, limit)) =
+            self.check_storage_write_quota(owner_id.as_deref(), total_incoming, "artifact_files")
+        {
+            warn!(
+                %process_id,
+                used,
+                incoming = total_incoming,
+                limit,
+                "user storage quota exceeded; refusing artifact file upload to object store"
+            );
+            self.push_log(
+                Some(process_id),
+                None,
+                "storage",
+                format!("user storage quota exceeded ({used} + {total_incoming} > {limit} bytes); artifact upload blocked"),
+            );
+            return None;
+        }
 
         let store = self.object_store();
         let graph_key = graph_id.simple();
@@ -2554,7 +3019,11 @@ impl KernelEngine {
         } else {
             format!("{graph_key}_{safe_title}")
         };
-        let task_prefix = format!("{folder}/{:02}_{safe_task}", unit_idx + 1);
+        let user_prefix = owner_id
+            .as_deref()
+            .map(|uid| format!("users/{uid}/deliverables/"))
+            .unwrap_or_default();
+        let task_prefix = format!("{user_prefix}{folder}/{:02}_{safe_task}", unit_idx + 1);
 
         let mut archived = Vec::with_capacity(payloads.len());
         let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(payloads.len() + 1);
@@ -3131,6 +3600,7 @@ impl KernelEngine {
                 .get(&request.process_id)
                 .is_some_and(|p| {
                     !p.state.is_terminal()
+                        && !matches!(p.state, ProcessState::Orphaned | ProcessState::PausedQuota | ProcessState::WaitingApproval)
                         && p.graph_id == request.graph_id
                         && p.task_id == request.task_id
                         && p.node_id.as_deref().is_none_or(|id| id == node_id)
@@ -3139,6 +3609,7 @@ impl KernelEngine {
                 return;
             }
             let pending = PendingHumanApproval {
+                detached: false,
                 request_id: request.request_id,
                 graph_id: request.graph_id,
                 task_id: request.task_id.clone(),
@@ -3151,26 +3622,20 @@ impl KernelEngine {
                 reason: reason.clone(),
                 created_at: Utc::now(),
             };
-            {
-                let mut approvals = self.inner.pending_approvals.write().unwrap();
-                if approvals.contains_key(&request.request_id) {
-                    return;
+            if let Err(err) = self.queue_approval(pending) {
+                warn!("cannot queue human approval: {err}");
+                if let Some(node) = self.inner.nodes.read().unwrap().get(node_id) {
+                    let _ = node.tx.send(KernelToNode::SupervisionReply {
+                        request_id: request.request_id,
+                        verdict: SupervisionVerdict::Terminate { reason: "cannot save approval".into() },
+                    });
                 }
-                approvals.insert(request.request_id, pending);
+                return;
             }
 
-            let updated = {
-                let mut procs = self.inner.processes.write().unwrap();
-                procs.get_mut(&request.process_id).map(|p| {
-                    p.state = ProcessState::WaitingApproval;
-                    p.updated_at = Utc::now();
-                    p.clone()
-                })
-            };
-            if let Some(rec) = updated {
-                self.persist_process_update(&rec);
+            if let Some(node) = self.inner.nodes.read().unwrap().get(node_id) {
+                let _ = node.tx.send(KernelToNode::ApprovalPending { request_id: request.request_id });
             }
-
             self.push_log(
                 Some(request.process_id),
                 Some(request.task_id),
@@ -3212,76 +3677,43 @@ impl KernelEngine {
         list
     }
 
-    /// Resolves a pending Human-in-the-Loop approval, records the human operator's decision
-    /// in the tamper-evident audit ledger, and resumes the suspended worker on its node.
-    pub fn decide_human_approval(
-        &self,
-        request_id: Uuid,
-        verdict: SupervisionVerdict,
-    ) -> Result<PendingHumanApproval, KernelError> {
-        let pending = {
-            let mut pending = self.inner.pending_approvals.write().unwrap();
-            if !pending
-                .get(&request_id)
-                .is_some_and(|a| self.can_access_graph(a.graph_id))
-            {
-                return Err(KernelError::ApprovalNotFound(request_id));
-            }
-            pending
-                .remove(&request_id)
-                .ok_or(KernelError::ApprovalNotFound(request_id))?
-        };
-
-        let _ = self.inner.audit.append(
-            Some(pending.graph_id),
-            Some(pending.task_id.clone()),
-            self.actor("human-operator"),
-            AuditEvent::SupervisionDecided {
-                request_id,
-                verdict: verdict.clone(),
-            },
-        );
-
-        let updated = {
-            let mut procs = self.inner.processes.write().unwrap();
-            procs.get_mut(&pending.process_id).map(|p| {
-                if p.state == ProcessState::WaitingApproval {
-                    p.state = ProcessState::Running;
-                    p.updated_at = Utc::now();
-                }
-                p.clone()
-            })
-        };
-        if let Some(rec) = updated {
-            self.persist_process_update(&rec);
+    pub(crate) fn update_node_catalog(&self, id: &str, models: aimp_proto::ModelCatalog) {
+        if let Some(node) = self.inner.nodes.write().unwrap().get_mut(id) {
+            node.info.capabilities.worker_models = Some(models);
         }
-
-        self.push_log(
-            Some(pending.process_id),
-            Some(pending.task_id.clone()),
-            "human-operator",
-            format!("decided approval {request_id}: {verdict:?}"),
-        );
-
-        if let Some(node) = self.inner.nodes.read().unwrap().get(&pending.node_id) {
-            let _ = node.tx.send(KernelToNode::SupervisionReply {
-                request_id,
-                verdict,
-            });
-        }
-
-        Ok(pending)
+        self.schedule_ready_tasks();
     }
 
     pub fn list_nodes(&self) -> Vec<NodeInfo> {
+        let scope = self.execution_scope();
         let mut list: Vec<NodeInfo> = self
             .inner
             .nodes
             .read()
             .unwrap()
             .values()
+            .filter(|n| {
+                scope.as_ref().is_none_or(|s| {
+                    s.access.allows_node(&n.info.name)
+                        && n.info.capabilities.worker_models.is_some()
+                        && (s.worker_limits.is_default() || n.info.capabilities.supports_worker_limits)
+                })
+            })
             .map(|n| n.info.clone())
             .collect();
+        if let Some(scope) = scope {
+            for node in &mut list {
+                if let Some(runtimes) = &scope.access.runtimes {
+                    node.capabilities.runtimes.retain(|r| runtimes.contains(r));
+                }
+                if let Some(catalog) = node.capabilities.worker_models.as_mut() {
+                    catalog.retain(|&tier, models| {
+                        models.retain(|model| scope.access.allows_model(tier, model));
+                        !models.is_empty()
+                    });
+                }
+            }
+        }
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
     }
@@ -3557,17 +3989,18 @@ impl KernelEngine {
         &self,
         req: MilestoneStartRequest,
     ) -> Result<MilestoneProject, KernelError> {
-        if self.restricted_execution()
-            && req
-                .workspace_dir
-                .as_deref()
-                .is_some_and(|dir| !dir.trim().is_empty())
-        {
-            return Err(KernelError::ExecutionDenied);
+        if let Some(scope) = self.execution_scope() {
+            scope
+                .check_workspace(
+                    req.workspace_dir
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty()),
+                )
+                .map_err(KernelError::WorkerDenied)?;
         }
         self.check_budget()?;
         let sup_model = self.current_supervisor_model();
-        let (title, mut stages, usage) =
+        let (title, stages, usage) =
             plan_milestone_roadmap(&req, self.current_strong_provider(), &sup_model)
                 .await
                 .map_err(KernelError::PlanningFailed)?;
@@ -3588,29 +4021,6 @@ impl KernelEngine {
         let now = Utc::now();
         let squads_per_milestone = req.squads_per_milestone.unwrap_or(4).clamp(2, 8);
 
-        let total_stages = stages.len();
-        let first_stage = &mut stages[0];
-        let m1_goal = format!(
-            "[Milestone 1/{} — {}]\nProject Goal: {}\nCurrent Milestone Objective: {}",
-            total_stages,
-            first_stage.title,
-            req.goal.trim(),
-            first_stage.objective
-        );
-        let m1_resp = self
-            .plan_and_run_goal(GoalPlanRequest {
-                goal: m1_goal,
-                title: Some(format!("{title} · {}", first_stage.title)),
-                autonomy: req.autonomy,
-                max_squads: Some(squads_per_milestone),
-                workspace_dir: req.workspace_dir.clone(),
-                auto_dispatch: true,
-            })
-            .await?;
-
-        first_stage.status = MilestoneStatus::Running;
-        first_stage.graph_id = Some(m1_resp.graph_id);
-
         let project = MilestoneProject {
             owner_id: self.supervisor.as_ref().map(|s| s.id.clone()),
             allow_execution: !self.restricted_execution(),
@@ -3628,23 +4038,8 @@ impl KernelEngine {
             error: None,
         };
 
-        self.inner
-            .milestones
-            .write()
-            .unwrap()
-            .insert(project_id, project.clone());
-        self.push_log(
-            None,
-            Some("00_milestone".into()),
-            "milestone",
-            format!(
-                "started multi-milestone project '{}' ({} stages); M1 graph={}",
-                project.title,
-                project.stages.len(),
-                &m1_resp.graph_id.simple().to_string()[..8]
-            ),
-        );
-        Ok(project)
+        self.plan_stage(project).await?;
+        Ok(self.inner.milestones.read().unwrap()[&project_id].clone())
     }
 
     pub fn list_milestone_projects(&self) -> Vec<MilestoneProject> {
@@ -3661,221 +4056,26 @@ impl KernelEngine {
         list
     }
 
-    fn maybe_advance_milestone(&self, finished_graph_id: Uuid) {
-        let target_project_id = {
-            let milestones = self.inner.milestones.read().unwrap();
-            milestones.values().find_map(|p| {
-                if p.status != MilestoneStatus::Running {
-                    return None;
-                }
-                let active = p.stages.get(p.current_stage.saturating_sub(1))?;
-                (active.graph_id == Some(finished_graph_id)
-                    && active.status == MilestoneStatus::Running)
-                    .then_some(p.project_id)
-            })
-        };
-        let Some(project_id) = target_project_id else {
-            return;
-        };
-
-        let procs = self.graph_processes(finished_graph_id);
-        if procs.is_empty() || !procs.iter().all(|p| p.state.is_terminal()) {
-            return;
-        }
-
-        let any_failed = procs.iter().any(|p| p.state != ProcessState::Completed);
-        if any_failed {
-            let failed_msg = procs
-                .iter()
-                .filter(|p| p.state != ProcessState::Completed)
-                .map(|p| {
-                    format!(
-                        "{}: {}",
-                        p.task_id,
-                        p.error.as_deref().unwrap_or("failed")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            let mut milestones = self.inner.milestones.write().unwrap();
-            if let Some(proj) = milestones.get_mut(&project_id) {
-                if let Some(st) = proj.stages.get_mut(proj.current_stage.saturating_sub(1)) {
-                    st.status = MilestoneStatus::Failed;
-                    st.summary = Some(failed_msg.clone());
-                }
-                proj.status = MilestoneStatus::Failed;
-                proj.error = Some(failed_msg.clone());
-                proj.updated_at = Utc::now();
-            }
-            self.push_log(
-                None,
-                Some("00_milestone".into()),
-                "milestone",
-                format!("milestone halted due to stage failure: {failed_msg}"),
-            );
-            return;
-        }
-
-        // All units in current milestone completed! Build clean compacted handoff summary.
-        let clean_handoff = procs
-            .iter()
-            .filter_map(|p| {
-                p.output.as_deref().map(|o| {
-                    format!(
-                        "### {}\n{}",
-                        p.task_id,
-                        compact_upstream_output(o, 1_800)
-                    )
-                })
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let stage_summary = compact_upstream_output(&clean_handoff, 3_600);
-
-        let next_dispatch_info = {
-            let mut milestones = self.inner.milestones.write().unwrap();
-            let Some(proj) = milestones.get_mut(&project_id) else {
-                return;
-            };
-            let cur_idx = proj.current_stage.saturating_sub(1);
-            if let Some(cur) = proj.stages.get_mut(cur_idx) {
-                cur.status = MilestoneStatus::Completed;
-                cur.summary = Some(stage_summary.clone());
-            }
-            if proj.current_stage >= proj.stages.len() {
-                proj.status = MilestoneStatus::Completed;
-                proj.updated_at = Utc::now();
-                None
-            } else {
-                proj.current_stage += 1;
-                proj.updated_at = Utc::now();
-                let next_idx = proj.current_stage - 1;
-                let prev_context = proj
-                    .stages
-                    .iter()
-                    .take(next_idx)
-                    .filter_map(|s| {
-                        s.summary
-                            .as_deref()
-                            .map(|sum| format!("## {} Summary\n{}", s.title, sum))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let next_stage = proj.stages[next_idx].clone();
-                if let Some(st) = proj.stages.get_mut(next_idx) {
-                    st.status = MilestoneStatus::Running;
-                }
-                Some((
-                    proj.owner_id.clone().map(|id| Supervisor {
-                        id,
-                        allow_execution: proj.allow_execution,
-                    }),
-                    proj.title.clone(),
-                    proj.goal.clone(),
-                    proj.autonomy,
-                    proj.squads_per_milestone,
-                    proj.workspace_dir.clone(),
-                    proj.stages.len(),
-                    next_stage,
-                    prev_context,
-                ))
-            }
-        };
-
-        let Some((
-            supervisor,
-            proj_title,
-            proj_goal,
-            autonomy,
-            squads_per_milestone,
-            workspace_dir,
-            total_stages,
-            next_stage,
-            prev_context,
-        )) = next_dispatch_info
-        else {
-            self.push_log(
-                None,
-                Some("00_milestone".into()),
-                "milestone",
-                format!("all milestones completed for project {project_id}"),
-            );
-            return;
-        };
-
-        let engine = self.scoped(supervisor);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let next_goal = format!(
-                    "[Milestone {}/{} — {}]\nOriginal Project Goal: {}\nCurrent Milestone Objective: {}\n\nClean Handoff From Completed Previous Milestones:\n{}",
-                    next_stage.index,
-                    total_stages,
-                    next_stage.title,
-                    proj_goal.trim(),
-                    next_stage.objective,
-                    compact_upstream_output(&prev_context, 6_000)
-                );
-                match engine
-                    .plan_and_run_goal(GoalPlanRequest {
-                        goal: next_goal,
-                        title: Some(format!("{proj_title} · {}", next_stage.title)),
-                        autonomy,
-                        max_squads: Some(squads_per_milestone),
-                        workspace_dir,
-                        auto_dispatch: true,
-                    })
-                    .await
-                {
-                    Ok(resp) => {
-                        let mut milestones = engine.inner.milestones.write().unwrap();
-                        if let Some(proj) = milestones.get_mut(&project_id) {
-                            if let Some(st) = proj.stages.get_mut(next_stage.index - 1) {
-                                st.graph_id = Some(resp.graph_id);
-                                st.status = MilestoneStatus::Running;
-                            }
-                            proj.updated_at = Utc::now();
-                        }
-                        engine.push_log(
-                            None,
-                            Some("00_milestone".into()),
-                            "milestone",
-                            format!(
-                                "rolled forward to M{} '{}' (graph={})",
-                                next_stage.index,
-                                next_stage.title,
-                                &resp.graph_id.simple().to_string()[..8]
-                            ),
-                        );
-                    }
-                    Err(err) => {
-                        let mut milestones = engine.inner.milestones.write().unwrap();
-                        if let Some(proj) = milestones.get_mut(&project_id) {
-                            if let Some(st) = proj.stages.get_mut(next_stage.index - 1) {
-                                st.status = MilestoneStatus::Failed;
-                            }
-                            proj.status = MilestoneStatus::Failed;
-                            proj.error = Some(err.to_string());
-                            proj.updated_at = Utc::now();
-                        }
-                    }
-                }
-            });
-        }
-    }
-
     /// Uses the kernel's built-in `00` Master Planner (strong model) to decompose a natural-language
     /// goal into a multi-squad TaskGraph DAG and optionally dispatch it immediately.
     pub async fn plan_and_run_goal(
         &self,
         req: GoalPlanRequest,
     ) -> Result<GoalPlanResponse, KernelError> {
-        if self.restricted_execution()
-            && req
-                .workspace_dir
-                .as_deref()
-                .is_some_and(|dir| !dir.trim().is_empty())
-        {
-            return Err(KernelError::ExecutionDenied);
+        self.plan_goal_for_stage(req, None).await
+    }
+
+    async fn plan_goal_for_stage(
+        &self, req: GoalPlanRequest, project: Option<MilestoneProject>,
+    ) -> Result<GoalPlanResponse, KernelError> {
+        if let Some(scope) = self.execution_scope() {
+            scope
+                .check_workspace(
+                    req.workspace_dir
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty()),
+                )
+                .map_err(KernelError::WorkerDenied)?;
         }
         self.check_budget()?;
         let sup_model = self.current_supervisor_model();
@@ -3893,19 +4093,6 @@ impl KernelEngine {
         let graph_id = planned.graph.graph_id;
         let title = planned.graph.title.clone();
         let compiled_units = planned.graph.units.len();
-        let squads: Vec<PlannedSquadSummary> = planned
-            .graph
-            .units
-            .iter()
-            .map(|u| PlannedSquadSummary {
-                id: u.id.clone(),
-                name: u.name.clone(),
-                description: u.description.clone(),
-                depends_on: u.depends_on.clone(),
-                model_tier: u.model_tier,
-            })
-            .collect();
-
         if let Some(usage) = planned.usage {
             self.record_model_usage(
                 Some(graph_id),
@@ -3929,10 +4116,39 @@ impl KernelEngine {
             ),
         );
 
+        if let Some(scope) = self.execution_scope() {
+            if let Some(tiers) = &scope.access.tiers {
+                for task in &mut planned.graph.units {
+                    if !tiers.contains(&task.model_tier) {
+                        task.model_tier = tiers
+                            .iter()
+                            .copied()
+                            .filter(|t| *t <= task.model_tier)
+                            .max()
+                            .or_else(|| tiers.iter().copied().min())
+                            .ok_or(KernelError::WorkerDenied("no worker tiers enabled"))?;
+                    }
+                }
+            }
+        }
+        self.validate_worker_access(&planned.graph)?;
+        let squads: Vec<PlannedSquadSummary> = planned
+            .graph
+            .units
+            .iter()
+            .map(|u| PlannedSquadSummary {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                description: u.description.clone(),
+                depends_on: u.depends_on.clone(),
+                model_tier: u.model_tier,
+            })
+            .collect();
+
         let processes = if req.auto_dispatch {
             // The planner itself may have crossed a monthly threshold. Keep
             // the accepted graph queued, and gate its workers at dispatch.
-            self.submit_admitted_graph(planned.graph)?
+            self.submit_admitted_graph(planned.graph, project)?
         } else {
             Vec::new()
         };
@@ -3950,14 +4166,7 @@ impl KernelEngine {
     }
 
     pub fn overview(&self) -> ClusterOverview {
-        let nodes_online = self
-            .inner
-            .nodes
-            .read()
-            .unwrap()
-            .values()
-            .filter(|n| n.info.online)
-            .count();
+        let nodes_online = self.list_nodes().iter().filter(|n| n.online).count();
         let graphs_total = self
             .inner
             .graphs
@@ -4154,33 +4363,18 @@ impl KernelEngine {
         let cfg = self.inner.runtime_config.read().unwrap().clone();
         let source = self.inner.config_source.read().unwrap().clone();
         let sup_model = self.current_supervisor_model();
-        let sup_fallback = cfg.supervisor.as_ref().and_then(|s| {
-            s.resolve_api_key()
-                .map(|k| (s.provider, s.base_url.clone(), k))
-        });
-
         let empty_fbs: Vec<ModelSlotConfig> = Vec::new();
         let build_masked = |tier_label: &str,
                             slot: &ModelSlotConfig,
                             override_model: Option<String>,
                             fbs: &[ModelSlotConfig]|
          -> MaskedModelSlotView {
-            let resolve_for = |s: &ModelSlotConfig| {
-                let inherited = sup_fallback.as_ref().and_then(|(p, b, k)| {
-                    if *p == s.provider && *b == s.base_url {
-                        Some(k.clone())
-                    } else {
-                        None
-                    }
-                });
-                s.resolve_api_key().or(inherited)
-            };
-            let resolved = resolve_for(slot);
+            let resolved = slot.local_api_key(cfg.supervisor.as_ref());
             let fb_views = fbs
                 .iter()
                 .enumerate()
                 .map(|(i, fb)| {
-                    let fb_res = resolve_for(fb);
+                    let fb_res = fb.local_api_key(cfg.supervisor.as_ref());
                     MaskedModelSlotView {
                         tier: format!("{tier_label}_fallback_{}", i + 1),
                         provider: format!("{:?}", fb.provider).to_lowercase(),
@@ -4346,6 +4540,15 @@ impl KernelEngine {
                 new_label, probe.ok, probe.latency_ms
             ),
         );
+        let _ = self.inner.audit.append(
+            None,
+            None,
+            "admin",
+            AuditEvent::ConfigChanged {
+                section: "storage".into(),
+                summary: format!("backend -> {new_label} (probe_ok={})", probe.ok),
+            },
+        );
 
         Ok(StorageHotUpdateResponse {
             config: self.runtime_config_view(),
@@ -4376,6 +4579,15 @@ impl KernelEngine {
                 None,
                 "config",
                 format!("hot-switched supervisor model -> {trimmed}"),
+            );
+            let _ = self.inner.audit.append(
+                None,
+                None,
+                "admin",
+                AuditEvent::ConfigChanged {
+                    section: "supervisor".into(),
+                    summary: format!("supervisor_model -> {trimmed}"),
+                },
             );
         }
         if let Some(preview) = req.inline_preview_chars {
@@ -4502,29 +4714,24 @@ impl KernelEngine {
                 .unwrap_or_else(|| lan_ip.clone())
         };
         let ws_url = format!("ws://{host}:{port}/ws/node");
-        let auth_flag = if auth_enabled {
-            " --auth-token <YOUR_TOKEN>"
-        } else {
-            ""
-        };
         NodeJoinCommandInfo {
             kernel_ws_url: ws_url.clone(),
             lan_ip,
             auth_enabled,
             command: format!(
-                "aimp node join --config aimp.toml --kernel {ws_url} --name worker-node-2 --runtime host,wsl,docker --label role=worker{auth_flag}"
+                "aimp node join --config aimp.toml --kernel {ws_url} --name worker-node-2 --runtime host,wsl,docker --label role=worker"
             ),
             wsl_command: format!(
-                "aimp node join --config aimp.toml --kernel {ws_url} --name wsl-node-1 --runtime wsl,host --label env=wsl{auth_flag}"
+                "aimp node join --config aimp.toml --kernel {ws_url} --name wsl-node-1 --runtime wsl,host --label env=wsl"
             ),
             docker_command: format!(
-                "aimp node join --config aimp.toml --kernel {ws_url} --name docker-node-1 --runtime docker,host --label env=docker{auth_flag}"
+                "aimp node join --config aimp.toml --kernel {ws_url} --name docker-node-1 --runtime docker,host --label env=docker"
             ),
         }
     }
 
     /// Hot-updates a model slot (`supervisor` / `weak` / `medium` / `strong`), rebuilds the
-    /// kernel strong provider when `supervisor` changes, and broadcasts live updates to all nodes.
+    /// kernel strong provider when `supervisor` changes, and sends live updates only to authorized nodes.
     pub fn hot_update_model_tier(
         &self,
         req: ModelTierHotUpdateRequest,
@@ -4537,9 +4744,8 @@ impl KernelEngine {
             ));
         }
 
-        let (resolved_key, final_slot, broadcast_tier) = {
+        let (final_slot, broadcast_tier) = {
             let mut cfg = self.inner.runtime_config.write().unwrap();
-            let sup_key = cfg.supervisor.as_ref().and_then(|s| s.resolve_api_key());
             let target_slot: &mut Option<ModelSlotConfig> = match tier_key.as_str() {
                 "supervisor" => &mut cfg.supervisor,
                 "weak" => &mut cfg.models.weak,
@@ -4551,28 +4757,22 @@ impl KernelEngine {
                     )));
                 }
             };
-            let existing_key = target_slot
-                .as_ref()
-                .and_then(|s| s.resolve_api_key())
-                .or(sup_key);
             let existing_base = target_slot.as_ref().and_then(|s| s.base_url.clone());
             let existing_rpm = target_slot.as_ref().map(|s| s.max_rpm).unwrap_or(60);
-
-            let effective_key = req
-                .api_key
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or(existing_key);
             let effective_base = match req.base_url {
                 Some(b) if !b.trim().is_empty() => Some(b.trim().to_string()),
                 Some(_) => None,
                 None => existing_base,
             };
+            let matching = target_slot.as_ref().filter(|s|
+                s.provider == req.provider && s.base_url == effective_base);
+            let effective_key = req.api_key.clone().filter(|s| !s.trim().is_empty())
+                .or_else(|| matching.and_then(|s| s.api_key.clone()));
             let next_slot = ModelSlotConfig {
                 provider: req.provider,
                 model: model_name.clone(),
                 base_url: effective_base,
-                api_key_env: target_slot.as_ref().and_then(|s| s.api_key_env.clone()),
+                api_key_env: matching.and_then(|s| s.api_key_env.clone()),
                 api_key: effective_key.clone(),
                 max_rpm: req.max_rpm.unwrap_or(existing_rpm).max(1),
             };
@@ -4593,15 +4793,10 @@ impl KernelEngine {
                         if m.is_empty() {
                             continue;
                         }
-                        let prev_key = existing_fbs
-                            .get(idx)
-                            .and_then(|s| s.resolve_api_key())
-                            .or_else(|| effective_key.clone());
-                        let fb_key = fb
-                            .api_key
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .or(prev_key);
+                        let same = existing_fbs.get(idx).filter(|s|
+                            s.provider == fb.provider && s.base_url == fb.base_url);
+                        let fb_key = fb.api_key.clone().filter(|s| !s.trim().is_empty())
+                            .or_else(|| same.and_then(|s| s.api_key.clone()));
                         next_fbs.push(ModelSlotConfig {
                             provider: fb.provider,
                             model: m.to_string(),
@@ -4609,9 +4804,7 @@ impl KernelEngine {
                                 .base_url
                                 .clone()
                                 .filter(|s| !s.trim().is_empty()),
-                            api_key_env: existing_fbs
-                                .get(idx)
-                                .and_then(|s| s.api_key_env.clone()),
+                            api_key_env: same.and_then(|s| s.api_key_env.clone()),
                             api_key: fb_key,
                             max_rpm: fb.max_rpm.unwrap_or(60).max(1),
                         });
@@ -4626,7 +4819,7 @@ impl KernelEngine {
                 "strong" => Some(ModelTier::Strong),
                 _ => None,
             };
-            (effective_key, next_slot, bt)
+            (next_slot, bt)
         };
 
         if req.persist_to_toml {
@@ -4647,20 +4840,14 @@ impl KernelEngine {
             *self.inner.strong_provider.write().unwrap() = rebuilt;
         }
 
-        if let Some(tier_enum) = broadcast_tier {
-            let provider_str = format!("{:?}", final_slot.provider).to_lowercase();
-            let msg = KernelToNode::UpdateModelTier {
-                tier: tier_enum,
-                provider: provider_str,
-                model: final_slot.model.clone(),
-                base_url: final_slot.base_url.clone(),
-                api_key: resolved_key,
-                max_rpm: final_slot.max_rpm,
-            };
-            let nodes = self.inner.nodes.read().unwrap();
-            for node in nodes.values() {
-                if node.info.online {
-                    let _ = node.tx.send(msg.clone());
+        let mut recipients = 0;
+        if let Some(tier) = broadcast_tier {
+            if let Some(msg) = Self::worker_update(tier, &final_slot) {
+                let nodes = self.inner.nodes.read().unwrap();
+                for node in nodes.values() {
+                    if node.info.online && node.model_tiers.contains(&tier) && node.tx.send(msg.clone()).is_ok() {
+                        recipients += 1;
+                    }
                 }
             }
         }
@@ -4687,9 +4874,21 @@ impl KernelEngine {
             None,
             "config",
             format!(
-                "hot-updated model tier '{tier_key}' -> {:?} / {} (broadcasted to online nodes)",
+                "hot-updated model tier '{tier_key}' -> {:?} / {} (sent to {recipients} authorized nodes)",
                 final_slot.provider, final_slot.model
             ),
+        );
+        let _ = self.inner.audit.append(
+            None,
+            None,
+            "admin",
+            AuditEvent::ConfigChanged {
+                section: format!("models.{tier_key}"),
+                summary: format!(
+                    "provider={:?}, model={}, max_rpm={}, broadcast_nodes={recipients}",
+                    final_slot.provider, final_slot.model, final_slot.max_rpm
+                ),
+            },
         );
         Ok(self.runtime_config_view())
     }
@@ -4704,7 +4903,6 @@ impl KernelEngine {
     pub async fn test_model_chat(&self, req: ModelTestChatRequest) -> ModelTestChatResponse {
         let tier_key = req.tier.trim().to_lowercase();
         let cfg = self.inner.runtime_config.read().unwrap().clone();
-        let sup_key = cfg.supervisor.as_ref().and_then(|s| s.resolve_api_key());
         let (slot_opt, tier_enum) = match tier_key.as_str() {
             "supervisor" => (cfg.supervisor.clone(), ModelTier::Strong),
             "weak" => (cfg.models.weak.clone(), ModelTier::Weak),
@@ -4740,7 +4938,7 @@ impl KernelEngine {
         };
 
         let provider_label = format!("{:?}", slot.provider).to_lowercase();
-        let Some(provider) = slot.build_provider_with_fallback(sup_key.as_deref()) else {
+        let Some(provider) = slot.build_local_provider(cfg.supervisor.as_ref()) else {
             return ModelTestChatResponse {
                 ok: false,
                 tier: tier_key,
@@ -4812,7 +5010,6 @@ impl KernelEngine {
     /// Probes live endpoint reachability & latency for every configured model slot.
     pub async fn probe_models(&self) -> Vec<ModelProbeResult> {
         let cfg = self.inner.runtime_config.read().unwrap().clone();
-        let sup_key = cfg.supervisor.as_ref().and_then(|s| s.resolve_api_key());
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(6))
             .build()
@@ -4860,7 +5057,7 @@ impl KernelEngine {
                 ProviderKind::Gemini => format!("{}/models", base.trim_end_matches('/')),
                 ProviderKind::Mock => "mock://local".to_string(),
             };
-            let key = slot.resolve_api_key().or_else(|| sup_key.clone());
+            let key = slot.local_api_key(cfg.supervisor.as_ref());
             let started = std::time::Instant::now();
             let mut req_builder = client.get(&probe_url);
             if let Some(ref k) = key {
@@ -4899,7 +5096,7 @@ impl KernelEngine {
                         ok: false,
                         status_code: None,
                         latency_ms: started.elapsed().as_millis() as u64,
-                        detail: format!("unreachable: {err}"),
+                        detail: format!("unreachable: {}", err.without_url()),
                     });
                 }
             }
@@ -5000,6 +5197,7 @@ impl KernelEngine {
                     month = current_month;
                     engine.schedule_ready_tasks();
                 }
+                engine.reconcile_milestones();
                 let due = engine.inner.schedules.due_jobs(now);
                 for job in due {
                     engine.push_log(
@@ -5050,11 +5248,17 @@ impl KernelEngine {
         if let Some(v) = req.notify_on_low_balance {
             cfg.notifications.notify_on_low_balance = v;
         }
+        if let Some(v) = req.notify_on_node_offline {
+            cfg.notifications.notify_on_node_offline = v;
+        }
         let view = MaskedNotificationConfigView::from_section(&cfg.notifications);
         let notif_snap = NotificationOverride {
             enabled: cfg.notifications.enabled,
             provider: cfg.notifications.provider,
-            webhook_url: updated_webhook,
+            webhook_url: updated_webhook.or_else(|| {
+                self.inner.overrides.read().unwrap().notifications.as_ref()?.webhook_url.clone()
+            }),
+            notify_on_node_offline: Some(cfg.notifications.notify_on_node_offline),
             notify_on_complete: cfg.notifications.notify_on_complete,
             notify_on_failure: cfg.notifications.notify_on_failure,
             notify_on_approval: cfg.notifications.notify_on_approval,
@@ -5063,6 +5267,15 @@ impl KernelEngine {
         drop(cfg);
         self.inner.overrides.write().unwrap().notifications = Some(notif_snap);
         self.persist_overrides();
+        let _ = self.inner.audit.append(
+            None,
+            None,
+            "admin",
+            AuditEvent::ConfigChanged {
+                section: "notifications".into(),
+                summary: format!("enabled={}, provider={:?}", view.enabled, view.provider),
+            },
+        );
         view
     }
 
@@ -5624,6 +5837,9 @@ mod tests {
                 "node-1".into(),
                 "node-1".into(),
                 NodeCapabilities {
+                    supports_workspace_sync: true,
+                    supports_worker_limits: true,
+                    worker_models: Some(Default::default()),
                     os: "windows".into(),
                     arch: "x86_64".into(),
                     cpu_cores: 8,
@@ -5686,6 +5902,9 @@ mod tests {
             "node-2".into(),
             "node-2".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 16,
@@ -5720,6 +5939,9 @@ mod tests {
             "node-1".into(),
             "node-1".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "windows".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 8,
@@ -5810,6 +6032,9 @@ mod tests {
             "node-1".into(),
             "node-1".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "windows".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 8,
@@ -5869,7 +6094,8 @@ mod tests {
             )
             .await;
 
-        // Process is now WaitingApproval and queued for human decision (no reply sent yet!).
+        // The worker can wait for a human without timing out the model review.
+        assert!(matches!(rx.try_recv().unwrap(), KernelToNode::ApprovalPending { request_id } if request_id == req_id));
         assert!(rx.try_recv().is_err());
         assert_eq!(engine.graph_processes(gid)[0].state, ProcessState::WaitingApproval);
         let pending = engine.list_pending_approvals();
@@ -5922,6 +6148,14 @@ mod tests {
             "node-m".into(),
             "node-m".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(
+                    [ModelTier::Weak, ModelTier::Medium, ModelTier::Strong]
+                        .into_iter()
+                        .map(|tier| (tier, vec!["mock".into()]))
+                        .collect(),
+                ),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 4,
@@ -6014,6 +6248,9 @@ mod tests {
             "node-oss".into(),
             "node-oss".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 4,
@@ -6159,6 +6396,9 @@ mod tests {
             "node-fup".into(),
             "node-fup".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 4,
@@ -6230,7 +6470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase12_label_affinity_and_hot_model_broadcast() {
+    async fn phase12_label_affinity_and_no_implicit_model_broadcast() {
         let engine = KernelEngine::new(AuditLedger::in_memory(), None, "deepseek-chat");
         let (tx_cpu, mut rx_cpu) = mpsc::unbounded_channel();
         let (tx_gpu, mut rx_gpu) = mpsc::unbounded_channel();
@@ -6241,6 +6481,9 @@ mod tests {
             "node-cpu".into(),
             "cpu-worker".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 8,
@@ -6256,6 +6499,9 @@ mod tests {
             "node-gpu".into(),
             "gpu-worker".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 16,
@@ -6295,7 +6541,7 @@ mod tests {
         let dispatched = rx_gpu.try_recv().unwrap();
         assert!(matches!(dispatched, KernelToNode::DispatchTask { .. }));
 
-        // Hot-updating a model tier broadcasts UpdateModelTier to ALL connected nodes!
+        // Ordinary connections do not opt into managed model configuration.
         let view = engine
             .hot_update_model_tier(ModelTierHotUpdateRequest {
                 tier: "weak".into(),
@@ -6312,20 +6558,8 @@ mod tests {
             .models
             .iter()
             .any(|m| m.tier == "weak" && m.model == "ollama/qwen2.5-coder:7b"));
-        assert!(matches!(
-            rx_cpu.try_recv().unwrap(),
-            KernelToNode::UpdateModelTier {
-                tier: ModelTier::Weak,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rx_gpu.try_recv().unwrap(),
-            KernelToNode::UpdateModelTier {
-                tier: ModelTier::Weak,
-                ..
-            }
-        ));
+        assert!(rx_cpu.try_recv().is_err());
+        assert!(rx_gpu.try_recv().is_err());
 
         // Join command helper works cleanly.
         let join = engine.node_join_command();
@@ -6359,6 +6593,9 @@ mod tests {
             "node-asset".into(),
             "node-asset".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 4,
@@ -6507,6 +6744,9 @@ mod tests {
             "node-q".into(),
             "Quota Node".into(),
             NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 cpu_cores: 4,
@@ -6516,6 +6756,7 @@ mod tests {
                 labels: BTreeMap::new(),
             },
             NodeMetrics {
+                gpu_usage_pct: None,
                 cpu_usage_pct: 5.0,
                 free_memory_mb: 8192,
                 active_processes: 0,

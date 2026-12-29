@@ -176,11 +176,6 @@ struct UniqueAccountTarget {
 }
 
 fn collect_unique_targets(cfg: &AimpConfig) -> Vec<UniqueAccountTarget> {
-    let sup_fallback = cfg.supervisor.as_ref().and_then(|s| {
-        s.resolve_api_key()
-            .map(|k| (s.provider, s.base_url.clone(), k))
-    });
-
     let mut all_slots: Vec<&ModelSlotConfig> = Vec::new();
     if let Some(s) = &cfg.supervisor {
         all_slots.push(s);
@@ -195,7 +190,7 @@ fn collect_unique_targets(cfg: &AimpConfig) -> Vec<UniqueAccountTarget> {
         all_slots.push(s);
     }
 
-    let mut map: BTreeMap<(String, String, String), UniqueAccountTarget> = BTreeMap::new();
+    let mut map: BTreeMap<(String, String, Option<String>), UniqueAccountTarget> = BTreeMap::new();
     for slot in all_slots {
         let base_url = slot
             .base_url
@@ -208,22 +203,11 @@ fn collect_unique_targets(cfg: &AimpConfig) -> Vec<UniqueAccountTarget> {
                 }
                 ProviderKind::Mock => "mock://local".to_string(),
             });
-        let inherited = sup_fallback.as_ref().and_then(|(p, b, k)| {
-            if *p == slot.provider && *b == slot.base_url {
-                Some(k.clone())
-            } else {
-                None
-            }
-        });
-        let key = slot.resolve_api_key().or(inherited);
-        let key_tag = key
-            .as_deref()
-            .map(|k| format!("{}:{}", k.len(), k.chars().take(6).collect::<String>()))
-            .unwrap_or_else(|| "none".to_string());
+        let key = slot.local_api_key(cfg.supervisor.as_ref());
         let dedup_key = (
             format!("{:?}", slot.provider),
-            base_url.trim_end_matches('/').to_lowercase(),
-            key_tag,
+            base_url.trim_end_matches('/').to_owned(),
+            key.clone(),
         );
         let entry = map.entry(dedup_key).or_insert_with(|| UniqueAccountTarget {
             provider: slot.provider,

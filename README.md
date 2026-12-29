@@ -36,7 +36,8 @@ flowchart LR
 
 - **00 总控自动规划 + 强弱模型分层协同 & 额度自愈**：
   - 一句话下达目标自动拆分为多专业小组 DAG，`FullAuto` 模式免人工逐次确认同时保留确定性高危拦截门禁。
-  - 支持 `Weak → Medium → Strong` 自动升级、主备容灾、3 跳截断自动续写、实时 SSE Token 流式日志、上游 SPEC 浓缩、Web 运维页免重启热切换模型（持久化至脱敏 `aimp.overrides.json`）并广播至所有在线节点，以及 DeepSeek / OpenRouter 真实账户余额监控。
+  - 支持 `Weak → Medium → Strong` 自动升级、主备容灾、3 跳截断自动续写、实时 SSE Token 流式日志、上游 SPEC 浓缩、Web 运维页免重启热切换模型（持久化至脱敏 `aimp.overrides.json`）并[按节点和档位授权同步](docs/DEPLOYMENT.md#故障恢复与节点密钥)，以及 DeepSeek / OpenRouter 真实账户余额监控。
+  - 支持[按 Supervisor 账号限制 Worker 资源](docs/DEPLOYMENT.md#按账号限制-worker-资源)，包括 Docker CPU、内存、GPU 预留，跨节点模型调用速率和单任务交付大小。
   - **两级额度防线**：当 Codex / Claude / Gemini CLI 触达 5 小时/周配额时，保留当前 Git Worktree 半成品原地交棒给 DeepSeek / Ollama；全线额度耗尽自动进入 `PausedQuota` 休眠态、释放锁与临时容器，待冷却结束或余额恢复后全自动原地复活续跑。
 - **多机集群 + 容器即进程 + 标签亲和调度**：
   - 统一 `ContainerRuntime` 抽象（`HostProcess` / `WSL2`（自动 `WSLENV` 透传）/ `Docker`），反向 WebSocket Relay 穿透 NAT，采集真实宿主机 CPU/RAM 指标，支持 `--label key=val` 标签亲和调度、断线故障自动迁移与「一键生成子节点加入命令」。
@@ -44,7 +45,7 @@ flowchart LR
   - 分布式 TTL 租约锁防死锁；支持在 Git Merge Gate 前自动执行 `acceptance.verify_commands`（如 `cargo test` / `pytest` / `npm test`），失败自动带日志打回 `CodingAgent` 返工。
 - **通用多文件与二进制产物归档 + 产物中心**：
   - 不限于 HTML/Markdown：Node 在容器/Worktree 清理前自动采集真实新增/修改文件（`.rs`、`.toml`、`.py`、`.json`、`.png`、`.exe`、`.wasm` 等）并回传内核；内核内置零依赖纯 Rust UTF-8 ZIP 归档器，将真实文件树与整包 `.zip` 存入 `local` / 局域网 NAS **Silo / MinIO / 阿里云 OSS** / **`hybrid` 双写存储**。
-  - Web 工作台采用 **React + TypeScript + Vite + Tailwind CSS 左侧导航多页面后台**（8 个独立功能页：`团队指挥` / `任务中心` / `产物中心` / `模型管理` / `节点与压测` / `定时与通知` / `存储与体检` / `日志与审计`），其中 **模型管理中心** 支持 8 大主流厂商一键预设、主备容灾链管理、只写不回传明文的 API Key 热配置（可选持久写回 `aimp.toml`）与单模型实时对话测速。
+  - Web 工作台采用 **React + TypeScript + Vite + Tailwind CSS 左侧导航多页面后台**（9 个按角色展示的功能页，包括 `团队指挥` / `任务中心` / `产物中心` / `用户与节点` / `模型管理` / `节点运维` / `定时与通知` / `存储与体检` / `日志与审计`），其中 **模型管理中心** 支持 8 大主流厂商一键预设、主备容灾链管理、只写不回传明文的 API Key 热配置（可选持久写回 `aimp.toml`）与单模型实时对话测速。
 - **7×24 定时自治 + IM 通知 + Web 管理密码登录门禁 + 一键体检/压测**：
   - 内置持久化周期调度器（`aimp-schedules.json`）与飞书/钉钉/企微/Discord/Telegram/通用 Webhook；支持独立 Supervisor 账号、管理员、全局只读观察者和节点凭据；内置 `aimp doctor` 环境体检与 `aimp bench` WSL2/Docker 真实隔离压测。
 
@@ -79,7 +80,13 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 
 先按[部署文档第 5 节](docs/DEPLOYMENT.md#5-为每个外部-supervisor-分配独立账号)为每个上层指挥端分配账号。MCP 使用 `AIMP_SUPERVISOR_TOKEN`。计算节点使用 `AIMP_NODE_TOKEN`，Compose 默认读取独立的 `aimp-worker.toml`。
 
+管理员可在[节点运维](docs/DEPLOYMENT.md#节点运维与维护模式)中注册独立 Worker、查看负载趋势、暂停派发、停用空闲节点和轮换节点令牌。离线 Webhook 告警默认关闭。
+
+管理员可在[用户与节点](docs/DEPLOYMENT.md#用控制台管理-supervisor)中创建独立用户、签发或重置访问令牌、分配计算节点和调整资源配额。保存后即时生效。
+
 外部 Supervisor 按账号轮流获得空闲执行槽位。可选的 [limits 配置](docs/DEPLOYMENT.md#按账号分配计算资源) 限制并发进程、月度 Token、月度估算费用和累计交付物容量。通过 Web 计算节点页或 `aimp_whoami` 查看当前用量和限制原因。
+
+按[节点授权与独立工作区](docs/DEPLOYMENT.md#节点授权与独立工作区)配置每台计算机的独立口令，以及账号能用的节点、模型、Docker 镜像和 WSL 发行版。先升级 Worker。代码任务默认使用账号目录，旧的绝对路径、Git 工作树和自定义挂载需单独授权。可选的[跨节点工作区同步](docs/DEPLOYMENT.md#跨节点工作区同步)让同一账号的小型项目在不同 Worker 间交接，默认关闭。
 
 ```bash
 # 1. 初始化并编辑配置（aimp.toml 已加入 .gitignore，绝不提交密钥）

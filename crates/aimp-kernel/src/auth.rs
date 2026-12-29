@@ -1,10 +1,15 @@
+mod directory;
+mod groups;
 use aimp_model::KernelSection;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::HeaderMap;
+pub(crate) use directory::matches as digest_matches;
+pub(crate) use directory::{AccountChange, DirectoryError};
+pub(crate) use groups::GroupChange;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -28,14 +33,20 @@ pub(crate) struct Supervisor {
 
 #[derive(Clone)]
 pub(crate) struct Principal {
+    pub(crate) generation: Option<Uuid>,
+    pub node_name: Option<String>,
+    pub model_tiers: Vec<aimp_proto::ModelTier>,
     pub role: AuthRole,
     pub supervisor: Option<Supervisor>,
 }
 
 impl Principal {
-    fn new(role: AuthRole) -> Self {
+    pub(crate) fn new(role: AuthRole) -> Self {
         Self {
             role,
+            generation: None,
+            node_name: None,
+            model_tiers: Vec::new(),
             supervisor: None,
         }
     }
@@ -64,6 +75,8 @@ impl Principal {
 #[derive(Clone, Default)]
 pub struct AuthPolicy {
     pub(crate) accounts: Option<Vec<aimp_model::SupervisorAccount>>,
+    directory: Arc<RwLock<directory::Directory>>,
+    registry: crate::engine::fleet::SharedRegistry,
     credentials: Vec<([u8; 32], Principal)>,
     sessions: Arc<Mutex<HashMap<String, (Instant, Principal)>>>,
 }
@@ -98,18 +111,39 @@ impl AuthPolicy {
         if self.credentials.len() == 2 && self.credentials[0].0 == self.credentials[1].0 {
             return Err("admin and observer credentials must be different".into());
         }
+        if !cfg.node_tokens.is_empty() && cfg.node_token_env.is_some() {
+            return Err("choose either node_tokens or node_token_env".into());
+        }
+        if !(10..=3600).contains(&cfg.heartbeat_timeout_secs) {
+            return Err("heartbeat_timeout_secs must be between 10 and 3600".into());
+        }
+        for name in cfg.node_model_tiers.keys() {
+            if !cfg.node_tokens.contains_key(name) {
+                return Err(format!(
+                    "node_model_tiers requires a dedicated credential for {name}"
+                ));
+            }
+        }
+        for (name, env) in &cfg.node_tokens {
+            if !aimp_proto::valid_account_name(name) {
+                return Err(format!("invalid node name: {name}"));
+            }
+            let mut node = Principal::new(AuthRole::Node);
+            node.node_name = Some(name.clone());
+            node.model_tiers = cfg.node_model_tiers.get(name).cloned().unwrap_or_default();
+            self.add_credential(&secret(env)?, node)?;
+        }
         if let Some(name) = &cfg.node_token_env {
             self.add_credential(&secret(name)?, Principal::new(AuthRole::Node))?;
         }
         self.accounts = Some(cfg.supervisors.clone());
         for account in &cfg.supervisors {
-            if account
-                .limits
-                .monthly_cost_usd
-                .is_some_and(|v| !v.is_finite() || v < 0.0)
-            {
-                return Err(format!("invalid monthly_cost_usd for {}", account.id));
-            }
+            self.validate_grant(
+                &account.id,
+                account.allow_execution,
+                &account.access,
+                &account.limits,
+            )?;
             self.add_supervisor(
                 &account.id,
                 &secret(&account.token_env)?,
@@ -134,13 +168,7 @@ impl AuthPolicy {
         token: &str,
         allow_execution: bool,
     ) -> Result<(), String> {
-        if !(1..=64).contains(&id.len())
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            || ["admin", "readonly", "node", "system"]
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(id))
+        if !directory::valid_id(id)
             || self
                 .credentials
                 .iter()
@@ -153,6 +181,9 @@ impl AuthPolicy {
         self.add_credential(
             token,
             Principal {
+                generation: None,
+                node_name: None,
+                model_tiers: Vec::new(),
                 role: AuthRole::Supervisor,
                 supervisor: Some(Supervisor {
                     id: id.to_owned(),
@@ -168,19 +199,36 @@ impl AuthPolicy {
 
     pub(crate) fn has_role(&self, role: AuthRole) -> bool {
         self.credentials.iter().any(|(_, p)| p.role == role)
+            || (role == AuthRole::Node && self.registry.read().unwrap().has_issued())
     }
 
     pub(crate) fn authenticate(&self, token: &str) -> Option<Principal> {
         let digest: [u8; 32] = Sha256::digest(token).into();
-        self.credentials
+        let directory = self.directory.read().unwrap();
+        if let Some((_, principal)) = self
+            .credentials
             .iter()
-            .find(|(hash, _)| {
-                hash.iter()
-                    .zip(digest)
-                    .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-                    == 0
-            })
-            .map(|(_, p)| p.clone())
+            .find(|(hash, _)| directory::matches(hash, &digest))
+        {
+            if principal
+                .node_name
+                .as_ref()
+                .is_some_and(|name| self.registry.read().unwrap().disabled(name))
+            {
+                return None;
+            }
+            return directory.apply(principal.clone());
+        }
+        directory
+            .issued(&digest)
+            .or_else(|| self.registry.read().unwrap().identify(&digest))
+    }
+
+    pub(crate) fn is_current(&self, principal: &Principal) -> bool {
+        principal.supervisor.as_ref().is_none_or(|user| {
+            let directory = self.directory.read().unwrap();
+            directory.generation(&user.id) == principal.generation
+        })
     }
 
     pub(crate) fn resolve(&self, headers: &HeaderMap) -> Option<Principal> {
@@ -201,6 +249,7 @@ impl AuthPolicy {
             .get(key)
             .filter(|(expires, _)| *expires > Instant::now())
             .map(|(_, principal)| principal.clone())
+            .filter(|p| self.is_current(p))
     }
 
     pub(crate) fn login(&self, principal: Principal) -> String {

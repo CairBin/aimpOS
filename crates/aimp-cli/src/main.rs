@@ -1,5 +1,5 @@
 use aimp_kernel::{
-    build_object_store, build_router, build_router_with_rbac, probe_object_store,
+    build_object_store, build_router, try_build_router_with_rbac, probe_object_store,
     run_runtime_benchmark, AuthPolicy, DoctorCheck, DoctorStatus, KernelEngine,
     RuntimeBenchRequest,
 };
@@ -240,11 +240,18 @@ async fn main() -> Result<()> {
                 .map_err(anyhow::Error::msg)?;
             let node_token = cfg
                 .kernel
-                .node_token_env
-                .as_deref()
+                .node_tokens
+                .get(&cfg.node.name)
+                .or(cfg.kernel.node_token_env.as_ref())
                 .and_then(|key| std::env::var(key).ok())
                 .map(|value| value.trim().to_owned())
                 .or(resolved_token);
+            if with_local_node && !cfg.kernel.node_tokens.is_empty() {
+                anyhow::ensure!(
+                    cfg.kernel.node_tokens.contains_key(&cfg.node.name),
+                    "embedded node has no matching credential in kernel.node_tokens"
+                );
+            }
             if !auth_policy.is_protected() {
                 let local = bind_addr
                     .parse::<std::net::SocketAddr>()
@@ -266,7 +273,7 @@ async fn main() -> Result<()> {
             let active_sup_model = engine.current_supervisor_model();
             let active_sup_live = engine.current_strong_provider().is_some();
             let auth_protected = auth_policy.is_protected();
-            let app = build_router_with_rbac(engine.clone(), auth_policy);
+            let app = try_build_router_with_rbac(engine.clone(), auth_policy).map_err(anyhow::Error::msg)?;
             let listener = TcpListener::bind(&bind_addr).await?;
             let actual_addr = listener.local_addr()?;
             engine.set_runtime_endpoint_info(actual_addr.to_string(), auth_protected);
@@ -284,7 +291,7 @@ async fn main() -> Result<()> {
                 } else {
                     "open, loopback only"
                 },
-                cfg.kernel.supervisors.len()
+                engine.account_quotas().iter().filter(|a| a.enabled).count()
             );
             println!(
                 "Config File        : {}{}",
@@ -322,6 +329,8 @@ async fn main() -> Result<()> {
                     node_cfg.runtimes = cfg.node.runtimes.clone();
                 }
                 node_cfg.labels = cfg.node.labels.clone();
+                node_cfg.workspace_root = cfg.node.workspace_root.clone();
+                node_cfg.gpu_count = cfg.node.gpu_count;
                 node_cfg.max_processes = cfg.node.max_processes;
                 let node = NodeAgent::new(node_cfg, router);
                 let (_tx, rx) = watch::channel(false);
@@ -429,6 +438,8 @@ async fn main() -> Result<()> {
             node_cfg.auth_token = resolved_token;
             node_cfg.runtimes = runtimes;
             node_cfg.labels = merged_labels;
+            node_cfg.workspace_root = cfg.node.workspace_root.clone();
+            node_cfg.gpu_count = cfg.node.gpu_count;
             node_cfg.max_processes = cfg.node.max_processes;
             let node = NodeAgent::new(node_cfg, router);
             let (_tx, rx) = watch::channel(false);

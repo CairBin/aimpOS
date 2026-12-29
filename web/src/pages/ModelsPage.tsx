@@ -127,7 +127,7 @@ export const ModelsPage: React.FC = () => {
       await refreshConfigAndBalances(true);
       setSaveMsg({
         ok: true,
-        text: `档位 [${selectedTier}] 已热更新并同步到全集群${persistToToml ? '，同时已持久化写入本地配置文件' : '（已写入脱敏热覆盖）'}。`,
+        text: `档位 [${selectedTier}] 已更新，仅向获授权的节点同步对应主档位的配置${persistToToml ? '，同时已持久化写入本地配置文件' : '（已写入脱敏热覆盖）'}。`,
       });
     } catch (err) {
       setSaveMsg({ ok: false, text: `保存失败：${err instanceof Error ? err.message : String(err)}` });
@@ -394,7 +394,7 @@ export const ModelsPage: React.FC = () => {
             <div className="grid grid-cols-[1fr_100px] gap-2">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  API Key（只写不回传，留空保留原密钥）
+                  API Key（只写不回传，仅在供应商和接口地址不变时可留空沿用）
                 </label>
                 <input
                   type="password"
@@ -538,7 +538,7 @@ export const ModelsPage: React.FC = () => {
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-60"
               >
                 <Save className="h-3.5 w-3.5" />
-                {saving ? '热同步中...' : '保存并广播到全集群'}
+                {saving ? '热同步中...' : '保存并按授权同步'}
               </button>
             )}
           </div>

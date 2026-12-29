@@ -35,11 +35,32 @@ fn users(engine: &KernelEngine, limits: &str) -> (KernelEngine, KernelEngine) {
 }
 
 fn worker(engine: &KernelEngine, slots: u32) -> mpsc::UnboundedReceiver<KernelToNode> {
+    register(
+        engine,
+        "worker",
+        slots,
+        Some(
+            [(ModelTier::Weak, vec!["mock".into()])]
+                .into_iter()
+                .collect(),
+        ),
+    )
+}
+
+fn register(
+    engine: &KernelEngine,
+    name: &str,
+    slots: u32,
+    catalog: Option<aimp_proto::ModelCatalog>,
+) -> mpsc::UnboundedReceiver<KernelToNode> {
     let (tx, rx) = mpsc::unbounded_channel();
     engine.register_node(
-        "worker".into(),
-        "worker".into(),
+        name.into(),
+        name.into(),
         NodeCapabilities {
+            supports_workspace_sync: true,
+            supports_worker_limits: true,
+            worker_models: catalog,
             os: "linux".into(),
             arch: "x86_64".into(),
             cpu_cores: 4,
@@ -386,4 +407,128 @@ async fn metered_milestone_roadmap_stops_following_planner_at_monthly_limit() {
     assert_eq!(model.calls_for(ModelTier::Strong), 1);
     assert_eq!(alice.cost_summary().total_calls, 1);
     assert_eq!(bob.cost_summary().total_calls, 0);
+}
+
+#[test]
+fn scoped_dispatch_waits_for_an_authorized_node_and_model_after_disconnect() {
+    let engine = KernelEngine::new(AuditLedger::in_memory(), None, "mock");
+    let mut cfg = config("");
+    cfg.kernel.supervisors[0].access = aimp_proto::WorkerAccess {
+        nodes: Some(vec!["trusted".into(), "legacy".into()]),
+        models: Some(vec!["approved".into()]),
+        tiers: Some(vec![ModelTier::Weak]),
+        ..Default::default()
+    };
+    engine.attach_runtime_config(cfg, None);
+    let alice = engine.scoped(accounts().authenticate("test-a").unwrap().supervisor);
+    let models = || {
+        [(ModelTier::Weak, vec!["approved".to_owned()])]
+            .into_iter()
+            .collect()
+    };
+    let wrong = register(&engine, "other", 4, Some(models()));
+    let legacy = register(&engine, "legacy", 4, None);
+    let mut trusted = register(
+        &engine,
+        "trusted",
+        4,
+        Some(
+            [(ModelTier::Weak, vec!["forbidden".into()])]
+                .into_iter()
+                .collect(),
+        ),
+    );
+    let only = alice.list_nodes();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].name, "trusted");
+    assert!(only[0]
+        .capabilities
+        .worker_models
+        .as_ref()
+        .unwrap()
+        .is_empty());
+    let pid = task(&alice, "restricted");
+    assert!(wrong.is_empty() && legacy.is_empty() && trusted.is_empty());
+    engine.update_node_catalog("trusted", models());
+    let KernelToNode::DispatchTask {
+        scope: Some(scope),
+        process_id,
+        ..
+    } = trusted.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(pid, process_id);
+    assert_eq!(scope.user_id, "alice");
+    assert!(!scope.allow_execution);
+    assert_eq!(engine.mark_node_offline("trusted"), 1);
+    assert!(wrong.is_empty() && legacy.is_empty());
+    let mut back = register(&engine, "trusted", 4, Some(models()));
+    assert_eq!(next(&mut back), pid);
+}
+
+#[tokio::test]
+async fn access_is_checked_before_persistence_and_before_paid_planning() {
+    let model = Arc::new(MockLlmProvider::new("plan", |_| Ok("{}".into())));
+    let engine = KernelEngine::new(AuditLedger::in_memory(), Some(model.clone()), "mock");
+    let mut cfg = config("");
+    cfg.kernel.supervisors[1].access = aimp_proto::WorkerAccess {
+        runtimes: Some(vec![RuntimeKind::HostProcess]),
+        tiers: Some(vec![ModelTier::Weak]),
+        ..Default::default()
+    };
+    engine.attach_runtime_config(cfg, None);
+    let base = server(&engine).await;
+    let c = Client::new();
+    for (endpoint, body) in [
+        (
+            "goals/plan-and-run",
+            json!({"goal":"code", "workspace_dir":"../alice"}),
+        ),
+        (
+            "swarm/compile-submit",
+            json!({"title":"denied", "tasks":[{"id":"one", "description":"test", "runtime_kind":"docker"}]}),
+        ),
+        (
+            "swarm/compile-submit",
+            json!({"title":"denied", "tasks":[{"id":"one", "description":"test", "model_tier":"strong"}]}),
+        ),
+        (
+            "swarm/compile-submit",
+            json!({"title":"denied", "tasks":[{"id":"one", "description":"test", "worktree_repo":"outside"}]}),
+        ),
+    ] {
+        let response = c
+            .post(format!("{base}/api/v1/{endpoint}"))
+            .bearer_auth("test-b")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{body}");
+    }
+    assert!(engine.list_graphs().is_empty());
+    assert_eq!(model.calls_for(ModelTier::Strong), 0);
+}
+
+#[test]
+fn named_nodes_require_distinct_credentials_and_do_not_mix_with_shared_login() {
+    let mut cfg = config("");
+    cfg.kernel.node_token_env = Some("SHARED".into());
+    cfg.kernel
+        .node_tokens
+        .insert("worker".into(), "PERSONAL".into());
+    let err = AuthPolicy::default()
+        .with_accounts(&cfg.kernel)
+        .err()
+        .unwrap();
+    assert!(err.contains("choose either"));
+    cfg.kernel.node_token_env = None;
+    cfg.kernel.node_tokens.clear();
+    cfg.kernel.supervisors[0].access.nodes = Some(vec!["worker".into()]);
+    let err = AuthPolicy::default()
+        .with_accounts(&cfg.kernel)
+        .err()
+        .unwrap();
+    assert!(err.contains("unknown or invalid node"));
 }

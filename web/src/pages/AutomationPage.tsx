@@ -15,6 +15,8 @@ export const AutomationPage: React.FC = () => {
   const [notif, setNotif] = useState<NotificationConfigView | null>(null);
   const [provider, setProvider] = useState('feishu');
   const [enabled, setEnabled] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState('');
   const [notifMsg, setNotifMsg] = useState('');
 
@@ -28,6 +30,7 @@ export const AutomationPage: React.FC = () => {
       setNotif(nf);
       setProvider(nf.provider || 'feishu');
       setEnabled(!!nf.enabled);
+      setOffline(!!nf.notify_on_node_offline);
     } catch {
       // handled
     }
@@ -75,18 +78,27 @@ export const AutomationPage: React.FC = () => {
 
   const saveNotif = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = await apiJson<NotificationConfigView>('/api/v1/notifications/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        enabled,
-        provider,
-        webhook_url: webhookUrl.trim() || undefined,
-      }),
-    });
-    setNotif(updated);
-    setWebhookUrl('');
-    setNotifMsg('通知配置已保存并持久化');
+    if (!notif || saving) return;
+    setSaving(true);
+    try {
+      const updated = await apiJson<NotificationConfigView>('/api/v1/notifications/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled,
+          provider,
+          notify_on_node_offline: offline,
+          webhook_url: webhookUrl.trim() || undefined,
+        }),
+      });
+      setNotif(updated);
+      setWebhookUrl('');
+      setNotifMsg('通知配置已保存');
+    } catch (err) {
+      setNotifMsg(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const testNotif = async () => {
@@ -214,7 +226,13 @@ export const AutomationPage: React.FC = () => {
           </p>
         </div>
 
-        <form onSubmit={saveNotif} className="space-y-3">
+        <form onSubmit={saveNotif} className="space-y-5">
+          <label className="ui-toggle">
+            <input type="checkbox" checked={offline} disabled={!canWrite || !notif || saving}
+              onChange={e => setOffline(e.target.checked)} />
+            推送节点离线告警
+          </label>
+          <p className="ui-muted">需开启自动通知。独立凭据节点断开 10 秒仍未重连时推送，维护或停用期间静默。</p>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-500">推送渠道</label>
@@ -264,7 +282,7 @@ export const AutomationPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-            <span className="text-xs text-slate-500">{notifMsg}</span>
+            <span role="status" className="ui-muted">{notifMsg}</span>
             {canWrite && (
               <div className="flex gap-2">
                 <button
@@ -277,9 +295,10 @@ export const AutomationPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                  disabled={saving || !notif}
+                  className="ui-primary"
                 >
-                  保存配置
+                  {saving ? '保存中…' : '保存配置'}
                 </button>
               </div>
             )}

@@ -1,10 +1,10 @@
 use super::{KernelEngine, KernelError};
 use crate::store::UsageRecord;
 use aimp_model::{SupervisorAccount, SupervisorLimits};
-use aimp_proto::{ProcessRecord, ProcessState};
+use aimp_proto::{AuditEvent, DockerResources, ProcessRecord, ProcessState, TaskUnit};
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -17,12 +17,19 @@ struct MonthlyUsage {
 #[derive(Default)]
 pub(super) struct UsageBook {
     pub records: Vec<UsageRecord>,
+    worker_permits: HashMap<String, VecDeque<i64>>,
     monthly: HashMap<(i32, u32), HashMap<String, MonthlyUsage>>,
 }
 
 impl UsageBook {
-    pub fn restore(records: Vec<UsageRecord>) -> Self {
+    pub fn restore(records: Vec<UsageRecord>, permits: Vec<(String, i64)>) -> Self {
         let mut book = Self::default();
+        for (owner, stamp) in permits {
+            book.worker_permits
+                .entry(owner)
+                .or_default()
+                .push_back(stamp);
+        }
         for record in records {
             book.push(record);
         }
@@ -51,13 +58,39 @@ impl UsageBook {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AccountQuota {
     pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub limits: SupervisorLimits,
+    #[serde(default)]
+    pub access: aimp_proto::WorkerAccess,
+    #[serde(default)]
+    pub docker_reserved: DockerResources,
+    #[serde(default)]
+    pub worker_calls_last_minute: usize,
     pub active: usize,
     pub queued: usize,
     pub month_utc: String,
     pub tokens: u64,
     pub estimated_cost_usd: f64,
     pub output_bytes: u64,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub reserved_slots: usize,
+    #[serde(default)]
+    pub reserved_docker_cpu_millis: u64,
+    #[serde(default)]
+    pub reserved_docker_memory_mb: u64,
+    #[serde(default)]
+    pub storage_namespace: String,
+    #[serde(default)]
+    pub deliverable_bytes: u64,
+    #[serde(default)]
+    pub workspace_snapshot_bytes: u64,
+    #[serde(default)]
+    pub storage_used_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_limit_bytes: Option<u64>,
     pub blocked_by: Option<String>,
     pub enabled: bool,
     pub can_execute: bool,
@@ -74,9 +107,19 @@ pub(super) fn occupies_slot(state: ProcessState) -> bool {
 }
 
 impl AccountQuota {
-    fn observe(&mut self, process: &ProcessRecord) {
-        if occupies_slot(process.state) {
+    fn observe(
+        &mut self,
+        process: &ProcessRecord,
+        task: Option<&TaskUnit>,
+        seen_workspace_blobs: &mut HashSet<Uuid>,
+    ) {
+        if occupies_slot(process.state) && process.node_id.is_some() {
             self.active += 1;
+            if let Some(task) = task {
+                self.docker_reserved = self
+                    .docker_reserved
+                    .plus(DockerResources::requested(&task.runtime));
+            }
         } else if matches!(
             process.state,
             ProcessState::Pending | ProcessState::Orphaned
@@ -87,12 +130,29 @@ impl AccountQuota {
             .output_bytes
             .unwrap_or_else(|| process.output.as_ref().map_or(0, |s| s.len() as u64));
         self.output_bytes = self.output_bytes.saturating_add(bytes);
+        if process.artifact_uri.is_some() {
+            self.deliverable_bytes = self.deliverable_bytes.saturating_add(bytes);
+        }
         for file in &process.artifact_files {
             self.output_bytes = self.output_bytes.saturating_add(file.size_bytes);
+            if file.uri.is_some() {
+                self.deliverable_bytes = self.deliverable_bytes.saturating_add(file.size_bytes);
+            }
         }
+        if let Some(ws) = &process.workspace {
+            for blob in ws.head.iter().chain(ws.checkpoint.iter()) {
+                if seen_workspace_blobs.insert(blob.id) {
+                    self.workspace_snapshot_bytes =
+                        self.workspace_snapshot_bytes.saturating_add(blob.bytes);
+                }
+            }
+        }
+        self.storage_used_bytes = self
+            .deliverable_bytes
+            .saturating_add(self.workspace_snapshot_bytes);
     }
 
-    fn budget_blocker(&self) -> Option<&'static str> {
+    pub(super) fn budget_blocker(&self) -> Option<&'static str> {
         if !self.enabled {
             Some("account_disabled")
         } else if self
@@ -113,6 +173,12 @@ impl AccountQuota {
             .is_some_and(|max| self.output_bytes >= max)
         {
             Some("max_output_bytes")
+        } else if self
+            .limits
+            .max_storage_bytes
+            .is_some_and(|max| self.storage_used_bytes >= max)
+        {
+            Some("max_storage_bytes")
         } else {
             None
         }
@@ -131,14 +197,66 @@ impl AccountQuota {
     }
 }
 
+pub(super) struct AccountEntry {
+    pub config: SupervisorAccount,
+    pub enabled: bool,
+}
+
 impl KernelEngine {
-    pub(crate) fn set_accounts(&self, accounts: &[SupervisorAccount]) {
+    pub(crate) fn account_store(&self) -> Option<&crate::SqliteStateStore> {
+        self.inner.store.as_ref()
+    }
+
+    pub(crate) fn owns_history(&self, id: &str) -> bool {
+        let owned =
+            |owner: &Option<String>| owner.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(id));
+        let has_graph = self
+            .inner
+            .graphs
+            .read()
+            .unwrap()
+            .values()
+            .any(|g| owned(&g.owner_id));
+        let has_project = self
+            .inner
+            .milestones
+            .read()
+            .unwrap()
+            .values()
+            .any(|m| owned(&m.owner_id));
+        has_graph
+            || has_project
+            || self
+                .inner
+                .usage
+                .read()
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| owned(&r.owner_id))
+    }
+
+    pub(crate) fn publish_accounts(
+        &self,
+        accounts: Vec<(SupervisorAccount, bool)>,
+        data: Option<&str>,
+    ) -> Result<(), crate::StoreError> {
+        let _guard = self.inner.schedule_lock.lock().unwrap();
+        if let (Some(store), Some(data)) = (&self.inner.store, data) {
+            store.save_account_directory(data)?;
+        }
         *self.inner.accounts.write().unwrap() = Some(
             accounts
-                .iter()
-                .map(|account| (account.id.clone(), account.clone()))
+                .into_iter()
+                .map(|(config, enabled)| (config.id.clone(), AccountEntry { config, enabled }))
                 .collect(),
         );
+        Ok(())
+    }
+
+    pub(crate) fn set_accounts(&self, accounts: &[SupervisorAccount]) {
+        self.publish_accounts(accounts.iter().cloned().map(|a| (a, true)).collect(), None)
+            .expect("installing accounts without writing SQLite");
     }
 
     pub(super) fn owner_for_usage(&self, graph_id: Option<Uuid>) -> Option<String> {
@@ -168,13 +286,24 @@ impl KernelEngine {
         let mut rows = BTreeMap::new();
         let month_utc = now.format("%Y-%m").to_string();
         let make_row = |id: &str| {
-            let cfg = accounts.as_ref().and_then(|map| map.get(id));
+            let entry = accounts.as_ref().and_then(|map| map.get(id));
+            let cfg = entry.map(|e| &e.config);
+            let enabled = accounts.is_none() || entry.is_some_and(|e| e.enabled);
+            let limits = cfg.map(|a| a.limits.clone()).unwrap_or_default();
             AccountQuota {
                 user_id: id.to_owned(),
+                group_id: cfg.and_then(|a| a.group_id.clone()),
                 month_utc: month_utc.clone(),
-                limits: cfg.map(|a| a.limits.clone()).unwrap_or_default(),
-                enabled: accounts.is_none() || cfg.is_some(),
-                can_execute: accounts.is_none() || cfg.is_some_and(|a| a.allow_execution),
+                access: cfg.map(|a| a.access.clone()).unwrap_or_default(),
+                priority: limits.priority,
+                reserved_slots: limits.reserved_slots.unwrap_or(0),
+                reserved_docker_cpu_millis: limits.reserved_docker_cpu_millis.unwrap_or(0),
+                reserved_docker_memory_mb: limits.reserved_docker_memory_mb.unwrap_or(0),
+                storage_namespace: format!("users/{id}/"),
+                storage_limit_bytes: limits.max_storage_bytes,
+                limits,
+                enabled,
+                can_execute: enabled && cfg.is_none_or(|a| a.allow_execution),
                 ..Default::default()
             }
         };
@@ -189,16 +318,19 @@ impl KernelEngine {
         }
         {
             let processes = self.inner.processes.read().unwrap();
+            let units = self.inner.task_units.read().unwrap();
             let graphs = self.inner.graphs.read().unwrap();
+            let mut seen_blobs: HashMap<String, HashSet<Uuid>> = HashMap::new();
             for p in processes.values() {
                 let Some(id) = graphs.get(&p.graph_id).and_then(|g| g.owner_id.as_ref()) else {
                     continue;
                 };
+                let blobs = seen_blobs.entry(id.clone()).or_default();
                 if let Some(row) = rows.get_mut(id) {
-                    row.observe(p);
+                    row.observe(p, units.get(&p.process_id), blobs);
                 } else {
                     let mut row = make_row(id);
-                    row.observe(p);
+                    row.observe(p, units.get(&p.process_id), blobs);
                     rows.insert(id.clone(), row);
                 }
             }
@@ -212,6 +344,11 @@ impl KernelEngine {
             }
         }
         for row in rows.values_mut() {
+            if let Some(window) = book.worker_permits.get(&row.user_id) {
+                let cutoff = now.timestamp_millis() - 60_000;
+                row.worker_calls_last_minute =
+                    window.len() - window.partition_point(|&ms| ms <= cutoff);
+            }
             row.refresh();
         }
         rows
@@ -234,5 +371,111 @@ impl KernelEngine {
             }
         }
         Ok(())
+    }
+
+    /// Write-time NAS/OSS storage cap guard for deliverables and workspace snapshots.
+    pub(super) fn check_storage_write_quota(
+        &self,
+        owner_id: Option<&str>,
+        incoming_bytes: u64,
+        resource: &str,
+    ) -> Result<(), (u64, u64)> {
+        let Some(uid) = owner_id else {
+            return Ok(());
+        };
+        let snapshot = self.quota_snapshot(Utc::now());
+        let Some(row) = snapshot.get(uid) else {
+            return Ok(());
+        };
+        let Some(limit) = row.limits.max_storage_bytes else {
+            return Ok(());
+        };
+        if row.storage_used_bytes.saturating_add(incoming_bytes) > limit {
+            let _ = self.inner.audit.append(
+                None,
+                None,
+                uid,
+                AuditEvent::StorageQuotaExceeded {
+                    user_id: uid.to_owned(),
+                    used_bytes: row.storage_used_bytes,
+                    incoming_bytes,
+                    limit_bytes: limit,
+                    resource: resource.to_owned(),
+                },
+            );
+            return Err((row.storage_used_bytes, limit));
+        }
+        Ok(())
+    }
+}
+
+impl KernelEngine {
+    fn process_owner_id(&self, pid: Uuid) -> Option<String> {
+        let gid = self.inner.processes.read().unwrap().get(&pid)?.graph_id;
+        self.inner
+            .graphs
+            .read()
+            .unwrap()
+            .get(&gid)?
+            .owner_id
+            .clone()
+    }
+
+    pub(super) fn process_worker_limits(&self, pid: Uuid) -> Option<aimp_proto::WorkerLimits> {
+        let id = self.process_owner_id(pid)?;
+        self.inner
+            .accounts
+            .read()
+            .unwrap()
+            .as_ref()?
+            .get(&id)
+            .map(|a| a.config.limits.worker.clone())
+    }
+
+    /// Only a currently assigned session can spend an owner's rolling budget.
+    /// Commit the permit before replying. Completion or failure cannot refund a call.
+    pub(crate) fn worker_permit(&self, node: &str, pid: Uuid) -> aimp_proto::ModelPermit {
+        use aimp_proto::ModelPermit::*;
+        let _schedule = self.inner.schedule_lock.lock().unwrap();
+        if !self.accepts_node_event(node, Some(pid), None) {
+            return Denied;
+        }
+        let Some(owner) = self.process_owner_id(pid) else {
+            return Denied;
+        };
+        let Some(limit) = self
+            .inner
+            .accounts
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|accounts| accounts.get(&owner))
+            .filter(|account| account.enabled)
+            .and_then(|account| account.config.limits.worker.max_rpm)
+        else {
+            return Denied;
+        };
+        if limit == 0 {
+            return Denied;
+        }
+        let mut book = self.inner.usage.write().unwrap();
+        let window = book.worker_permits.entry(owner.clone()).or_default();
+        let now = Utc::now().timestamp_millis();
+        while window.front().is_some_and(|&ts| ts <= now - 60_000) {
+            window.pop_front();
+        }
+        if window.len() >= limit as usize {
+            let ts = window[window.len() - limit as usize];
+            return RetryAfterMs((ts - now + 60_000).clamp(1, 60_000) as u64);
+        }
+        if let Some(store) = &self.inner.store {
+            if let Err(err) = store.record_worker_permit(&owner, now) {
+                tracing::warn!("failed to persist worker permit: {err}");
+                return Denied;
+            }
+        }
+        // Keep the queue ordered even after a backwards wall clock adjustment.
+        window.insert(window.partition_point(|&ts| ts <= now), now);
+        Granted
     }
 }

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Archive, FileArchive, Layers, Plus, Rocket, Search } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { apiFetch, apiJson, downloadWithAuth, fmtDateTime, isSmokeTestGraph } from '../api/client';
+import { apiJson, downloadWithAuth, fmtDateTime, isSmokeTestGraph } from '../api/client';
 import { StatusPill } from '../components/StatusPill';
 import { useAimp } from '../context/AimpContext';
 import type { GraphSummary } from '../types';
@@ -50,6 +50,8 @@ export const TasksPage: React.FC = () => {
   const [swarmJson, setSwarmJson] = useState(DEFAULT_SWARM_JSON);
   const [submitting, setSubmitting] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [busyId, setBusyId] = useState('');
 
   const [query, setQuery] = useState('');
   const [stateFilter, setStateFilter] = useState<'all' | 'active' | 'done' | 'paused'>('all');
@@ -130,9 +132,23 @@ export const TasksPage: React.FC = () => {
     }
   };
 
-  const archiveGraph = async (gid: string) => {
-    await apiFetch(`/api/v1/graphs/${gid}/archive`, { method: 'POST' });
-    await refreshAll();
+  const graphAction = async (gid: string, action: 'archive' | 'download') => {
+    if (busyId) return;
+    if (action === 'archive' && !window.confirm('归档后该任务会从当前列表移除。确定归档吗？')) return;
+    setBusyId(gid);
+    setActionError('');
+    try {
+      if (action === 'archive') {
+        await apiJson(`/api/v1/graphs/${gid}/archive`, { method: 'POST' });
+        await refreshAll();
+      } else {
+        await downloadWithAuth(`/api/v1/graphs/${gid}/bundle.zip`, `aimp_${gid.slice(0, 8)}_deliverables.zip`);
+      }
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : '操作失败，请重试');
+    } finally {
+      setBusyId('');
+    }
   };
 
   return (
@@ -140,17 +156,17 @@ export const TasksPage: React.FC = () => {
       {/* Header & Search */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-1 flex-wrap items-center gap-2">
-          <div className="relative min-w-[240px] flex-1 max-w-md">
-            <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
+          <div className="relative min-w-[min(100%,240px)] flex-1 max-w-md">
+            <Search className="pointer-events-none absolute top-4 left-3 h-4 w-4 text-slate-400" />
             <input
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索标题、ID 或账号..."
-              className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
+              aria-label="搜索任务" placeholder="搜索标题、ID 或账号..."
+              className="ui-input pl-10"
             />
           </div>
-          <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 text-xs dark:border-slate-700 dark:bg-slate-900">
+          <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 text-sm dark:border-slate-700 dark:bg-slate-900">
             {(
               [
                 ['all', '全部'],
@@ -162,8 +178,8 @@ export const TasksPage: React.FC = () => {
               <button
                 key={k}
                 type="button"
-                onClick={() => setStateFilter(k)}
-                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                aria-pressed={stateFilter === k} onClick={() => setStateFilter(k)}
+                className={`min-h-11 rounded-lg px-2.5 py-2 font-semibold transition ${
                   stateFilter === k
                     ? 'bg-blue-50 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
                     : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
@@ -173,7 +189,7 @@ export const TasksPage: React.FC = () => {
               </button>
             ))}
           </div>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+          <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
             <input
               type="checkbox"
               checked={hideDemoGraphs}
@@ -187,7 +203,7 @@ export const TasksPage: React.FC = () => {
           <button
             type="button"
             onClick={() => setComposerOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700"
+            className="ui-primary min-h-12 max-sm:w-full"
           >
             <Plus className="h-4 w-4" />
             {composerOpen ? '收起任务下发器' : '新建目标 / 派发任务'}
@@ -199,19 +215,19 @@ export const TasksPage: React.FC = () => {
       {composerOpen && canWrite && (
         <section className="rounded-2xl border border-blue-200 bg-white p-5 shadow-xs dark:border-blue-500/30 dark:bg-slate-900">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <div className="grid w-full gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1 text-sm sm:w-auto sm:grid-cols-3 dark:border-slate-700 dark:bg-slate-950">
               <button
                 type="button"
                 onClick={() => setComposerMode('goal')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold ${composerMode === 'goal' ? 'bg-white shadow-xs dark:bg-slate-800' : 'text-slate-500'}`}
+                className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-3 py-2 font-semibold ${composerMode === 'goal' ? 'bg-white shadow-xs dark:bg-slate-800' : 'text-slate-500'}`}
               >
                 <Rocket className="h-3.5 w-3.5" />
-                00 总控一句话目标
+                一句话目标
               </button>
               <button
                 type="button"
                 onClick={() => setComposerMode('milestone')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold ${composerMode === 'milestone' ? 'bg-white shadow-xs dark:bg-slate-800' : 'text-slate-500'}`}
+                className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-3 py-2 font-semibold ${composerMode === 'milestone' ? 'bg-white shadow-xs dark:bg-slate-800' : 'text-slate-500'}`}
               >
                 <Layers className="h-3.5 w-3.5" />
                 多里程碑大型项目
@@ -219,7 +235,7 @@ export const TasksPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setComposerMode('swarm')}
-                className={`rounded-lg px-3 py-1.5 font-semibold ${composerMode === 'swarm' ? 'bg-white shadow-xs dark:bg-slate-800' : 'text-slate-500'}`}
+                className={`min-h-11 rounded-lg px-3 py-2 font-semibold ${composerMode === 'swarm' ? 'bg-white shadow-xs dark:bg-slate-800' : 'text-slate-500'}`}
               >
                 Swarm JSON 编排
               </button>
@@ -232,7 +248,7 @@ export const TasksPage: React.FC = () => {
                     setTitle('Rust 音频混音库原型');
                     setGoal('用 Rust 编写一个结构清晰的音频混音 crate，包含 Cargo.toml、src/lib.rs、基础单元测试与架构说明文档');
                   }}
-                  className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold hover:border-blue-400 dark:border-slate-700"
+                  className="ui-btn px-3"
                 >
                   示例：Rust 工程
                 </button>
@@ -242,7 +258,7 @@ export const TasksPage: React.FC = () => {
                     setTitle('竞品架构深度调研');
                     setGoal('针对分布式多智能体编排框架做深度技术调研，输出架构对比矩阵、风险清单与落地路线图');
                   }}
-                  className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold hover:border-blue-400 dark:border-slate-700"
+                  className="ui-btn px-3"
                 >
                   示例：技术调研
                 </button>
@@ -330,12 +346,12 @@ export const TasksPage: React.FC = () => {
               </>
             )}
 
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <span className="text-xs text-slate-500">{statusMsg}</span>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <span role="status" className="ui-muted break-all">{statusMsg}</span>
               <button
                 type="submit"
                 disabled={submitting}
-                className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                className="ui-primary max-sm:w-full"
               >
                 {submitting ? '正在规划与派发...' : '启动执行'}
               </button>
@@ -344,10 +360,13 @@ export const TasksPage: React.FC = () => {
         </section>
       )}
 
-      {/* Clean Task Graphs Table */}
+      {actionError && <div role="alert" className="ui-warning flex items-center justify-between gap-3">
+        <span className="min-w-0 break-words">{actionError}</span>
+        <button type="button" className="ui-btn" onClick={() => setActionError('')}>关闭</button>
+      </div>}
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
+          <table className="task-table w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-500 dark:border-slate-800 dark:bg-slate-950">
                 <th className="px-4 py-3">任务名称 / ID</th>
@@ -373,23 +392,23 @@ export const TasksPage: React.FC = () => {
                           setSelectedGraphId(g.graph_id);
                           navigate('/overview');
                         }}
-                        className="text-left font-semibold text-slate-900 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400"
+                        className="text-left font-semibold break-all text-slate-900 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400"
                       >
                         {g.title}
                       </button>
-                      <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                      <div className="mt-1 font-mono text-xs break-all text-slate-500 dark:text-slate-400">
                         #{g.graph_id.slice(0, 8)} · {g.autonomy} · {g.owner_id || '系统 / 管理员'}
                       </div>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
                         <StatusPill state={st} />
-                        <span className="font-mono text-[11px] text-slate-500">
+                        <span className="font-mono text-xs text-slate-500">
                           {g.completed_units}/{g.total_units} 小组
                         </span>
                       </div>
                     </td>
-                    <td className="px-4 py-3 font-mono text-[11px]">
+                    <td className="px-4 py-3 font-mono text-xs">
                       {filesN > 0 ? (
                         <span className="rounded bg-blue-50 px-2 py-0.5 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
                           {filesN} 个真实文件
@@ -398,30 +417,27 @@ export const TasksPage: React.FC = () => {
                         <span className="text-slate-400">文本报告</span>
                       )}
                     </td>
-                    <td className="px-4 py-3 font-mono text-[11px] text-slate-500">
+                    <td className="px-4 py-3 font-mono text-xs text-slate-500">
                       {fmtDateTime(g.created_at)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex flex-wrap items-center gap-3 whitespace-nowrap" aria-busy={busyId === g.graph_id}>
                         <button
                           type="button"
                           onClick={() => {
                             setSelectedGraphId(g.graph_id);
                             navigate('/overview');
                           }}
-                          className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold hover:border-blue-400 dark:border-slate-700"
+                          className="ui-btn px-3"
                         >
                           查看进度
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            downloadWithAuth(
-                              `/api/v1/graphs/${g.graph_id}/bundle.zip`,
-                              `aimp_${g.graph_id.slice(0, 8)}_deliverables.zip`
-                            )
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300"
+                          disabled={!!busyId}
+                          aria-label="下载任务图压缩包"
+                          onClick={() => void graphAction(g.graph_id, 'download')}
+                          className="ui-btn px-3 text-blue-700 dark:text-blue-300"
                         >
                           <FileArchive className="h-3 w-3" />
                           .zip
@@ -429,9 +445,11 @@ export const TasksPage: React.FC = () => {
                         {canWrite && (
                           <button
                             type="button"
-                            onClick={() => archiveGraph(g.graph_id)}
+                            disabled={!!busyId}
+                            aria-label="归档任务图"
+                            onClick={() => void graphAction(g.graph_id, 'archive')}
                             title="归档任务图"
-                            className="rounded-lg border border-slate-200 p-1 text-slate-400 hover:text-slate-700 dark:border-slate-700"
+                            className="ui-icon border border-slate-200 dark:border-slate-700"
                           >
                             <Archive className="h-3.5 w-3.5" />
                           </button>

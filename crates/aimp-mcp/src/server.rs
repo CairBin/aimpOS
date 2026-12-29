@@ -78,7 +78,7 @@ impl<B: KernelBackend> McpServer<B> {
             "tools": [
                 {
                     "name": "aimp_whoami",
-                    "description": "Show this supervisor's authenticated user ID, role, execution permissions, quota limits, current usage and dispatch blocker. Never returns credentials.",
+                    "description": "Show this supervisor's authenticated user ID, role, worker access rules, execution permissions, quota limits, current usage and dispatch blocker. Never returns credentials.",
                     "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                 },
                 {
@@ -144,6 +144,9 @@ impl<B: KernelBackend> McpServer<B> {
                                         "allow_escalation": { "type": "boolean" },
                                         "runtime_kind": { "type": "string", "enum": ["docker", "wsl", "host_process", "mock"] },
                                         "image": { "type": "string" },
+                                        "cpus": { "type": "number", "minimum": 0.01, "description": "Docker CPU cores, for example 0.5 for 500 millicores." },
+                                        "memory_mb": { "type": "integer", "minimum": 1, "description": "Docker memory in MiB." },
+                                        "gpus": { "type": "string", "description": "Docker GPU count as a decimal string. Omit for CPU-only." },
                                         "workdir": { "type": "string" },
                                         "command": { "type": "string" },
                                         "prompt": { "type": "string" },
@@ -216,12 +219,13 @@ impl<B: KernelBackend> McpServer<B> {
                 },
                 {
                     "name": "aimp_decide_approval",
-                    "description": "Approve, reject, intervene, or terminate a pending Human-in-the-Loop approval request, resuming the suspended cluster worker.",
+                    "description": "Decide a pending approval. If detached, approve requeues the task and may repeat prior steps, reject fails it, and terminate kills it. A retry requires fresh approval for sensitive actions.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["request_id", "verdict"],
                         "properties": {
                             "request_id": { "type": "string" },
+                            "expected_detached": { "type": "boolean", "description": "Set to the detached flag from the reviewed request. Required true for an interrupted session." },
                             "verdict": { "type": "object", "description": "SupervisionVerdict JSON object (e.g. {\"decision\":\"approve\",\"reason\":\"ok\"})" }
                         }
                     }
@@ -466,7 +470,7 @@ impl<B: KernelBackend> McpServer<B> {
                     .map_err(|e| format!("invalid SupervisionVerdict: {e}"))?;
                 let resolved = self
                     .backend
-                    .decide_approval(req_id, verdict)
+                    .decide_approval(req_id, verdict, args.get("expected_detached").and_then(Value::as_bool).unwrap_or(false))
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(resolved).unwrap())

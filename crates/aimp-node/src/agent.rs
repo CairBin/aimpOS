@@ -1,3 +1,6 @@
+mod permits;
+mod snapshot;
+mod workspace;
 use crate::telemetry::HostTelemetrySampler;
 use aimp_model::{
     detect_quota_exhaustion, format_upstream_context, AgenticCodingWorker, ApprovalHandler,
@@ -40,12 +43,14 @@ pub enum NodeError {
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
+    pub workspace_root: PathBuf,
     pub node_id: String,
     pub name: String,
     pub kernel_ws_url: String,
     pub auth_token: Option<String>,
     pub runtimes: Vec<RuntimeKind>,
     pub max_processes: u32,
+    pub gpu_count: u32,
     pub labels: BTreeMap<String, String>,
     pub heartbeat_interval: Duration,
     /// Optional artificial execution delay (used in failover tests/demos).
@@ -56,12 +61,14 @@ impl NodeConfig {
     pub fn default_local(name: impl Into<String>, kernel_ws_url: impl Into<String>) -> Self {
         let name = name.into();
         Self {
+            workspace_root: "aimp-workspaces".into(),
             node_id: format!("{name}-{}", &Uuid::new_v4().simple().to_string()[..8]),
             name,
             kernel_ws_url: kernel_ws_url.into(),
             auth_token: None,
             runtimes: vec![RuntimeKind::HostProcess, RuntimeKind::Mock],
             max_processes: 8,
+            gpu_count: 0,
             labels: BTreeMap::new(),
             heartbeat_interval: Duration::from_secs(5),
             simulated_step_delay: Duration::ZERO,
@@ -70,10 +77,12 @@ impl NodeConfig {
 }
 
 /// Bridges local worker approval requests to the remote Kernel Supervisor over WebSocket Relay.
+type ApprovalReplies = HashMap<Uuid, mpsc::UnboundedSender<Option<SupervisionVerdict>>>;
+
 #[derive(Clone)]
 struct RemoteApprovalBridge {
     tx: mpsc::UnboundedSender<NodeToKernel>,
-    pending: Arc<Mutex<HashMap<Uuid, oneshot::Sender<SupervisionVerdict>>>>,
+    pending: Arc<Mutex<ApprovalReplies>>,
 }
 
 impl RemoteApprovalBridge {
@@ -86,7 +95,7 @@ impl RemoteApprovalBridge {
 
     fn resolve(&self, request_id: Uuid, verdict: SupervisionVerdict) {
         if let Some(waiter) = self.pending.lock().unwrap().remove(&request_id) {
-            let _ = waiter.send(verdict);
+            let _ = waiter.send(Some(verdict));
         }
     }
 }
@@ -95,7 +104,7 @@ impl RemoteApprovalBridge {
 impl ApprovalHandler for RemoteApprovalBridge {
     async fn evaluate(&self, request: SupervisionRequest) -> SupervisionVerdict {
         let req_id = request.request_id;
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
         {
             let mut pending = self.pending.lock().unwrap();
             pending.retain(|_, reply| !reply.is_closed());
@@ -111,8 +120,14 @@ impl ApprovalHandler for RemoteApprovalBridge {
                 reason: "node relay channel disconnected".into(),
             };
         }
-        match tokio::time::timeout(Duration::from_secs(300), reply_rx).await {
-            Ok(Ok(verdict)) => verdict,
+        let reply = match tokio::time::timeout(Duration::from_secs(300), reply_rx.recv()).await {
+            // Once the Kernel confirms durable queuing, allow the operator more than five minutes.
+            Ok(Some(None)) => reply_rx.recv().await.flatten(),
+            Ok(Some(Some(verdict))) => Some(verdict),
+            _ => None,
+        };
+        match reply {
+            Some(verdict) => verdict,
             _ => {
                 self.pending.lock().unwrap().remove(&req_id);
                 SupervisionVerdict::EscalateHuman {
@@ -142,7 +157,11 @@ impl CommandExecutor for RuntimeCommandExecutor {
                 &self.handle,
                 &ExecSpec {
                     command: command.to_string(),
-                    workdir: Some(workdir.display().to_string()),
+                    workdir: self
+                        .handle
+                        .workdir
+                        .clone()
+                        .or_else(|| Some(workdir.display().to_string())),
                     env: BTreeMap::new(),
                 },
             )
@@ -178,13 +197,16 @@ impl NodeAgent {
     pub fn capabilities(&self) -> NodeCapabilities {
         let telem = HostTelemetrySampler::new().sample();
         NodeCapabilities {
+            supports_workspace_sync: true,
+            supports_worker_limits: true,
+            worker_models: Some(self.router.catalog()),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4),
-            memory_mb: telem.total_memory_mb.max(512),
-            gpu_count: 0,
+            memory_mb: telem.total_memory_mb,
+            gpu_count: self.config.gpu_count,
             runtimes: self.config.runtimes.clone(),
             labels: self.config.labels.clone(),
         }
@@ -226,6 +248,7 @@ impl NodeAgent {
             name: self.config.name.clone(),
             capabilities: self.capabilities(),
             metrics: NodeMetrics {
+                gpu_usage_pct: None,
                 cpu_usage_pct: init_telem.cpu_usage_pct,
                 free_memory_mb: init_telem.free_memory_mb,
                 active_processes: 0,
@@ -241,16 +264,24 @@ impl NodeAgent {
         let hb_max = self.config.max_processes;
         let hb_active = active_short_ids.clone();
         let hb_telem = telemetry.clone();
+        let gpu_count = self.config.gpu_count;
         let hb_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(hb_interval);
+            let mut gpu = None;
+            let mut next_gpu = tokio::time::Instant::now();
             loop {
                 ticker.tick().await;
+                if gpu_count > 0 && tokio::time::Instant::now() >= next_gpu {
+                    gpu = crate::telemetry::gpu_load().await;
+                    next_gpu = tokio::time::Instant::now() + Duration::from_secs(10);
+                }
                 let active_now = hb_active.lock().unwrap().len() as u32;
                 let snap = hb_telem.sample();
                 if hb_tx
                     .send(NodeToKernel::Heartbeat {
                         node_id: hb_node_id.clone(),
                         metrics: NodeMetrics {
+                            gpu_usage_pct: gpu,
                             cpu_usage_pct: snap.cpu_usage_pct,
                             free_memory_mb: snap.free_memory_mb,
                             active_processes: active_now,
@@ -265,6 +296,7 @@ impl NodeAgent {
         });
 
         let bridge = RemoteApprovalBridge::new(out_tx.clone());
+        let permits = permits::Relay::new(out_tx.clone());
         let clone_root = std::env::temp_dir().join("aimp-clones");
 
         // Startup + periodic background orphan reaper (reclaims crashed clone dirs & stale containers).
@@ -292,8 +324,14 @@ impl NodeAgent {
             }
         });
 
+        let mut heartbeat_timeout = None;
+        let mut ping_deadline = tokio::time::Instant::now();
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(ping_deadline), if heartbeat_timeout.is_some() => {
+                    warn!("kernel stopped acknowledging heartbeats; cancelling session");
+                    break;
+                }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         info!(node = %self.config.node_id, "node shutting down cleanly");
@@ -308,16 +346,30 @@ impl NodeAgent {
                         continue;
                     };
                     match serde_json::from_str::<KernelToNode>(&text) {
-                        Ok(KernelToNode::Registered { session_id }) => {
+                        Ok(KernelToNode::Registered { session_id, heartbeat_timeout_secs }) => {
+                            heartbeat_timeout = heartbeat_timeout_secs.map(|t| Duration::from_secs(t.clamp(10, 3600)));
+                            if let Some(timeout) = heartbeat_timeout {
+                                ping_deadline = tokio::time::Instant::now() + timeout;
+                            }
                             info!(node = %self.config.node_id, %session_id, "registered with kernel");
+                        }
+                        Ok(KernelToNode::ModelPermitReply { request_id, permit }) => {
+                            permits.resolve(request_id, permit);
+                        }
+                        Ok(KernelToNode::ApprovalPending { request_id }) => {
+                            if let Some(waiter) = bridge.pending.lock().unwrap().get(&request_id) {
+                                let _ = waiter.send(None);
+                            }
                         }
                         Ok(KernelToNode::SupervisionReply { request_id, verdict }) => {
                             bridge.resolve(request_id, verdict);
                         }
                         Ok(KernelToNode::DispatchTask {
+                            workspace_image,
+                            scope,
                             process_id,
                             graph_id,
-                            task,
+                            mut task,
                             resume_checkpoint,
                             upstream_outputs,
                         }) => {
@@ -327,7 +379,31 @@ impl NodeAgent {
                                 let _ = previous.send(());
                             }
                             let rt = self.runtimes.get(&task.runtime.kind()).cloned();
-                            let router = self.router.clone();
+                            let sync = scope.as_ref().and_then(|s| s.synced_project(&task)).is_some();
+                            let prepared = if sync != workspace_image.is_some() {
+                                Err("workspace snapshot does not match the account policy".to_string())
+                            } else {
+                                workspace::prepare(&self.config, &self.router, scope.as_deref(), process_id, &mut task)
+                            };
+                            let (router, workspace) = match prepared {
+                                Ok(prepared) => prepared,
+                                Err(reason) => {
+                                    cancellations.remove(&process_id);
+                                    let _ = out_tx.send(NodeToKernel::ProcessUpdate {
+                                        workspace_image: None,
+                                        process_id, state: ProcessState::Failed,
+                                        container_id: None, checkpoint: None, output: None,
+                                        error: Some(format!("worker policy: {reason}")),
+                                        patch: None, resume_after: None, artifact_files: Vec::new(),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let router = if scope.as_ref().is_some_and(|s| s.worker_limits.max_rpm.is_some()) {
+                                router.with_permit_gate(permits.for_process(process_id))
+                            } else {
+                                router
+                            };
                             let tx = out_tx.clone();
                             let sup = Arc::new(bridge.clone());
                             let delay = self.config.simulated_step_delay;
@@ -341,6 +417,8 @@ impl NodeAgent {
                                     process_id,
                                     graph_id,
                                     *task,
+                                    workspace,
+                                    workspace_image,
                                     resume_checkpoint,
                                     upstream_outputs,
                                     rt,
@@ -348,6 +426,7 @@ impl NodeAgent {
                                     tx,
                                     sup,
                                     delay,
+                                    scope.map(|s| s.worker_limits).unwrap_or_default(),
                                     cancelled,
                                 ).await;
                                 active_tracker.lock().unwrap().remove(&short_id);
@@ -387,6 +466,9 @@ impl NodeAgent {
                                     provider: prov,
                                     max_rpm: max_rpm.max(1),
                                 });
+                                let _ = out_tx.send(NodeToKernel::ModelCatalogUpdated {
+                                    models: self.router.catalog(),
+                                });
                                 info!(
                                     node = %self.config.node_id,
                                     ?tier,
@@ -404,7 +486,11 @@ impl NodeAgent {
                                 );
                             }
                         }
-                        Ok(KernelToNode::Ping) => {}
+                        Ok(KernelToNode::Ping) => {
+                            if let Some(timeout) = heartbeat_timeout {
+                                ping_deadline = tokio::time::Instant::now() + timeout;
+                            }
+                        }
                         Err(e) => warn!("invalid kernel message: {e}"),
                     }
                 }
@@ -471,42 +557,6 @@ const MAX_TOTAL_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
 type WorkspaceFileStamp = (u64, Option<std::time::SystemTime>);
 
-fn should_skip_artifact_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "target"
-            | "node_modules"
-            | ".aimp-worktrees"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-            | ".idea"
-            | ".vscode"
-    )
-}
-
-fn should_skip_artifact_file(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name == ".env"
-        || name.starts_with(".env.")
-        || matches!(
-            name.as_str(),
-            "aimp-state.db"
-                | "aimp-state.db-wal"
-                | "aimp-state.db-shm"
-                | "aimp-audit.jsonl"
-                | "aimp.toml"
-                | "aimp.overrides.json"
-                | "aimp-worker.toml"
-                | "aimp-schedules.json"
-                | ".npmrc"
-                | ".pypirc"
-                | ".ds_store"
-                | "thumbs.db"
-        )
-}
-
 fn walk_workspace_stamps(
     root: &Path,
     dir: &Path,
@@ -524,10 +574,10 @@ fn walk_workspace_stamps(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if kind.is_dir() {
-            if !should_skip_artifact_dir(&name) {
+            if !aimp_proto::excluded_workspace_component(&name) {
                 walk_workspace_stamps(root, &path, depth + 1, out);
             }
-        } else if kind.is_file() && !should_skip_artifact_file(&name) {
+        } else if kind.is_file() && !aimp_proto::excluded_workspace_component(&name) {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(rel) = path.strip_prefix(root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -625,6 +675,8 @@ async fn execute_dispatched_task(
     process_id: ProcessId,
     graph_id: Uuid,
     mut task: TaskUnit,
+    mut workspace: Option<PathBuf>,
+    workspace_image: Option<aimp_proto::WorkspaceImage>,
     resume_checkpoint: Option<Checkpoint>,
     upstream_outputs: BTreeMap<String, String>,
     runtime: Option<Arc<dyn ContainerRuntime>>,
@@ -632,10 +684,38 @@ async fn execute_dispatched_task(
     tx: mpsc::UnboundedSender<NodeToKernel>,
     supervisor: Arc<dyn ApprovalHandler>,
     simulated_step_delay: Duration,
-    cancelled: oneshot::Receiver<()>,
+    limits: aimp_proto::WorkerLimits,
+    mut cancelled: oneshot::Receiver<()>,
 ) {
+    let checkout = if let Some(image) = workspace_image {
+        let restored = match workspace.take() {
+            Some(root) => snapshot::Checkout::restore(root, image).await,
+            None => Err("missing workspace root".into()),
+        };
+        let checkout = match restored {
+            Ok(checkout) => checkout,
+            Err(reason) => {
+                let _ = tx.send(NodeToKernel::ProcessUpdate {
+                    workspace_image: None, process_id, state: ProcessState::Failed,
+                    container_id: None, checkpoint: None, output: None,
+                    error: Some(format!("workspace restore failed: {reason}")),
+                    patch: None, resume_after: None, artifact_files: Vec::new(),
+                });
+                return;
+            }
+        };
+        if !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            return;
+        }
+        apply_worktree_to_runtime(&mut task.runtime, checkout.path());
+        workspace = Some(checkout.path().to_owned());
+        Some(checkout)
+    } else {
+        None
+    };
     let Some(rt) = runtime else {
         let _ = tx.send(NodeToKernel::ProcessUpdate {
+            workspace_image: None,
             process_id,
             state: ProcessState::Failed,
             container_id: None,
@@ -684,6 +764,7 @@ async fn execute_dispatched_task(
                 }
                 Err(err) => {
                     let _ = tx.send(NodeToKernel::ProcessUpdate {
+                        workspace_image: None,
                         process_id,
                         state: ProcessState::Failed,
                         container_id: None,
@@ -701,6 +782,7 @@ async fn execute_dispatched_task(
             let wt_parent = PathBuf::from(&wt_spec.repo_path).join(".aimp-worktrees");
             if let Err(err) = tokio::fs::create_dir_all(&wt_parent).await {
                 let _ = tx.send(NodeToKernel::ProcessUpdate {
+                    workspace_image: None,
                     process_id,
                     state: ProcessState::Failed,
                     container_id: None,
@@ -729,6 +811,7 @@ async fn execute_dispatched_task(
                 }
                 Err(err) => {
                     let _ = tx.send(NodeToKernel::ProcessUpdate {
+                        workspace_image: None,
                         process_id,
                         state: ProcessState::Failed,
                         container_id: None,
@@ -757,6 +840,7 @@ async fn execute_dispatched_task(
                 }
             }
             let _ = tx.send(NodeToKernel::ProcessUpdate {
+                workspace_image: None,
                 process_id,
                 state: ProcessState::Failed,
                 container_id: None,
@@ -783,6 +867,7 @@ async fn execute_dispatched_task(
     };
 
     let _ = tx.send(NodeToKernel::ProcessUpdate {
+        workspace_image: None,
         process_id,
         state: ProcessState::Running,
         container_id: Some(handle.id.clone()),
@@ -810,6 +895,7 @@ async fn execute_dispatched_task(
         tx.clone(),
         supervisor,
         simulated_step_delay,
+        workspace,
         active_worktree.as_ref(),
         is_remote_clone,
         next_step,
@@ -834,14 +920,34 @@ async fn execute_dispatched_task(
     let Some((final_result, returned_patch, captured_artifact_files)) = completed else {
         return;
     };
+    let final_result = match final_result {
+        TaskExecOutcome::Ok(output) => {
+            let output = format!("[{node_name}] {output}");
+            match limits.check_output(Some(&output), &captured_artifact_files) {
+                Ok(()) => TaskExecOutcome::Ok(output),
+                Err(reason) => TaskExecOutcome::Err(reason.to_string()),
+            }
+        }
+        other => other,
+    };
+    let (final_result, workspace_image) = match (final_result, checkout) {
+        (result @ (TaskExecOutcome::Ok(_) | TaskExecOutcome::QuotaPaused { .. }), Some(checkout)) => {
+            match checkout.capture().await {
+                Ok(image) => (result, Some(image)),
+                Err(reason) => (TaskExecOutcome::Err(format!("workspace capture failed: {reason}")), None),
+            }
+        }
+        (result, _) => (result, None),
+    };
     match final_result {
         TaskExecOutcome::Ok(output) => {
             let _ = tx.send(NodeToKernel::ProcessUpdate {
+                workspace_image,
                 process_id,
                 state: ProcessState::Completed,
                 container_id: Some(handle.id),
                 checkpoint: None,
-                output: Some(format!("[{node_name}] {output}")),
+                output: Some(output),
                 error: None,
                 patch: returned_patch,
                 resume_after: None,
@@ -861,6 +967,7 @@ async fn execute_dispatched_task(
                 ),
             });
             let _ = tx.send(NodeToKernel::ProcessUpdate {
+                workspace_image,
                 process_id,
                 state: ProcessState::PausedQuota,
                 container_id: Some(handle.id),
@@ -874,6 +981,7 @@ async fn execute_dispatched_task(
         }
         TaskExecOutcome::Err(err) => {
             let _ = tx.send(NodeToKernel::ProcessUpdate {
+                workspace_image: None,
                 process_id,
                 state: ProcessState::Failed,
                 container_id: Some(handle.id),
@@ -900,6 +1008,7 @@ async fn run_worker(
     tx: mpsc::UnboundedSender<NodeToKernel>,
     supervisor: Arc<dyn ApprovalHandler>,
     simulated_step_delay: Duration,
+    workspace: Option<PathBuf>,
     active_worktree: Option<&aimp_workspace::WorktreeHandle>,
     is_remote_clone: bool,
     next_step: u32,
@@ -912,6 +1021,7 @@ async fn run_worker(
     let effective_workdir: PathBuf = active_worktree
         .as_ref()
         .map(|w| w.worktree_path.clone())
+        .or(workspace)
         .or_else(|| handle.workdir.as_ref().map(PathBuf::from))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
@@ -967,7 +1077,7 @@ async fn run_worker(
                                 &handle,
                                 &ExecSpec {
                                     command: command.clone(),
-                                    workdir: Some(effective_workdir.display().to_string()),
+                                    workdir: handle.workdir.clone(),
                                     env: BTreeMap::new(),
                                 },
                             )
@@ -1318,9 +1428,7 @@ async fn run_worker(
                     });
                     let exec_spec = ExecSpec {
                         command: cmd.clone(),
-                        workdir: active_worktree
-                            .as_ref()
-                            .map(|w| w.worktree_path.display().to_string()),
+                        workdir: handle.workdir.clone(),
                         env: BTreeMap::new(),
                     };
                     let timeout = Duration::from_secs(task.budget.max_duration_secs.clamp(15, 300));
@@ -1467,6 +1575,7 @@ async fn run_worker(
                                     timestamp: Utc::now(),
                                 };
                                 let _ = tx.send(NodeToKernel::ProcessUpdate {
+                                    workspace_image: None,
                                     process_id,
                                     state: ProcessState::Running,
                                     container_id: Some(handle.id.clone()),
@@ -1591,12 +1700,15 @@ mod tests {
             graph.graph_id,
             graph.units[0].clone(),
             None,
+            None,
+            None,
             BTreeMap::new(),
             Some(runtime.clone()),
             ModelRouter::new(),
             tx,
             bridge,
             Duration::from_secs(60),
+            Default::default(),
             cancelled,
         ));
         let Some(NodeToKernel::ProcessUpdate {
@@ -2228,22 +2340,31 @@ mod tests {
         let gid = graph.graph_id;
         engine.submit_graph(graph).unwrap();
 
-        let mut completed = false;
-        for _ in 0..100 {
-            let procs = engine.graph_processes(gid);
-            if procs.len() == 1 && procs[0].state.is_terminal() {
-                assert_eq!(
-                    procs[0].state,
-                    ProcessState::Completed,
-                    "remote sync failed: {:?}",
-                    procs[0].error
-                );
-                completed = true;
-                break;
+        // This exercises multiple real git processes, including a clone and merge.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let mut procs = engine.graph_processes(gid);
+                if procs.len() == 1 && procs[0].state.is_terminal() {
+                    break procs.remove(0);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(completed);
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let states: Vec<_> = engine
+                .graph_processes(gid)
+                .into_iter()
+                .map(|p| (p.state, p.error))
+                .collect();
+            panic!("remote git sync timed out after 30s: {states:?}");
+        });
+        assert_eq!(
+            result.state,
+            ProcessState::Completed,
+            "remote sync failed: {:?}",
+            result.error
+        );
         let synced = tokio::fs::read_to_string(canonical_repo.join("remote_mod.rs"))
             .await
             .unwrap();

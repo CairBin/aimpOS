@@ -51,6 +51,7 @@ pub trait KernelBackend: Send + Sync {
         &self,
         request_id: Uuid,
         verdict: SupervisionVerdict,
+        expected_detached: bool,
     ) -> Result<PendingHumanApproval, McpBackendError>;
     async fn cost_summary(&self) -> Result<CostSummary, McpBackendError>;
     async fn audit_records(&self) -> Result<Vec<AuditRecord>, McpBackendError>;
@@ -255,12 +256,13 @@ impl KernelBackend for HttpKernelClient {
         &self,
         request_id: Uuid,
         verdict: SupervisionVerdict,
+        expected_detached: bool,
     ) -> Result<PendingHumanApproval, McpBackendError> {
         let resp = self
             .apply_auth(
                 self.client
                     .post(format!(
-                        "{}/api/v1/approvals/{request_id}/decide",
+                        "{}/api/v1/approvals/{request_id}/decide?expected_detached={expected_detached}",
                         self.base_url
                     ))
                     .json(&verdict),
@@ -449,9 +451,10 @@ impl KernelBackend for DirectKernelBackend {
         &self,
         request_id: Uuid,
         verdict: SupervisionVerdict,
+        expected_detached: bool,
     ) -> Result<PendingHumanApproval, McpBackendError> {
         self.engine
-            .decide_human_approval(request_id, verdict)
+            .decide_reviewed_approval(request_id, verdict, expected_detached)
             .map_err(|e| McpBackendError::Kernel(e.to_string()))
     }
 

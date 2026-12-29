@@ -18,7 +18,18 @@ export interface Checkpoint {
   saved_at?: string;
 }
 
+interface WorkspaceSnapshot {
+  files: number;
+  bytes: number;
+}
+
 export interface ProcessRecord {
+  workspace?: {
+    project: string;
+    generation: number;
+    head: WorkspaceSnapshot | null;
+    checkpoint: WorkspaceSnapshot | null;
+  } | null;
   process_id: string;
   graph_id: string;
   task_id: string;
@@ -67,6 +78,7 @@ export interface GraphSummary {
 }
 
 export interface NodeInfo {
+  maintenance?: boolean;
   node_id: string;
   name: string;
   capabilities: {
@@ -76,9 +88,13 @@ export interface NodeInfo {
     memory_mb: number;
     gpu_count: number;
     runtimes: string[];
+    supports_worker_limits?: boolean;
+    supports_workspace_sync?: boolean;
+    worker_models?: Record<string, string[]> | null;
     labels?: Record<string, string>;
   };
   metrics: {
+    gpu_usage_pct?: number | null;
     cpu_usage_pct: number;
     free_memory_mb: number;
     active_processes: number;
@@ -90,21 +106,140 @@ export interface NodeInfo {
 
 export interface AccountQuota {
   user_id: string;
+  group_id?: string | null;
+  access?: {
+    nodes: string[] | null;
+    runtimes: string[] | null;
+    tiers: string[] | null;
+    models: string[] | null;
+    docker_images: string[] | null;
+    wsl_distros: string[] | null;
+    external_workspaces: boolean;
+    sync_workspaces?: boolean;
+  };
   limits: {
     max_concurrent: number | null;
     monthly_tokens: number | null;
     monthly_cost_usd: number | null;
     max_output_bytes: number | null;
+    priority?: number;
+    reserved_slots?: number | null;
+    reserved_docker_cpu_millis?: number | null;
+    reserved_docker_memory_mb?: number | null;
+    max_storage_bytes?: number | null;
+    worker?: {
+      docker_cpu_millis: number | null;
+      docker_memory_mb: number | null;
+      docker_gpus: number | null;
+      max_rpm: number | null;
+      max_task_output_bytes: number | null;
+    };
   };
+  docker_reserved?: { cpu_millis: number; memory_mb: number; gpus: number };
+  worker_calls_last_minute?: number;
   active: number;
   queued: number;
   month_utc: string;
   tokens: number;
   estimated_cost_usd: number;
   output_bytes: number;
+  priority?: number;
+  reserved_slots?: number;
+  reserved_docker_cpu_millis?: number;
+  reserved_docker_memory_mb?: number;
+  storage_namespace?: string;
+  deliverable_bytes?: number;
+  workspace_snapshot_bytes?: number;
+  storage_used_bytes?: number;
+  storage_limit_bytes?: number | null;
   blocked_by: string | null;
   enabled: boolean;
   can_execute: boolean;
+}
+
+export interface GroupTemplate {
+  allow_execution: boolean;
+  access: NonNullable<AccountQuota['access']>;
+  limits: AccountQuota['limits'];
+}
+
+export interface PermissionGroup {
+  id: string;
+  name: string;
+  description: string;
+  template: GroupTemplate;
+  members: string[];
+  member_count: number;
+}
+
+export interface GroupsDirectory {
+  revision: string;
+  groups: PermissionGroup[];
+  members_by_group: Record<string, string[]>;
+  builtin_presets: Array<{
+    id: string;
+    name: string;
+    description: string;
+    template: GroupTemplate;
+  }>;
+}
+
+export interface UserStorageUsage {
+  user_id: string;
+  storage_namespace: string;
+  deliverable_bytes: number;
+  workspace_snapshot_bytes: number;
+  total_bytes: number;
+  limit_bytes: number | null;
+  usage_pct: number | null;
+  artifact_objects: number;
+  workspace_snapshots: number;
+  blocked: boolean;
+}
+
+export interface UserStoragePurgeReport {
+  user_id: string;
+  scope: string;
+  deleted_objects: number;
+  reclaimed_bytes: number;
+  remaining_bytes: number;
+}
+
+export interface AuditCategoryCounts {
+  permissions: number;
+  nodes: number;
+  resources: number;
+  storage: number;
+  tasks: number;
+}
+
+export interface UserResourceConsumption {
+  user_id: string;
+  group_id: string | null;
+  enabled: boolean;
+  priority: number;
+  reserved_slots: number;
+  active_processes: number;
+  queued_processes: number;
+  month_utc: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  model_calls: number;
+  storage_used_bytes: number;
+  storage_limit_bytes: number | null;
+  blocked_by: string | null;
+}
+
+export interface AuditCenterSummary {
+  audit_verified: boolean;
+  total_events: number;
+  counts: AuditCategoryCounts;
+  recent_permission_changes: AuditRecord[];
+  recent_node_operations: AuditRecord[];
+  recent_storage_events: AuditRecord[];
+  resource_consumption: UserResourceConsumption[];
 }
 
 export interface ClusterOverview {
@@ -129,6 +264,7 @@ export interface ClusterOverview {
 }
 
 export interface PendingHumanApproval {
+  detached?: boolean;
   request_id: string;
   graph_id: string;
   task_id: string;
@@ -314,6 +450,7 @@ export interface NotificationConfigView {
   notify_on_failure: boolean;
   notify_on_approval: boolean;
   notify_on_low_balance: boolean;
+  notify_on_node_offline: boolean;
 }
 
 export interface DoctorReport {

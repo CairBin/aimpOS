@@ -3,6 +3,7 @@ import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { LoginGate } from './components/LoginGate';
 import { AimpProvider, useAimp } from './context/AimpContext';
+import { AccountsPage } from './pages/AccountsPage';
 import { ArtifactsPage } from './pages/ArtifactsPage';
 import { AuditPage } from './pages/AuditPage';
 import { AutomationPage } from './pages/AutomationPage';
@@ -36,6 +37,7 @@ const AppShell: React.FC = () => {
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/artifacts" element={<ArtifactsPage />} />
           {auth?.role !== 'supervisor' && <Route path="/models" element={<ModelsPage />} />}
+          {auth?.protected && auth.role === 'admin' && <Route path="/accounts" element={<AccountsPage />} />}
           <Route path="/cluster" element={<ClusterPage />} />
           {auth?.role !== 'supervisor' && <Route path="/automation" element={<AutomationPage />} />}
           {auth?.role !== 'supervisor' && <Route path="/storage" element={<StoragePage />} />}

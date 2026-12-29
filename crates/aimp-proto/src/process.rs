@@ -47,6 +47,14 @@ pub struct Checkpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCapabilities {
+    /// Older workers do not request permits before calling a provider.
+    #[serde(default)]
+    pub supports_worker_limits: bool,
+    #[serde(default)]
+    pub supports_workspace_sync: bool,
+    /// None identifies an older worker unable to enforce per-user execution scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_models: Option<crate::ModelCatalog>,
     pub os: String,
     pub arch: String,
     pub cpu_cores: u32,
@@ -59,6 +67,8 @@ pub struct NodeCapabilities {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_usage_pct: Option<f32>,
     pub cpu_usage_pct: f32,
     pub free_memory_mb: u64,
     pub active_processes: u32,
@@ -68,6 +78,7 @@ pub struct NodeMetrics {
 impl Default for NodeMetrics {
     fn default() -> Self {
         Self {
+            gpu_usage_pct: None,
             cpu_usage_pct: 5.0,
             free_memory_mb: 8192,
             active_processes: 0,
@@ -78,6 +89,8 @@ impl Default for NodeMetrics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeInfo {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maintenance: bool,
     pub node_id: NodeId,
     pub name: String,
     pub capabilities: NodeCapabilities,
@@ -228,6 +241,8 @@ pub fn guess_content_type(rel_path: &str, bytes: &[u8]) -> (String, bool) {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::WorkspaceState>,
     pub process_id: ProcessId,
     pub graph_id: Uuid,
     pub task_id: String,

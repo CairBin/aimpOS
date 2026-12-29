@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { Boxes, Copy, Gauge, Lock, Play, Terminal } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Copy, Gauge, Lock, Play, Terminal } from 'lucide-react';
 import { apiJson, fmtBytes, fmtTime } from '../api/client';
+import { NodeOperations } from '../components/NodeOperations';
 import { useAimp } from '../context/AimpContext';
 import type { RuntimeBenchReport } from '../types';
 
@@ -9,6 +11,7 @@ const quotaLabels: Record<string, string> = {
   monthly_tokens: '本月 Token 已用完',
   monthly_cost_usd: '本月费用已达上限',
   max_output_bytes: '交付物容量已满',
+  max_storage_bytes: 'NAS 存储空间已满',
   account_disabled: '账号已停用',
 };
 
@@ -19,7 +22,7 @@ function usedOf(value: number, limit: number | null, format = (n: number) => n.t
 const usd = (value: number) => value > 0 && value < 0.0001 ? '<$0.0001' : `$${value.toFixed(4)}`;
 
 export const ClusterPage: React.FC = () => {
-  const { nodes, leases, canWrite, auth, overview } = useAimp();
+  const { leases, canWrite, auth, overview } = useAimp();
   const quotas = overview?.account_quotas ?? [];
   const supervisor = auth?.role === 'supervisor';
   const [joinCmd, setJoinCmd] = useState<{
@@ -27,6 +30,7 @@ export const ClusterPage: React.FC = () => {
     wsl_command: string;
     docker_command: string;
   } | null>(null);
+  const [joinError, setJoinError] = useState('');
   const [showJoin, setShowJoin] = useState(false);
   const [copied, setCopied] = useState('');
 
@@ -39,11 +43,17 @@ export const ClusterPage: React.FC = () => {
   const [benchReport, setBenchReport] = useState<RuntimeBenchReport | null>(null);
 
   const toggleJoinCmd = async () => {
+    setJoinError('');
     if (!showJoin && !joinCmd) {
-      const info = await apiJson<{ command: string; wsl_command: string; docker_command: string }>(
-        '/api/v1/nodes/join-command'
-      );
-      setJoinCmd(info);
+      try {
+        const info = await apiJson<{ command: string; wsl_command: string; docker_command: string }>(
+          '/api/v1/nodes/join-command'
+        );
+        setJoinCmd(info);
+      } catch (e) {
+        setJoinError(e instanceof Error ? e.message : '无法获取接入命令');
+        return;
+      }
     }
     setShowJoin((v) => !v);
   };
@@ -70,13 +80,20 @@ export const ClusterPage: React.FC = () => {
   };
 
   const copyText = async (label: string, text: string) => {
-    await navigator.clipboard.writeText(text);
+    try {
+      await navigator.clipboard.writeText(text);
+      setJoinError('');
+    } catch {
+      setJoinError('无法自动复制，请手动选择命令。');
+      return;
+    }
     setCopied(label);
     setTimeout(() => setCopied(''), 1500);
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
+      <NodeOperations />
       {quotas.length > 0 && (
         <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -84,63 +101,112 @@ export const ClusterPage: React.FC = () => {
               <Gauge className="h-4 w-4 text-blue-600" />
               {supervisor ? '我的资源用量' : '账号资源用量'}
             </h2>
-            <span className="text-xs text-slate-500 dark:text-slate-400">{quotas[0].month_utc} UTC · 已用 / 上限</span>
+            <span className="ui-muted">{quotas[0].month_utc} UTC · 已用 / 上限</span>
+            {auth?.protected && auth.role === 'admin' && <Link className="ui-btn" to="/accounts">管理用户与节点</Link>}
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full whitespace-nowrap text-left text-xs tabular-nums">
+            <table className="quota-table w-full text-left text-sm tabular-nums">
               <thead className="text-slate-500 dark:text-slate-400">
-                <tr>{['账号', '并发进程', '等待中', '本月 Token', '本月估算费用', '累计交付物', '调度限制'].map((title) => (
+                <tr>{['账号', '优先级 / 预留', '并发进程', '等待中', '本月 Token', '本月估算费用', 'NAS 独立空间', '调度限制'].map((title) => (
                   <th key={title} scope="col" className="py-2 pr-5 font-medium">{title}</th>
                 ))}</tr>
               </thead>
               <tbody>
                 {quotas.map((q) => (
-                  <tr key={q.user_id} className="border-t border-slate-100 dark:border-slate-800">
-                    <th scope="row" className="py-3 pr-5 font-mono">{q.user_id}</th>
-                    <td className="pr-5">{usedOf(q.active, q.limits.max_concurrent)}</td>
-                    <td className="pr-5">{q.queued}</td>
-                    <td className="pr-5">{usedOf(q.tokens, q.limits.monthly_tokens)}</td>
-                    <td className="pr-5">{usedOf(q.estimated_cost_usd, q.limits.monthly_cost_usd, usd)}</td>
-                    <td className="pr-5">{usedOf(q.output_bytes, q.limits.max_output_bytes, fmtBytes)}</td>
-                    <td className={q.blocked_by ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>
-                      {q.blocked_by ? quotaLabels[q.blocked_by] ?? q.blocked_by : '无'}
-                    </td>
-                  </tr>
+                  <React.Fragment key={q.user_id}>
+                    <tr className="border-t border-slate-100 dark:border-slate-800">
+                      <th scope="row" className="py-4 pr-5 font-mono break-all">
+                        <div>{q.user_id}</div>
+                        {q.group_id && <span className="mt-0.5 inline-block rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-normal text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">组: {q.group_id}</span>}
+                      </th>
+                      <td data-label="优先级 / 预留" className="pr-5">
+                        <span className={`font-semibold ${(q.priority ?? 0) > 0 ? 'text-blue-700 dark:text-blue-300' : 'text-slate-600 dark:text-slate-300'}`}>
+                          P{q.priority ?? 0}
+                        </span>
+                        {(q.reserved_slots ?? 0) > 0 && (
+                          <span className="ml-1.5 rounded bg-emerald-50 px-1.5 py-0.5 text-xs text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                            预留 {q.reserved_slots} 槽
+                          </span>
+                        )}
+                      </td>
+                      <td data-label="并发进程" className="pr-5">{usedOf(q.active, q.limits.max_concurrent)}</td>
+                      <td data-label="等待中" className="pr-5">{q.queued}</td>
+                      <td data-label="本月 Token" className="pr-5">{usedOf(q.tokens, q.limits.monthly_tokens)}</td>
+                      <td data-label="本月估算费用" className="pr-5">{usedOf(q.estimated_cost_usd, q.limits.monthly_cost_usd, usd)}</td>
+                      <td data-label="NAS 独立空间" className="pr-5">{usedOf(q.storage_used_bytes ?? q.output_bytes, q.storage_limit_bytes ?? null, fmtBytes)}</td>
+                      <td data-label="调度限制" className={q.blocked_by ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>
+                        {q.blocked_by ? quotaLabels[q.blocked_by] ?? q.blocked_by : '无'}
+                      </td>
+                    </tr>
+                    {q.limits.worker && (
+                      <tr>
+                        <td colSpan={8} className="pb-2">
+                          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+                            {q.limits.worker.docker_cpu_millis != null && (
+                              <span>Docker CPU　{usedOf(q.docker_reserved?.cpu_millis ?? 0, q.limits.worker.docker_cpu_millis, n => (n / 1000).toLocaleString('zh-CN'))} 核</span>
+                            )}
+                            {q.limits.worker.docker_memory_mb != null && (
+                              <span>内存预留　{usedOf(q.docker_reserved?.memory_mb ?? 0, q.limits.worker.docker_memory_mb)} MiB</span>
+                            )}
+                            {q.limits.worker.docker_gpus != null && (
+                              <span>GPU 预留　{usedOf(q.docker_reserved?.gpus ?? 0, q.limits.worker.docker_gpus)} 张</span>
+                            )}
+                            {q.limits.worker.max_rpm != null && (
+                              <span>近 60 秒模型许可　{usedOf(q.worker_calls_last_minute ?? 0, q.limits.worker.max_rpm)}</span>
+                            )}
+                            {q.limits.worker.max_task_output_bytes != null && (
+                              <span>单任务交付上限　{fmtBytes(q.limits.worker.max_task_output_bytes)}</span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    {q.access && (
+                      <tr>
+                        <td colSpan={8} className="pb-3">
+                          <div className="flex max-w-4xl flex-wrap items-center gap-x-4 gap-y-1 whitespace-normal break-all text-sm text-slate-600 dark:text-slate-400">
+                            <span className={q.access.external_workspaces ? 'text-amber-600' : 'font-medium'}>
+                              {!q.can_execute ? '仅模型任务' : q.access.external_workspaces ? '允许外部工作区' : q.access.sync_workspaces ? '按项目跨节点同步' : '账号独立工作区'}
+                            </span>
+                            <span>节点　{q.access.nodes ? q.access.nodes.join('、') || '无' : '全部'}</span>
+                            {([
+                              ['运行环境', q.access.runtimes],
+                              ['模型档位', q.access.tiers],
+                              ['模型', q.access.models],
+                              ['Docker 镜像', q.access.docker_images],
+                              ['WSL 发行版', q.access.wsl_distros],
+                            ] as const).map(([label, items]) => items && (
+                              <span key={label}>{label}　{items.join('、') || '无'}</span>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
                 ))}
               </tbody>
             </table>
           </div>
           <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-            账号轮流获得空位。等待中包含依赖未完成的进程。月度用量按 UTC 月初重置，交付物跨月累计。达到上限后暂停新派发，运行中的任务继续执行。
+            账号轮流获得空位。等待中包含依赖未完成的进程。月度用量按 UTC 月初重置，交付物跨月累计。Docker 按任务声明预留资源。模型许可在各 Worker 之间共享，用满后等待下一次可用时机。
           </p>
         </section>
       )}
 
-      {/* Nodes + Leases */}
-      <div className="grid gap-5 lg:grid-cols-2">
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h2 className="flex items-center gap-2 text-sm font-bold">
-              <Boxes className="h-4 w-4 text-blue-600" />
-              在线计算节点 ({nodes.length})
-            </h2>
-            {!supervisor && <button
-              type="button"
-              onClick={toggleJoinCmd}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300"
-            >
-              <Terminal className="h-3.5 w-3.5" />
-              {showJoin ? '收起加入命令' : '一键加入子节点命令'}
-            </button>}
-          </div>
-
+      <div className="grid gap-6 xl:grid-cols-2">
+        {!supervisor && <section className="ui-panel p-5">
+          <button className="ui-btn" type="button" aria-expanded={showJoin} onClick={toggleJoinCmd}>
+            <Terminal className="size-4" />{showJoin ? '收起接入示例' : '查看节点接入命令'}
+          </button>
+          <p className="ui-muted mt-3">在 Worker 环境中设置 AIMP_NODE_TOKEN。示例中的节点名称需替换为令牌绑定的名称。</p>
+          {joinError && <p role="alert" className="ui-warning mt-3">{joinError}</p>}
           {showJoin && joinCmd && (
             <div className="mb-4 space-y-2.5 rounded-xl border border-blue-200 bg-slate-50 p-3 dark:border-blue-500/30 dark:bg-slate-950">
               {(
                 [
                   ['宿主机节点', joinCmd.command],
                   ['WSL2 隔离节点', joinCmd.wsl_command],
-                  ['Docker Compose 节点', joinCmd.docker_command],
+                  ['Docker 节点', joinCmd.docker_command],
                 ] as const
               ).map(([label, cmd]) => (
                 <div key={label} className="space-y-1">
@@ -149,7 +215,7 @@ export const ClusterPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => copyText(label, cmd)}
-                      className="inline-flex items-center gap-1 text-blue-600 hover:underline"
+                      className="inline-flex min-h-11 items-center gap-2 text-sm text-blue-600 hover:underline"
                     >
                       <Copy className="h-3 w-3" />
                       {copied === label ? '已复制' : '复制'}
@@ -163,63 +229,7 @@ export const ClusterPage: React.FC = () => {
             </div>
           )}
 
-          <div className="space-y-2.5">
-            {nodes.map((n) => {
-              const totalGb = (n.capabilities.memory_mb / 1024).toFixed(1);
-              const freeGb = (n.metrics.free_memory_mb / 1024).toFixed(1);
-              const labels = Object.entries(n.capabilities.labels || {});
-              return (
-                <div
-                  key={n.node_id}
-                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className={`h-2 w-2 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-red-500'}`} />
-                      <span className="font-mono text-xs font-bold">{n.name}</span>
-                      <span className="font-mono text-[10.5px] text-slate-400">
-                        {n.capabilities.os}/{n.capabilities.arch}
-                      </span>
-                    </div>
-                    <span className="font-mono text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      {n.metrics.active_processes}/{n.metrics.max_processes} 槽位
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-slate-500">
-                    <span>CPU {n.metrics.cpu_usage_pct.toFixed(1)}%</span>
-                    <span>
-                      可用 {freeGb} / {totalGb} GB
-                    </span>
-                    <span>心跳 {fmtTime(n.last_heartbeat)}</span>
-                  </div>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {n.capabilities.runtimes.map((rt) => (
-                      <span
-                        key={rt}
-                        className="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
-                      >
-                        {rt}
-                      </span>
-                    ))}
-                    {labels.map(([k, v]) => (
-                      <span
-                        key={k}
-                        className="rounded bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] text-violet-700 dark:bg-violet-500/15 dark:text-violet-300"
-                      >
-                        {k}={v}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-            {!nodes.length && (
-              <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 dark:border-slate-700">
-                暂无在线计算节点。
-              </div>
-            )}
-          </div>
-        </section>
+        </section>}
 
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
           <h2 className="mb-3 flex items-center gap-2 text-sm font-bold">

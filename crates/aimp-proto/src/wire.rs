@@ -17,11 +17,20 @@ pub enum NodeToKernel {
         capabilities: NodeCapabilities,
         metrics: NodeMetrics,
     },
+    ModelPermitRequest {
+        process_id: ProcessId,
+        request_id: Uuid,
+    },
+    ModelCatalogUpdated {
+        models: crate::ModelCatalog,
+    },
     Heartbeat {
         node_id: NodeId,
         metrics: NodeMetrics,
     },
     ProcessUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_image: Option<crate::WorkspaceImage>,
         process_id: ProcessId,
         state: ProcessState,
         container_id: Option<String>,
@@ -63,8 +72,14 @@ pub enum NodeToKernel {
 pub enum KernelToNode {
     Registered {
         session_id: Uuid,
+        #[serde(default)]
+        heartbeat_timeout_secs: Option<u64>,
     },
     DispatchTask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_image: Option<crate::WorkspaceImage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Box<crate::ExecutionScope>>,
         process_id: ProcessId,
         graph_id: Uuid,
         task: Box<TaskUnit>,
@@ -75,6 +90,13 @@ pub enum KernelToNode {
     KillProcess {
         process_id: ProcessId,
         reason: String,
+    },
+    ModelPermitReply {
+        request_id: Uuid,
+        permit: ModelPermit,
+    },
+    ApprovalPending {
+        request_id: Uuid,
     },
     SupervisionReply {
         request_id: Uuid,
@@ -97,4 +119,12 @@ pub enum KernelToNode {
 
 fn default_hot_rpm() -> usize {
     60
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPermit {
+    Granted,
+    RetryAfterMs(u64),
+    Denied,
 }

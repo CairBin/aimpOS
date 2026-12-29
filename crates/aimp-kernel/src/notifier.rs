@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 pub enum NotificationEventKind {
     GraphCompleted,
     GraphFailed,
+    NodeOffline,
     ApprovalRequired,
     LowBalance,
     Test,
@@ -43,6 +44,7 @@ pub struct MaskedNotificationConfigView {
     pub notify_on_failure: bool,
     pub notify_on_approval: bool,
     pub notify_on_low_balance: bool,
+    pub notify_on_node_offline: bool,
 }
 
 impl MaskedNotificationConfigView {
@@ -57,6 +59,7 @@ impl MaskedNotificationConfigView {
             notify_on_failure: cfg.notify_on_failure,
             notify_on_approval: cfg.notify_on_approval,
             notify_on_low_balance: cfg.notify_on_low_balance,
+            notify_on_node_offline: cfg.notify_on_node_offline,
         }
     }
 }

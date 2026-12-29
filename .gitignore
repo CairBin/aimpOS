@@ -27,3 +27,4 @@ aimp.overrides.json
 *.prev
 *.prev2
 *.old
+aimp-workspaces/

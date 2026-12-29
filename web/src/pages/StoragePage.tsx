@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Database, HardDrive, HeartPulse, Sparkles, Trash2, XCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, Database, FolderLock, HardDrive, HeartPulse, RefreshCw, Sparkles, Trash2, XCircle } from 'lucide-react';
 import { apiJson, fmtBytes } from '../api/client';
 import { useAimp } from '../context/AimpContext';
-import type { DoctorReport } from '../types';
+import type { DoctorReport, UserStoragePurgeReport, UserStorageUsage } from '../types';
 
 export const StoragePage: React.FC = () => {
   const { overview, runtimeConfig, canWrite, refreshAll, refreshConfigAndBalances } = useAimp();
@@ -16,6 +16,51 @@ export const StoragePage: React.FC = () => {
 
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
+
+  const [userStorage, setUserStorage] = useState<UserStorageUsage[]>([]);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [purgingUser, setPurgingUser] = useState<string | null>(null);
+
+  const loadUserStorage = useCallback(async () => {
+    setStorageBusy(true);
+    try {
+      const rows = await apiJson<UserStorageUsage[]>('/api/v1/storage/users');
+      setUserStorage(Array.isArray(rows) ? rows : []);
+    } catch {
+      // ignore
+    } finally {
+      setStorageBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUserStorage();
+  }, [loadUserStorage]);
+
+  const purgeUser = async (userId: string, scope: 'all' | 'deliverables' | 'workspaces') => {
+    const scopeLabel = scope === 'all' ? '全部终态交付物与工作区快照' : scope === 'deliverables' ? '终态交付物' : '工作区快照';
+    if (!window.confirm(`确定清理用户 ${userId} 的${scopeLabel}？清理后将立即从 NAS/OSS 删除对象并释放配额。`)) return;
+    setPurgingUser(`${userId}:${scope}`);
+    setStatusMsg('');
+    try {
+      const rep = await apiJson<UserStoragePurgeReport>(
+        `/api/v1/storage/users/${encodeURIComponent(userId)}/purge`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope }),
+        }
+      );
+      setStatusMsg(
+        `已清理 ${rep.user_id}（${rep.scope}）：删除 ${rep.deleted_objects} 个对象，释放 ${fmtBytes(rep.reclaimed_bytes)}，剩余 ${fmtBytes(rep.remaining_bytes)}`
+      );
+      await Promise.all([loadUserStorage(), refreshAll()]);
+    } catch (err) {
+      setStatusMsg(`清理失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPurgingUser(null);
+    }
+  };
 
   useEffect(() => {
     const st = runtimeConfig?.storage;
@@ -269,6 +314,115 @@ export const StoragePage: React.FC = () => {
           )}
         </section>
       </div>
+
+      {/* Per-User Isolated NAS / OSS Storage Quotas */}
+      <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-bold">
+              <FolderLock className="h-4 w-4 text-blue-600" />
+              用户独立存储空间与 NAS 容量配额
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              每个 Supervisor 的交付物与工作区同步快照自动隔离在独立的 <code>users/&lt;账号ID&gt;/</code> 前缀下，超限时硬拦截写入以保护 NAS 空间。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadUserStorage()}
+            disabled={storageBusy}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:border-blue-400 dark:border-slate-700"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${storageBusy ? 'animate-spin' : ''}`} />
+            刷新空间统计
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs tabular-nums">
+            <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              <tr>
+                {['用户', '独立命名空间', '交付物占用', '工作区快照', '已用 / 上限', '容量水位', '空间操作'].map((h) => (
+                  <th key={h} className="py-2.5 pr-4 font-semibold">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {userStorage.map((u) => {
+                const pct = u.usage_pct != null ? Math.min(100, Math.round(u.usage_pct)) : null;
+                return (
+                  <tr key={u.user_id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="py-3 pr-4 font-mono font-semibold">
+                      {u.user_id}
+                      {u.blocked && (
+                        <span className="ml-1.5 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-700 dark:bg-red-500/20 dark:text-red-300">
+                          已达上限
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 pr-4 font-mono text-[11px] text-slate-500">{u.storage_namespace}</td>
+                    <td className="py-3 pr-4">
+                      {fmtBytes(u.deliverable_bytes)}
+                      <span className="ml-1 text-[10px] text-slate-400">({u.artifact_objects} 对象)</span>
+                    </td>
+                    <td className="py-3 pr-4">
+                      {fmtBytes(u.workspace_snapshot_bytes)}
+                      <span className="ml-1 text-[10px] text-slate-400">({u.workspace_snapshots} 快照)</span>
+                    </td>
+                    <td className="py-3 pr-4 font-semibold">
+                      {fmtBytes(u.total_bytes)} / {u.limit_bytes != null ? fmtBytes(u.limit_bytes) : '∞'}
+                    </td>
+                    <td className="py-3 pr-4">
+                      {pct != null ? (
+                        <div className="flex items-center gap-2">
+                          <div className="h-2 w-24 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                            <div
+                              className={`h-full rounded-full ${pct >= 95 ? 'bg-red-500' : pct >= 75 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="font-mono text-[11px]">{pct}%</span>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">未设上限</span>
+                      )}
+                    </td>
+                    <td className="py-3 pr-4">
+                      {canWrite && u.total_bytes > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            disabled={purgingUser !== null}
+                            onClick={() => void purgeUser(u.user_id, 'deliverables')}
+                            className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium hover:border-amber-400 hover:text-amber-700 dark:border-slate-700"
+                          >
+                            清交付物
+                          </button>
+                          <button
+                            type="button"
+                            disabled={purgingUser !== null}
+                            onClick={() => void purgeUser(u.user_id, 'all')}
+                            className="rounded-lg border border-red-200 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 dark:border-red-500/30 dark:text-red-300"
+                          >
+                            {purgingUser?.startsWith(`${u.user_id}:`) ? '清理中...' : '全部清理'}
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {!userStorage.length && (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center text-slate-400">暂无用户存储记录。</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 };
