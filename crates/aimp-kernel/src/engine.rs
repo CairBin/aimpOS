@@ -4539,7 +4539,7 @@ impl KernelEngine {
                     let fb_res = fb.local_api_key(cfg.supervisor.as_ref());
                     MaskedModelSlotView {
                         tier: format!("{tier_label}_fallback_{}", i + 1),
-                        provider: format!("{:?}", fb.provider).to_lowercase(),
+                        provider: fb.provider.as_str().to_string(),
                         model: fb.model.clone(),
                         base_url: fb.base_url.clone(),
                         api_key_env: fb.api_key_env.clone(),
@@ -4553,7 +4553,7 @@ impl KernelEngine {
                 .collect();
             MaskedModelSlotView {
                 tier: tier_label.to_string(),
-                provider: format!("{:?}", slot.provider).to_lowercase(),
+                provider: slot.provider.as_str().to_string(),
                 model: override_model.unwrap_or_else(|| slot.model.clone()),
                 base_url: slot.base_url.clone(),
                 api_key_env: slot.api_key_env.clone(),
@@ -5105,7 +5105,7 @@ impl KernelEngine {
             };
         };
 
-        let provider_label = format!("{:?}", slot.provider).to_lowercase();
+        let provider_label = slot.provider.as_str().to_string();
         let Some(provider) = slot.build_local_provider(cfg.supervisor.as_ref()) else {
             return ModelTestChatResponse {
                 ok: false,
@@ -5193,7 +5193,7 @@ impl KernelEngine {
             let Some(slot) = slot_opt else {
                 continue;
             };
-            let prov_str = format!("{:?}", slot.provider).to_lowercase();
+            let prov_str = slot.provider.as_str().to_string();
             if slot.provider == ProviderKind::Mock {
                 results.push(ModelProbeResult {
                     tier: tier_label.to_string(),
@@ -7027,6 +7027,22 @@ mod tests {
         engine.attach_runtime_config(base_cfg, Some(toml_path.display().to_string()));
 
         assert!(engine.model_presets().len() >= 6);
+
+        // Regression: OpenaiCompat must serialize as "openai_compat" (not "openaicompat") so Web saves never hit HTTP 422.
+        let initial_weak = engine
+            .runtime_config_view()
+            .models
+            .into_iter()
+            .find(|m| m.tier == "weak")
+            .unwrap();
+        assert_eq!(initial_weak.provider, "openai_compat");
+        let roundtrip: ModelTierHotUpdateRequest = serde_json::from_value(serde_json::json!({
+            "tier": "weak",
+            "provider": initial_weak.provider,
+            "model": initial_weak.model,
+        }))
+        .unwrap();
+        assert_eq!(roundtrip.provider, ProviderKind::OpenaiCompat);
 
         let updated = engine
             .hot_update_model_tier(ModelTierHotUpdateRequest {

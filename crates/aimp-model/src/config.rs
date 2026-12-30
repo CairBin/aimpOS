@@ -128,10 +128,22 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    #[serde(alias = "openaicompat")]
     OpenaiCompat,
     Anthropic,
     Gemini,
     Mock,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiCompat => "openai_compat",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Mock => "mock",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
