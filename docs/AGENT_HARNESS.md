@@ -43,7 +43,7 @@
 | :--- | :--- | :--- | :--- |
 | **Antigravity（Gemini）做总指挥 / 拆解 `SPEC.md` / MCP 派单** | Antigravity 客户端 | **Google AI Pro / Antigravity 订阅套餐** | **不消耗** |
 | **Codex CLI 子任务**（`WorkerKind::CliAgent`，`codex login` 账号登录） | 宿主机 PTY 托管的 `codex` 进程 | **ChatGPT Plus / Pro 订阅额度**（5h / 周配额） | **不消耗**（除非环境里强行配了 `OPENAI_API_KEY`） |
-| **Gemini CLI / Claude Code 子任务**（`WorkerKind::CliAgent`） | 宿主机 PTY 托管的对应 CLI | **对应 CLI 账号订阅额度** | **不消耗** |
+| **Antigravity CLI（`agy`）/ Gemini CLI / Claude Code 子任务**（`WorkerKind::CliAgent`） | 宿主机 PTY 托管的对应 CLI | **对应 CLI 账号订阅额度**（如 `agy` 走 Google AI Pro 的 Gemini 4 Neon/Carbon/Hydrogen） | **不消耗** |
 | **`wslc` / WSL2 / Docker / Host 沙箱编码与推理**（`CodingAgent` / `LlmApi`） | AIMP 内置 `AgenticCodingWorker` / `LlmApiWorker` | **该 Worker 本机 `aimp-worker.toml` 的 API Key**（如 DeepSeek `deepseek-flash` / `deepseek-v4-pro`） | **是（消耗 Worker 的 `toml` API Key）** |
 | **Codex CLI 撞 5h/周配额墙后的自动交棒续跑** | 原地保留 Worktree 切换为 `AgenticCodingWorker` | **自动从 ChatGPT 订阅切为 Worker `toml` 的 API Key**（如 DeepSeek） | **交棒后消耗 Worker 的 `toml` API Key** |
 | **Kernel 后台 `00` 总控规划 & 7×24 自动审校监工** | 控制面 `aimp.toml` → `[supervisor]` | **控制面 `aimp.toml` 的 `[supervisor]` API Key** | **是（消耗 Kernel 的 `toml` API Key）** |
@@ -171,6 +171,35 @@ aimp kernel serve --config aimp.toml --bind 127.0.0.1:7070 --with-local-node
   ]
 }
 ```
+
+### 支持任意外部 CLI（含 Antigravity CLI `agy`、Codex、Claude、Gemini 等）
+
+AIMP 的 `WorkerKind::CliAgent`（`CliPtyWorker`）是通用的本机 PTY（Windows ConPTY / Linux・macOS PTY）进程托管器，**不限于 Codex**——只要某 CLI 在目标 Worker 的 `PATH` 中可执行（Windows 自动兼容 `npm -g` 的 `.cmd`/`.bat` 包装脚本），即可通过 `cli_program` + `cli_args` 调度，并在撞配额墙时自动保留 Worktree 原地交棒给 `aimp-worker.toml` 里的模型（如 DeepSeek）。
+
+- **多 CLI 节点标签写法**：因为 `required_labels` 做的是 `key = value` 精确匹配，当一台机器同时装了 Codex 和 `agy` 时，在 `aimp-worker.toml` 的 `[node.labels]` 中拆成独立开关（不要写 `cli = "codex,agy"`）：
+  ```toml
+  [node.labels]
+  cli_codex = "true"
+  cli_agy = "true"
+  ```
+- **推荐非交互单次执行参数**（`CliPtyWorker` 靠子进程退出判定完工，避免卡在全屏 TUI）：
+  - **Codex CLI**：`"cli_program": "codex"`, `"cli_args": ["exec", "--full-auto"]`, `"required_labels": { "cli_codex": "true" }`
+  - **Antigravity CLI（`agy`）**：先在当前登录用户交互运行一次 `agy` 缓存 Google 登录态（无头模式依赖本机钥匙串，不能跑在无登录态裸容器里），将提示词直接传给 `-p`（不填外层 `prompt` 字段，具体参数以本机 `agy --help` 为准）：
+    ```json
+    {
+      "id": "core_by_agy",
+      "description": "用 Antigravity CLI (Google Pro 订阅) 实现核心模块",
+      "runtime_kind": "host_process",
+      "required_labels": { "cli_agy": "true" },
+      "cli_program": "agy",
+      "cli_args": ["-p", "严格按 SPEC.md 实现 src/core.rs 并跑通单测", "--mode", "auto"],
+      "worktree_repo": "e:/path/to/your/git/repo",
+      "worktree_base_branch": "main",
+      "verify_commands": ["cargo test"]
+    }
+    ```
+  - **Claude Code / Gemini CLI**：`"cli_program": "claude"` 或 `"gemini"`，配合 `["-p", "<提示词>"]` 及对应自动放行参数。
+- **权限与运行时边界**：`CliAgent` 仅支持宿主机 `host_process` 运行时，且提交方须具备 `allow_execution = true`（操作本机已有 Git 仓库还须 `external_workspaces = true`）。
 
 ### 交互式监管托管模式（让 AIMP 自动替你点确认）
 若希望 Codex 停在每个敏感命令/补丁前由 AIMP 监管者审核并记入 SHA-256 审计链，将 `cli_args` 改为：

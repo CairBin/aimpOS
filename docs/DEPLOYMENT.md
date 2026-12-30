@@ -59,7 +59,7 @@
 | `arch` | `x86_64` / `arm64` | 区分架构编译与打包（例如 ARM64 原生构建路由到 `arch=arm64`） |
 | `env` | `wsl` / `docker` / `docker-host` / `native` / `vps` | 区分隔离形态（常驻容器 `env=docker` vs 宿主机 Docker 引擎 `env=docker-host` vs WSL2 `env=wsl`） |
 | `role` | `primary` / `heavy` / `pool` / `light` | 区分硬件档位（重型编译走 `role=heavy`，轻量 7×24 巡检走 `role=light`） |
-| `cli` | `codex` / `gemini` / `claude` | 标记本机已安装并登录的外部 CLI 工具，防止 `CliAgent` 任务被派到未装 CLI 的机器 |
+| `cli` / `cli_<工具名>` | `cli_codex = "true"`, `cli_agy = "true"`, `cli_claude = "true"` | 标记本机已安装并登录的外部 CLI（**因标签按 `key = value` 精确匹配，多 CLI 共存时请拆成独立开关，勿写成 `cli = "codex,agy"`**） |
 | `harness` | `deepseek` / `openai` / `ollama` | 标记该节点配置的本地/直连模型代理特长 |
 | `wslc` | `true` | 标记 Windows 节点已安装 `wslc` 容器封装器 |
 | `gpu` | `rtx` / `mps` / `none` | 标记具备独立 GPU 或 Apple Silicon 加速的节点（同时在 `[node]` 设置 `gpu_count`） |
@@ -74,6 +74,7 @@
 | :--- | :--- | :--- |
 | **`wslc` / WSL2 / Docker 沙箱编码任务**（`CodingAgent` / `LlmApi`） | **Worker 本机 `aimp-worker.toml` 的 API Key**（如 `DEEPSEEK_API_KEY`） | 由 AIMP 内置 `AgenticCodingWorker` 调模型思考，再把命令放进 `wslc`/Docker 执行 |
 | **Codex CLI 任务**（`CliAgent` 托管 `codex`） | **本机 `codex login` 的 ChatGPT 订阅套餐** | 启动该 Worker 时**不要设置余额为 0 的 `OPENAI_API_KEY`**，避免被覆盖走 API 扣费；撞配额墙时自动原地交棒给 `aimp-worker.toml` 的 DeepSeek API 续跑 |
+| **Antigravity CLI（`agy`）子任务**（`CliAgent` 托管 `agy -p`） | **本机登录的 Google AI Pro / Ultra 订阅套餐** | 需先在当前登录用户交互执行 `agy` 完成系统钥匙串登录（与桌面端共享 5h/周额度）；撞配额墙同样自动原地交棒给 `aimp-worker.toml` 的 DeepSeek API |
 | **Antigravity（Gemini）顶层指挥与派单** | **Google AI Pro / Antigravity 订阅套餐** | 通过 MCP 与 Kernel 通信，不消耗 `GEMINI_API_KEY` |
 | **控制面后台 `[supervisor]` 自动拆组与 7×24 审校** | **控制面 `aimp.toml` 的 `[supervisor]` API Key** | Google AI Pro 订阅与 AI Studio API 计费独立、ChatGPT 订阅与 `platform.openai.com` API Credits 独立；后台监工推荐用已充值的直连 API（如 DeepSeek `deepseek-v4-pro` / `deepseek-flash`） |
 | **纯命令行构建/单测**（`ShellCommand`） | **0 模型费用** | 直接在目标运行时执行 |
@@ -314,16 +315,18 @@ Linux 宿主机可参考第 3.3 节 `systemd` 模板将 `aimp kernel serve` 注�
    [node]
    name = "win-main"
    kernel_ws_url = "ws://<Kernel_IP>:7071/ws/node"
-   runtimes = ["host_process"]
+   runtimes = ["host_process"]             # 若同时跑 WSL2/wslc 可写 ["host_process", "wsl"]
    max_processes = 6
    workspace_root = "D:/aimp-worker/workspaces"
 
    [node.labels]
    os = "windows"
    role = "primary"
-   cli = "codex"
+   # 多 CLI 共存时按工具名拆分独立开关（不要写 cli = "codex,agy"）：
+   cli_codex = "true"
+   cli_agy = "true"
    ```
-3. 启动节点（确保 `codex` 已在本机 `PATH` 中且完成 `codex login`；**若用 ChatGPT 订阅额度跑 Codex，请勿在此处设置 `OPENAI_API_KEY`**，避免 Codex 子进程优先走 API Credits）：
+3. 启动节点（先用 `where.exe codex`、`where.exe agy` 确认已在 `PATH` 中且各自完成登录；**若用 ChatGPT 订阅额度跑 Codex，请勿在此处设置 `OPENAI_API_KEY`**，避免 Codex 子进程优先走 API Credits）：
    ```powershell
    $env:AIMP_NODE_TOKEN  = "在Web为win-main签发的独立令牌"
    $env:DEEPSEEK_API_KEY = "你的DeepSeek密钥"
