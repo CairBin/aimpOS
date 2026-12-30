@@ -86,6 +86,7 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const supervisorRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const wsEndpointRef = useRef<{ port: number | null; separated: boolean }>({ port: null, separated: false });
   const authLockedRef = useRef(authLocked);
   authLockedRef.current = authLocked;
 
@@ -177,7 +178,14 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (authLockedRef.current) return;
     closeWs();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/logs`);
+    const { port, separated } = wsEndpointRef.current;
+    let wsHost = window.location.host;
+    if (separated && port) {
+      const hostName = window.location.hostname;
+      const safeHost = hostName.includes(':') && !hostName.startsWith('[') ? `[${hostName}]` : hostName;
+      wsHost = `${safeHost}:${port}`;
+    }
+    const ws = new WebSocket(`${proto}//${wsHost}/ws/logs`);
     wsRef.current = ws;
     ws.onopen = () => setWsConnected(true);
     ws.onmessage = (ev) => {
@@ -207,6 +215,10 @@ export const AimpProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const st = await apiJson<AuthStatus>('/api/v1/auth/status', { cache: 'no-store' });
         if (cancelled) return;
         setAuth(st);
+        wsEndpointRef.current = {
+          port: st.ws_port ?? null,
+          separated: !!st.ws_separated,
+        };
         supervisorRef.current = st.role === 'supervisor';
         authLockedRef.current = !st.authenticated;
         setAuthLocked(!st.authenticated);

@@ -28,3 +28,14 @@ aimp.overrides.json
 *.prev2
 *.old
 aimp-workspaces/
+*.aimp-lock
+*.aimp-lock-journal
+*.pre-restore.*
+backups/
+aimp-backup-*.zip
+*.aimpbak
+*.aimp-key
+*.aimp-signing-key
+.aimp-managed/
+/releases/
+/managed/

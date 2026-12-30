@@ -1,3 +1,4 @@
+import { ResourcesPage } from './pages/ResourcesPage';
 import React from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { Layout } from './components/Layout';
@@ -9,6 +10,7 @@ import { AuditPage } from './pages/AuditPage';
 import { AutomationPage } from './pages/AutomationPage';
 import { ClusterPage } from './pages/ClusterPage';
 import { ModelsPage } from './pages/ModelsPage';
+import { MonitorPage } from './pages/MonitorPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { StoragePage } from './pages/StoragePage';
 import { TasksPage } from './pages/TasksPage';
@@ -36,11 +38,13 @@ const AppShell: React.FC = () => {
           <Route path="/overview" element={<OverviewPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/artifacts" element={<ArtifactsPage />} />
+          {auth?.role !== 'supervisor' && <Route path="/monitor" element={<MonitorPage />} />}
           {auth?.role !== 'supervisor' && <Route path="/models" element={<ModelsPage />} />}
-          {auth?.protected && auth.role === 'admin' && <Route path="/accounts" element={<AccountsPage />} />}
+          {auth?.role === 'admin' && <Route path="/accounts" element={<AccountsPage />} />}
           <Route path="/cluster" element={<ClusterPage />} />
           {auth?.role !== 'supervisor' && <Route path="/automation" element={<AutomationPage />} />}
           {auth?.role !== 'supervisor' && <Route path="/storage" element={<StoragePage />} />}
+          <Route path="/resources" element={<ResourcesPage />} />
           <Route path="/audit" element={<AuditPage />} />
           <Route path="*" element={<Navigate to="/overview" replace />} />
         </Route>

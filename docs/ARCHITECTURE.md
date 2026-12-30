@@ -1,8 +1,8 @@
-# AIMP (All In My Power) — 系统架构说明书（v0.1.0）
+# AIMP (All In My Power) — 系统架构说明书
 
 > **核心范式：Agent as Compiler, AIMP as Operating System**
 
-AIMP 是一个用**纯 Rust** 构建的分布式多模型 AI 操作系统内核。上层规划型 Agent（如 Gemini Antigravity / Swarm）扮演「编译器」，将复杂工程目标编译为带依赖关系、模型层级、资源锁与验收标准的 **Task IR（DAG）**；AIMP 内核则把多台异构机器及其上的容器（Docker / OCI、WSL2 / `wslc`、宿主机受控子进程）抽象为「进程与线程」，统一解决跨机中转、故障迁移、强弱模型协同、代码并发冲突、控制面/数据面分离与防篡改审计。
+AIMP 是一个用**纯 Rust** 构建的分布式多模型 AI 操作系统内核。上层规划型 Agent（如 Gemini Antigravity / Codex / Swarm）扮演「编译器」，将复杂工程目标编译为带依赖关系、模型层级、资源锁与验收标准的 **Task IR（DAG）**；AIMP 内核把多台异构机器及其上的容器（Docker / OCI、WSL2 / `wslc`、宿主机受控子进程）抽象为「进程与线程」，统一解决跨机中转、双端口分离、多用户治理、优先级与算力预留、独立存储配额、代码并发冲突与防篡改审计。
 
 ---
 
@@ -11,14 +11,15 @@ AIMP 是一个用**纯 Rust** 构建的分布式多模型 AI 操作系统内核�
 | 传统 OS 概念 | AIMP 对应抽象 | 所属 Crate |
 | :--- | :--- | :--- |
 | 源码 / 编译器 | 自然语言需求 / `00` 总控规划器 / 外部 Agent & Swarm | `aimp-kernel` (`planner.rs`, `swarm.rs`) / `aimp-mcp` |
-| 字节码 / 指令集 | **Task IR (`TaskGraph` / `TaskUnit` / `required_labels`)** | `aimp-proto` |
-| 进程与线程 | 容器隔离实例（Docker / WSL2 / `wslc` / HostProcess） | `aimp-runtime` |
-| 异构 CPU 调度 | 节点标签亲和 + 最低负载均衡 + 强/中/弱模型分层与热同步 | `aimp-kernel`, `aimp-model` |
-| 虚拟内存 / 锁 | **Git Worktree 写隔离** + **分布式 TTL 租约锁** + **跨机 Patch 合流** | `aimp-workspace`, `aimp-node` |
-| 控制面 / 数据面 | **SQLite WAL**（轻量状态机与成本账本）+ **ObjectStore**（Local / Silo / MinIO / 阿里云 OSS / Hybrid） | `aimp-kernel` (`store.rs`, `object_store.rs`, `artifacts.rs`) |
-| 守护进程 / 告警 | **7×24 定时自治调度器（Cron）** + **IM / Webhook 通知器** | `aimp-kernel` (`scheduler.rs`, `notifier.rs`) |
-| 安全监护 / Auditd | **PolicyGuard + 强模型自动监管 + RBAC 多角色鉴权 + SHA-256 哈希链** | `aimp-supervisor`, `aimp-kernel` (`api.rs`) |
-| 系统诊断与压测 | **`aimp doctor` 环境体检** + **`aimp bench` 真实隔离压测** | `aimp-cli`, `aimp-kernel` (`bench.rs`) |
+| 字节码 / 指令集 | **Task IR (`TaskGraph` / `TaskUnit` / `ExecutionScope` / `WorkerLimits`)** | `aimp-proto` |
+| 进程与线程 | 隔离执行实例（Docker / WSL2 / `wslc` / HostProcess） | `aimp-runtime` |
+| 多用户权限与组 | **RBAC 认证、Supervisor 目录、用户组与权限模板** | `aimp-kernel` (`auth.rs`, `auth/directory.rs`, `auth/groups.rs`) |
+| 异构 CPU 调度 | **优先级分层 + 同级公平轮转 + 二分图预留保护 + 标签亲和 + 断线迁移** | `aimp-kernel` (`engine.rs`, `engine/reservations.rs`, `engine/quota.rs`), `aimp-model` |
+| 虚拟内存 / 文件锁 | **Git Worktree 写隔离** + **分布式 TTL 租约锁** + **跨节点工作区同步** | `aimp-workspace`, `aimp-kernel` (`engine/workspace_sync.rs`), `aimp-node` |
+| 控制面 / 数据面 | **SQLite WAL** + **用户隔离对象存储（`users/<id>/` + 对账清理 + 加密热快照备份）** | `aimp-kernel` (`store.rs`, `object_store.rs`, `artifacts.rs`, `engine/governance.rs`, `engine/reconcile.rs`, `engine/backup.rs`, `engine/vault.rs`) |
+| 节点运维与可观测 | **部署向导 + 托管版本升级 + 节点注册表 + 集群监控 + 用户资源看板 + Cron/Webhook** | `aimp-kernel` (`engine/deploy_wizard.rs`, `engine/operations.rs`, `engine/fleet.rs`, `engine/monitor.rs`, `scheduler.rs`, `notifier.rs`), `aimp-cli` (`managed.rs`) |
+| 安全监护 / 审计中心 | **PolicyGuard + 强模型监管 + SHA-256 防篡改审计中心与资源账单** | `aimp-supervisor`, `aimp-kernel` (`api.rs`, `engine/governance.rs`) |
+| 系统诊断与灾备 | **`aimp doctor` 体检** + **`aimp bench` 压测** + **`aimp backup` 加密备份恢复** + **`aimp node managed`** | `aimp-cli` (`main.rs`, `managed.rs`), `aimp-kernel` (`bench.rs`, `engine/backup.rs`, `engine/vault.rs`) |
 
 ---
 
@@ -27,33 +28,36 @@ AIMP 是一个用**纯 Rust** 构建的分布式多模型 AI 操作系统内核�
 ```mermaid
 flowchart TB
   subgraph Compiler["编译与交互层"]
-    AGY["Gemini Antigravity\n(插件 v0.2 · 16 MCP 工具 + 3页签交互侧边栏)"]
-    Web["React+TS+Tailwind 8页后台\n指挥 · 任务 · 产物 · 模型 · 节点 · 定时 · 存储 · 审计"]
-    CLI["aimp CLI\ndoctor · bench · audit · serve"]
+    AGY["Gemini Antigravity\n插件 v0.2 · 17 MCP 工具 · 3-Tab 侧边栏"]
+    Web["React 18 + TS + Tailwind v4 11 页管理台\n指挥 · 任务 · 产物 · 资源 · 监控 · 用户组 · 模型 · 节点/升级 · 定时 · 存储/备份 · 审计"]
+    CLI["aimp CLI\nkernel serve (--ws-bind) · node join/managed · backup (keygen/encrypt) · doctor · bench"]
   end
 
-  subgraph Kernel["aimp-kernel 控制面（RBAC: Admin / Read-Only）"]
+  subgraph Kernel["aimp-kernel 控制面（支持 Web :7070 / WS :7071 双端口分离）"]
+    Auth["AuthPolicy（双端口共享）\nAdmin · Read-Only · Supervisor · 用户组模板 · 独立节点凭据"]
     Planner["00 总控规划器\nFullAuto / Supervised · Milestone · Follow-Up v2+"]
-    Sched["DAG 调度器\n账号轮转 + 配额 + 标签亲和 + 负载均衡 + 租约锁 + 故障迁移"]
+    Sched["优先级 + 预留调度器\n优先级分桶 · 二分图预留 · 租约锁 · 跨机迁移围栏 · 升级排空"]
     Sup["独立 TaskSupervisor\n确定性 PolicyGuard + 强模型自动审批 + HITL 队列"]
-    Cron["7×24 后台 Cron 调度器\n(aimp-schedules.json)"]
-    Relay["WebSocket Relay Hub\nNAT 穿透 + 实时日志 + 模型按授权同步"]
+    Ops["集群运维与灾备引擎\n部署向导 · 托管升级策略 · 15m NAS 对账 · AES-256-GCM 定时备份轮换 · 监控告警"]
+    Cron["7×24 Cron & 恢复调度器\n(aimp-schedules.json + PausedQuota 唤醒 + 定时加密备份)"]
+    Relay["WebSocket Relay Hub\n/ws/node + /ws/logs（可独立绑定 ws_bind）"]
   end
 
   subgraph Data["存储、审计与通知"]
-    SQLite[("SQLite WAL\n轻量元数据 + <=240字预览 + 成本账本")]
-    OSS[("ObjectStore 数据面\nLocal / NAS Silo / MinIO / 阿里云 OSS / Hybrid")]
-    Audit[("SHA-256 防篡改审计链\naimp-audit.jsonl")]
+    SQLite[("SQLite WAL\n状态机 · 账号/组目录 · 节点表 · 成本与许可账本")]
+    OSS[("ObjectStore 数据面\nusers/<id>/deliverables & workspaces · 硬配额 · 一键清理")]
+    Audit[("系统管理审计中心\nSHA-256 哈希链 · 5 维分类查询 · 用户资源账单")]
     Hook["Webhook / IM 通知\n飞书 · 钉钉 · 企微 · Discord · Telegram"]
   end
 
-  subgraph Nodes["分布式计算节点池（反向 WS 接入，无需公网 IP）"]
-    N1["主力机 Node\nHost (Codex CLI / Worktree) + WSL2"]
-    N2["局域网 NAS / Linux Docker\n多容器常驻 Worker (--label env=docker)"]
-    N3["GPU / 云主机 Node\nOllama 本地模型 / 异地算力 (--label gpu=rtx)"]
+  subgraph Nodes["分布式计算节点池（反向 WS 穿透 NAT）"]
+    N1["主力机 / macOS Node\nHost (Codex CLI / Worktree)"]
+    N2["Windows + WSL2 Node\n隔离沙箱 · DeepSeek Harness"]
+    N3["Linux / 群晖 Docker 池\n每容器独立身份 · 标签亲和"]
   end
 
-  AGY & Web & CLI --> Kernel
+  AGY & Web & CLI --> Auth --> Planner & Sched & Ops
+  Sched --> Sup & Cron & Relay
   Kernel --> SQLite & OSS & Audit & Hook
   Relay <--> N1 & N2 & N3
 ```
@@ -62,43 +66,66 @@ flowchart TB
 
 ## 3. 核心机制说明
 
-### 3.1 强弱模型协同、截断自动续写与热路由 (`aimp-model`)
-- **三档路由与自动升级**：支持 `Weak` / `Medium` / `Strong` 分层配置与同档位主备容灾；弱模型输出未通过校验或监管者裁决 `Escalate` 时，自动携带失败诊断向高档模型升级重试。
-- **推理模型与截断自愈**：针对推理模型（如 `deepseek-reasoner`）自动放宽 `max_tokens` 至 `32_768` 并省略不支持的参数；检测 `finish_reason == "length"` 时自动触发最多 **3 跳无缝续写（Auto-Continuation）**，同时受 `max_tokens_budget` 硬上限保护。
-- **上游上下文浓缩（SPEC Compaction）**：多阶段 DAG 传递上游产物时自动头尾浓缩，防止下游 Token 雪球式膨胀。
-- **免重启热同步 & 真实余额监控**：支持在运维页直接热切换任意档位协议/模型/BaseURL，并通过 `KernelToNode::UpdateModelTier` 同步给持有专属凭据且获该主档位授权的在线节点；内置 DeepSeek `/user/balance` 与 OpenRouter `/api/v1/auth/key` 真实账户余额查询与低余额告警。
+### 3.1 Web 端口与 WS 端口分离 (`api.rs` + `engine.rs` + `aimp-cli`)
+- **单端口兼容与双端口解耦**：
+  - 未配置 `ws_bind` 时，`try_build_router_with_rbac` 在同一监听端口提供全部 HTTP 与 WebSocket 路由；
+  - 配置 `[kernel].ws_bind`、`AIMP_WS_BIND` 或 `--ws-bind` 后，`try_build_split_routers_with_rbac` 构建两个共享同一份 `Arc<AuthPolicy>` 的独立路由器：
+    - **Web 端口（`bind`）**：仅提供 Web 控制台 `/`、`/health` 与 `/api/v1/*`，请求 `/ws/node` 或 `/ws/logs` 返回 `404`；
+    - **WS 端口（`ws_bind`）**：仅提供 `/ws/node`、`/ws/logs` 与 `/health`，请求 `/api/v1/*` 返回 `404`。
+- **同域 Cookie 共享与前端自动发现**：浏览器在同一主机名下访问 `http://host:7070` 登录获得的 `aimp_session` Cookie 自动携带至 `ws://host:7071/ws/logs`；`/api/v1/auth/status`、`/api/v1/overview` 与 `/api/v1/nodes/join-command` 返回 `ws_port` / `ws_separated`，前端日志流、节点接入示例和 `--with-local-node` 均自动指向独立 WS 端口。
 
-### 3.2 混合 Worker 与自动化测试门禁 (`aimp-node` + `aimp-model`)
-1. **`LlmApiWorker`**：支持 2 轮 Supervisor 自动返工与升级。
-2. **`AgenticCodingWorker`**：多轮工具调用自主编码（读写文件、列目录、删多余产物、跑命令），支持目录作用域防越界。
-3. **`CliPtyWorker`（`portable-pty`）**：在真实 Windows ConPTY / POSIX PTY 中托管外部 Coding Agent CLI（如 **Codex CLI** / Claude Code / Gemini CLI），自动捕获审批提示并提交 Supervisor 裁决。
-4. **`verify_commands` 前置测试门禁**：进入 Git Merge Gate 之前，自动在隔离 Worktree / 容器中执行验收命令（如 `cargo test`、`pytest`、`npm test`）；任一失败自动把完整 `stdout/stderr` 注入下一轮返工提示，驱动 `CodingAgent` 自愈重跑，全部通过后附带 `[verify_gate PASS]` 凭证才放行合并。
+### 3.2 强弱模型协同、截断自愈与热路由 (`aimp-model`)
+- **四档路由与自动升级**：支持 `Supervisor` / `Weak` / `Medium` / `Strong` 独立配置与主备容灾链；弱模型输出未通过校验或监管者裁决 `Escalate` 时自动携诊断升档重试。
+- **推理模型与截断续写**：针对推理模型（如 `deepseek-reasoner`）自动放宽 `max_tokens` 至 `32_768`；检测到 `finish_reason == "length"` 自动触发最多 **3 跳无缝续写**，受 `max_tokens_budget` 保护。
+- **按授权同步与真实余额探针**：Web 端支持 8 厂商一键预设、在线测速与可选原地回写 `aimp.toml`（`std::fs::write` 兼容 Docker 单文件挂载）；通过 `KernelToNode::UpdateModelTier` 仅向持有专属凭据且获该主档位授权的节点同步密钥。
 
-### 3.3 控制面 / 数据面分离、通用多文件打包与产物中心 (`object_store.rs` + `artifacts.rs` + `engine.rs`)
-- **纯 Rust 签名对象存储**：内置 RFC 2104 `HMAC-SHA256`，原生同时支持 **S3/MinIO/NAS Silo/R2 (`AWS4-HMAC-SHA256`)**、**阿里云 OSS (`OSS4-HMAC-SHA256`)**、本地/SMB 目录，以及 **`hybrid` 双写容灾模式**（任一端临时失联自动读写降级）。
-- **通用多文件 / 二进制跨机采集与纯 Rust UTF-8 ZIP 归档**：
-  - NodeAgent 在任务执行前拍下工作目录轻量快照，任务成功且临时容器/Worktree 回收前，自动采集所有新增/修改的真实文件（源码、配置、图片、二进制构建产物，自动过滤 `.git/`、`target/`、`node_modules/` 等噪音目录）并随 `ProcessUpdate` 回传内核。
-  - Kernel 端将每个真实文件按相对路径写入 `ObjectStore`（`<folder>/files/<rel_path>`），并用零依赖纯 Rust **PKZIP 2.0 归档器**（IEEE CRC-32 + UTF-8 文件名标志 `0x0800`）生成 `<task>_bundle.zip` 存入 OSS；同时开放 `GET /api/v1/processes/:id/files`、`/files/raw`、`/bundle.zip` 与整张任务图 `GET /api/v1/graphs/:id/bundle.zip` 一键下载接口。
-- **SQLite 极致瘦身**：完成产物自动落盘对象存储，SQLite 仅存元数据、文件清单与 `<=240` 字预览；提供 `POST /api/v1/storage/migrate-db` 一键迁移历史大字段并执行 `VACUUM`。
-- **产物中心与版本对比**：Web「产物中心」提供 **文件产物浏览器**（支持任意文件在线源码/图片/Markdown 预览、单文件下载与 `.zip` 打包）和 **版本对比工作台**（`GET /api/v1/assets` 自动归一化 `v1 / v2 / v3`，`POST /api/v1/assets/diff` 按需拉取计算行级 LCS Diff 并支持 `v2+` 增量续跑）。
+### 3.3 混合 Worker、测试门禁与两级额度自愈 (`aimp-node`)
+1. **`LlmApiWorker` / `AgenticCodingWorker` / `CliPtyWorker`**：分别覆盖纯推理、多轮工具循环编码与真实 ConPTY/PTY 托管外部 CLI（Codex / Claude Code / Gemini CLI）。
+2. **`verify_commands` 自动测试门禁**：合并前在隔离 Worktree / 容器中运行验收命令，失败自动把 `stdout/stderr` 注入返工提示，通过并附带 `[verify_gate PASS]` 才放行合并。
+3. **两级额度防线**：
+   - **一级（CLI 原地交棒）**：`CliPtyWorker` 清洗 ANSI 后命中配额上限关键词时，保留当前 Git Worktree 半成品原地切换为 `AgenticCodingWorker`（DeepSeek / Ollama）续跑。
+   - **二级（`PausedQuota` 休眠与复活）**：全线耗尽时转入持久化 `PausedQuota`，立即释放租约与容器并推送 Webhook；15s 调度器与 60s 余额探针在恢复后自动原地唤醒。
 
-### 3.4 额度自愈（CLI 原地交棒 + `PausedQuota` 休眠复活）
-- **一级防线（CLI 撞墙原地交棒）**：`CliPtyWorker` 输出中检测到配额上限（经 ANSI 清理后匹配 `usage limit`、`HTTP 429`、`HTTP 402` 等）时，保留当前 Git Worktree 内已写入的半成品代码，原地切换为 `AgenticCodingWorker`（背后由 DeepSeek / Ollama 接力完成剩余工作并合并）。
-- **二级防线（`PausedQuota` 休眠与自动复活）**：全线模型均耗尽时转入非终态 `ProcessState::PausedQuota`（跨重启持久化），立即释放租约锁与临时容器并推送 Webhook；15 秒后台调度器在冷却到期或 60 秒余额探针检测到上游恢复 `Available` 时全自动唤醒续跑。
+### 3.4 多用户权限、用户组模板与优先级预留调度 (`auth/` + `engine/quota.rs` + `engine.rs`)
+- **四角色 RBAC 与目录合并**：支持 `Admin`、`ReadOnly`、`Supervisor`、`Node` 四类身份；`auth/directory.rs` 将 TOML 配置与 SQLite `meta.supervisor_directory_v1` 合并管理，随机生成 `HttpOnly` 会话并按账号 `generation` 实现修改权限即时踢下线。
+- **用户组与权限模板 (`auth/groups.rs`)**：模板组持久化于 SQLite `meta.supervisor_groups_v1`，支持内置 3 套推荐模板、自定义 CRUD、修改时一键同步全部成员，以及多选用户批量套用模板与批量启停（`/api/v1/admin/groups`）。
+- **优先级与按节点能力预留**：
+  - `SupervisorLimits` 支持 `priority`（`-100..=100`）、`reserved_slots`、`reserved_docker_cpu_millis` 与 `reserved_docker_memory_mb`。
+  - `schedule_ready_tasks` 按有效优先级分桶（高优优先派发；同级内保留 `cursor` 轮转公平队列，系统任务默认 `0` 级，同样遵守预留）。
+  - `engine/reservations.rs` 为账号与可用节点建立二分图。派发前后分别计算可分配的预留槽位、Docker CPU 和内存，抵扣提交者本次使用的预留。重叠授权范围共享同一份节点容量。三个维度独立核算，具体任务还要满足自身标签及运行时条件。
+- **节点运维与 Worker 限额 (`engine/fleet.rs` + `aimp-proto/src/resources.rs`)**：节点凭据与维护状态（`active` / `maintenance` / `disabled`）按节点名持久化于 `meta.node_registry_v1`，调度锁下复核凭据版本；受限 Worker 的 Docker 预留与 60s 滑动窗口模型许可（`worker_permits`）跨节点跨重启生效。
 
-### 3.5 Web 管理密码门禁、多角色 RBAC 与防篡改审计 (`api.rs` + `aimp-supervisor`)
-- **执行授权**。Kernel 按图的所有者构造 `ExecutionScope`，提交和派发时检查 `WorkerAccess`。调度器按节点名、已注册模型、运行环境和标签选取可用节点。Worker 在创建目录前复核授权，模型路由在每次调用时保留授权端点并共享原有 RPM 计数。节点口令可绑定到稳定的名称。详见[节点授权与工作区](DEPLOYMENT.md#节点授权与独立工作区)。
-- **节点运维**。登录凭据和调度器共享 `engine/fleet.rs` 的节点目录。身份与维护策略按节点名持久化，实际执行和心跳按临时会话 ID 隔离。WebSocket 注册在调度锁下复核凭据版本。停用前同时检查上报槽位和已分配进程。维护节点不计入可派发空位，选定执行节点时也会再次排除。节点离线告警有 10 秒重连宽限期。详见[节点运维](DEPLOYMENT.md#节点运维与维护模式)。
-- **多用户调度**。调度锁保护最近一次成功派发的账号和进程分配。每个账号每轮派发一个可执行进程，系统任务共享一个队列。节点心跳以 Kernel 已分配进程数为下限。并发按进程状态计算，在线等待审批占用槽位，审批会话中断和上游配额休眠释放槽位。
-- **跨节点工作区**。`engine/workspace_sync.rs` 在调度时按图所有者和项目名查找最新成功版本，并识别正在使用的工作区。SQLite 的进程 JSON 保留版本、摘要和对象引用。Worker 在独立临时目录里恢复，成功时回传文件集，配额休眠时回传私有进度。Kernel 管理对象存储，下载时核对摘要，按进程尝试次数过滤过期回传。详见[同步与恢复](DEPLOYMENT.md#跨节点工作区同步)。
-- **Worker 资源**。每轮调度从已分配的进程重建账号和节点的 Docker 预留，成功派发后立即计入本轮。Kernel 和 Worker 共用 `aimp-proto/src/resources.rs` 的任务和交付物检查。受限 Worker 每次通过内置路由调用模型前，经 WebSocket 发送 `ModelPermitRequest`。Kernel 根据当前进程和连接查找所有者，在 SQLite v6 的 `worker_permits` 表中写入许可时间后再回复。详见[配置示例](DEPLOYMENT.md#按账号限制-worker-资源)。
-- **中断恢复**。SQLite v5 增加 `pending_approvals` 和 `milestone_projects`。进程和审批一起提交，阶段与任务图一起提交。Kernel 对中断审批等待人工选择，对未完成的阶段定期复查。节点通过双向心跳检测中断，连接标识隔离新旧会话。详见[恢复与密钥说明](DEPLOYMENT.md#故障恢复与节点密钥)。
-- **用量归属**。SQLite 从 v4 起在 `usage_ledger` 保存账号 ID。`engine/quota.rs` 从账本恢复 UTC 月度索引，按进程记录计算交付物容量。并发上限约束派发，月度和容量阈值在记账后约束新提交、新规划和后续派发。详见[配额说明](DEPLOYMENT.md#按账号分配计算资源)。
-- **外部 Supervisor 账号与权限**。每个 `[[kernel.supervisors]]` 对应一个稳定 ID。任务图的 `owner_id` 由认证结果决定，子进程和产物通过图继承归属。里程碑推进、迭代、批量唤醒、日志流和费用统计遵守同一范围。全局只读观察者可跨用户查看数据。
-- Web 登录使用随机 `HttpOnly; SameSite=Strict` 会话，退出后服务端撤销。单独配置的节点口令只允许连接节点中继。参见[部署与权限说明](DEPLOYMENT.md#5-为每个外部-supervisor-分配独立账号)。
-- **SHA-256 哈希链**：所有调度、锁获取、监管裁决、模型调用与进程终态事件串联写入 `aimp-audit.jsonl`，可通过 `aimp audit verify` 离线校验防篡改。
+### 3.5 控制面 / 数据面分离、用户独立 NAS 存储配额与跨节点工作区 (`object_store.rs` + `workspace_sync.rs` + `governance.rs`)
+- **用户级命名空间隔离**：
+  - Supervisor 交付物与真实文件归档至 `users/<user_id>/deliverables/<graph>_<title>/...`；
+  - 跨节点同步工作区快照归档至 `users/<user_id>/workspaces/v1/<blob_id>.json`（兼容读取历史 `_aimp_workspaces/v1/` 路径）；
+  - 系统/管理员任务保留原有根前缀路径，向后完全兼容。
+- **NAS 容量双层硬限额与清理**：
+  - `AccountQuota` 与 `UserStorageUsage` 按记录计量交付物与去重快照。新写入会计入 HTML、ZIP 和快照 JSON。旧记录保留原计量值。
+  - 配置 `max_storage_bytes` 后，同时在**任务准入层**（`QuotaExceeded("max_storage_bytes")`）与**对象存储写入前**实施硬拦截，超限时写入 `StorageQuotaExceeded` 审计事件；
+  - 通过 `GET /api/v1/storage/users` 查看各用户空间水位，`POST /api/v1/storage/users/:user_id/purge` 先确认对象删除，再事务提交进程记录与 `UserStoragePurged` 事件。失败对象保留引用以便重试。网络等待期间不占用调度锁。
+- **通用多文件采集与纯 Rust ZIP**：NodeAgent 在回收容器/Worktree 前采集新增/修改真实文件（过滤 `.git`、`target`、`node_modules`、密钥等），Kernel 用纯 Rust PKZIP 2.0 Store（IEEE CRC-32 + UTF-8 Flag `0x0800`）打包 `_bundle.zip` 并提供单文件/整图下载与 `v1 vs v2` LCS Diff。
 
-### 3.6 Antigravity 原生插件 v0.2 与 SEP-1865 三页签交互侧边栏 (`aimp-mcp` + `plugins/aimp/`)
-- `aimp mcp serve` 使用独立的 `AIMP_SUPERVISOR_TOKEN` 或显式指定的凭据。调用 `aimp_whoami` 核对身份。
-- 暴露 **17 个标准 MCP 工具**（含 `aimp_resume_paused_quota`）与 **3 个资源**（含 `ui://aimp/monitor.html`，MIME `text/html;profile=mcp-app`，`hideFloatingComposer: true`）。
-- 侧边栏升级为 **3 页签交互应用**（`集群总览` / `审批与休眠` / `快捷下发`），支持在 Antigravity 内直接批准/驳回待审请求、一键唤醒 `PausedQuota` 休眠任务、一句话快捷下发多小组任务，以及通过 `com.google.antigravity/toggle-aux-pane` 一键在侧边栏打开完整 Web 工作台。
+### 3.6 系统管理审计中心与防篡改哈希链 (`aimp-supervisor` + `engine/governance.rs`)
+- 账号与模板变更、节点策略、手动存储清理将管理事件与状态一起提交到 SQLite。`governance_outbox` 在写入 JSONL 后确认，重复投递按含唯一版本号或操作 ID 的事件去重。账本写入失败时管理台提示待补记。权限事件包含授权前后值，不含签发令牌或其摘要。
+- **全覆盖治理事件**：所有账号变更、用户组模板变更（`PermissionGroupChanged`）、系统热配置（`ConfigChanged`）、节点策略与离线（`NodePolicyChanged` / `NodeOffline`）、模型调用与升档、存储超限/清理/对账（`StorageQuotaExceeded` / `UserStoragePurged` / `StorageReconciled`）、控制面备份（`ControlPlaneBackupCreated`）及任务调度事件均串联写入 `aimp-audit.jsonl` 的 SHA-256 哈希链。
+- **结构化查询与资源账单**：
+  - `GET /api/v1/audit` 支持按 `category`（`permissions` / `nodes` / `resources` / `storage` / `tasks`）、`actor`、`user_id`、`kind`、`since`、`until`、`q`、`limit` 组合过滤；
+  - `GET /api/v1/audit/summary` 返回哈希链完整性状态、5 维分类计数、近期关键治理变更及按用户聚合的月度 Token / 费用 / 调用次数 / NAS 空间消耗账单；前端审计中心支持一键导出 CSV 与 JSON。
+
+### 3.7 Antigravity 原生插件 v0.2 与 SEP-1865 三页签侧边栏 (`aimp-mcp` + `plugins/aimp/`)
+- `aimp mcp serve` 使用显式 `--auth-token`、`--config` + `--supervisor` 或 `AIMP_SUPERVISOR_TOKEN` 鉴权，绝不隐式提权。
+- 暴露 **17 个标准 MCP 工具**（含 `aimp_whoami`、`aimp_resume_paused_quota` 等）与 **3 个资源**（含 `ui://aimp/monitor.html`，MIME `text/html;profile=mcp-app`，`hideFloatingComposer: true`），在 Antigravity 侧边栏提供 `集群总览` / `审批与休眠` / `快捷下发` 3 页签交互与一键唤起 Web 工作台。
+
+### 3.8 集群运维、灾备恢复与可观测性 (`deploy_wizard.rs` + `reconcile.rs` + `backup.rs` + `monitor.rs`)
+- **集群部署向导 (`engine/deploy_wizard.rs`)**：提供 `GET /api/v1/cluster/deploy-wizard/presets` 与 `POST /api/v1/cluster/deploy-wizard`，内置 5 套异构机器预设（`win_main`、`macos`、`linux_docker_pool`、`win_wsl`、`pi_synology_kernel`），自动感知 `ws_bind` 独立端口并输出带占位符的 `aimp-worker.toml` / `docker-compose.yml`、各平台启动命令与检查清单（全程零真实密钥）。
+- **跨机断线迁移与旧代次围栏 (`failover_tests.rs`)**：节点失联时自动排除 `maintenance` / `disabled` 节点，将进程重排到健康节点并从对象存储恢复同账号受管工作区（核验 SHA-256）；断线节点重连后携带旧会话代次的结果更新会被内核围栏拦截，防止覆盖已迁移进程或新工作区。
+- **NAS 自动对账**每 15 分钟只读扫描。`object_store.rs` 解析并校验完整的分页列表，Hybrid 要求两侧成功。`engine/reconcile.rs` 在维护锁内重新核对最新预览，仅删除已确认、无引用且归属明确的用户对象。监控摘要只返回计数。
+- **控制面备份**使用 SQLite `VACUUM INTO`。已鉴权管理员可在线创建，CLI 创建和恢复使用 `.aimp-lock` 独占锁。`engine/backup.rs` 核对 ZIP 目录及 CRC、完整文件清单、SHA-256、数据库完整性和记录数、审计链及链头；恢复先暂存，覆盖时保留 `*.pre-restore.*` 现场并在失败时尝试回滚。明文 `.zip` 不含外部数据亦不加密，生产环境应启用 3.9 节所述的 AES-256-GCM `.aimpbak` 加密归档。
+- **集群监控聚合与分级告警 (`engine/monitor.rs`)**：`GET /api/v1/monitor/summary` 一次性汇总全局健康度（`healthy` / `degraded` / `critical`）、全集群节点遥测矩阵、按用户聚合的并发/月度/NAS 资源水位、最近一次对账/备份状态，以及按严重级别排序的异常告警流（离线节点、高 CPU/内存负载、账号配额或 NAS 容量超限、`PausedQuota` 休眠、待审批/断线审批、审计链异常、存储对账失败或漂移、自动加密备份失败、上游模型低余额/欠费）。
+
+### 3.9 托管 Worker 升级、定时加密备份与用户资源计量 (`operations.rs` + `vault.rs` + `managed.rs` + `governance.rs`)
+- **策略持久化与事务审计 (`engine/operations.rs`)**：将目标 Worker 版本、定时备份周期（1–720 小时）、保留份数（1–365）与自动备份轮换历史持久化到 SQLite `meta.operations_v1`，变更带乐观锁 `revision` 并与管理审计待写事件（`ConfigChanged`）同事务提交。`/api/v1/admin/operations` 与 `/api/v1/admin/backups/run` 仅面向已启用鉴权的管理员。
+- **Ed25519 签名托管安装与排空切换 (`aimp-cli/src/managed.rs`)**：发布机离线生成 Ed25519 密钥对（`aimp node keygen`）并签发平台二进制与 `worker.sig`（签名绑定 `aimp-worker-v1` + 平台 + 正式三段版本号 + 二进制 SHA-256）；Worker 端本地启动器（`aimp node managed`）仅信任本地固定公钥，每 15 秒携带独立节点令牌与托管会话 ID 轮询 `POST /api/v1/worker/update`。候选新版本通过签名、平台及 `--version` 自检后，内核为该会话设置最长 90 秒的升级排空窗口（`upgrade_until`），调度器与预留计算均排除排空中会话，待在途进程与审批归零后放行切换；若新进程未完成注册即退出，启动器自动回退上一版本。控制面绝不接受远程脚本、可执行路径或签名私钥。
+- **AES-256-GCM 加密封装与安全轮换 (`engine/vault.rs` + `engine/operations.rs`)**：通过 `ring` 将归档封装为 `AIMPBK01` 认证头（AAD）+ 96-bit 随机 nonce + AES-256-GCM 密文（`.aimpbak`），解密验证通过后才解包校验。256-bit 密钥仅从控制面环境 `AIMP_BACKUP_KEY_FILE` 或 `AIMP_BACKUP_KEY` 读取，不写入 SQLite、API 或审计链。后台调度器每 15 秒检查到期时间（失败后 5 分钟退避重试），自动备份强制加密，新密文读回验签后仅轮换本控制面登记且同密钥可解的本地历史自动副本，不误删手动备份、陌生文件、损坏副本或远端 NAS 对象。
+- **Supervisor 用户资源看板 (`engine/governance.rs` + `ResourcesPage.tsx`)**：`GET /api/v1/resources/users` 与审计中心共用同一套 `UserResourceConsumption` 聚合逻辑，输出各用户实时槽位/预留、占用节点数、排队/待批/休眠数、Docker 已分配额度、交付物与工作区存储字节，以及 UTC 当月模型调用、输入/输出 Token、估算费用与完成/失败/终止任务数；鉴权层对 Supervisor 强制按当前账号作用域过滤，管理员与只读观察者可查看全局。

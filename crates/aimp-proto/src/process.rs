@@ -89,6 +89,10 @@ impl Default for NodeMetrics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_version: Option<String>,
+    #[serde(default)]
+    pub managed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maintenance: bool,
     pub node_id: NodeId,
@@ -262,6 +266,11 @@ pub struct ProcessRecord {
     /// Optional pointer to the complete ZIP bundle of real files produced by this process.
     #[serde(default)]
     pub artifact_bundle_uri: Option<String>,
+    /// Encoded sizes of additional stored objects. Older records have no measurements.
+    #[serde(default)]
+    pub artifact_bundle_bytes: u64,
+    #[serde(default)]
+    pub html_artifact_bytes: u64,
     /// Manifest of real files (source code, configs, images, binaries, reports) archived for this process.
     #[serde(default)]
     pub artifact_files: Vec<ArtifactFileEntry>,

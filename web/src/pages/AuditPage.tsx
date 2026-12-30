@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -37,6 +37,8 @@ const kindLabels: Record<string, { title: string; category: AuditCategory }> = {
   model_escalated: { title: '模型档位升级', category: 'resources' },
   storage_quota_exceeded: { title: 'NAS 存储配额超限拦截', category: 'storage' },
   user_storage_purged: { title: '用户存储空间清理', category: 'storage' },
+  storage_reconciled: { title: 'NAS 自动对账与孤立清理', category: 'storage' },
+  control_plane_backup_created: { title: '控制面备份快照创建', category: 'storage' },
   graph_submitted: { title: '任务图提交', category: 'tasks' },
   task_scheduled: { title: '任务调度派发', category: 'tasks' },
   process_spawned: { title: '进程启动', category: 'tasks' },
@@ -67,7 +69,11 @@ function summarizeEvent(ev: Record<string, unknown>): string {
     case 'storage_quota_exceeded':
       return `用户 ${ev.user_id} (${ev.resource}) 已用 ${fmtBytes(Number(ev.used_bytes || 0))} + 写入 ${fmtBytes(Number(ev.incoming_bytes || 0))} > 上限 ${fmtBytes(Number(ev.limit_bytes || 0))}`;
     case 'user_storage_purged':
-      return `用户 ${ev.user_id} 清理 ${ev.deleted_objects} 个对象，释放 ${fmtBytes(Number(ev.reclaimed_bytes || 0))}`;
+      return `用户 ${ev.user_id} 已删除 ${ev.deleted_objects} 个对象，释放 ${fmtBytes(Number(ev.reclaimed_bytes || 0))}${ev.failed_objects ? `，另有 ${ev.failed_objects} 个删除失败` : ''}`;
+    case 'storage_reconciled':
+      return `扫描 ${ev.scanned_objects} 对象 · 孤立 ${ev.orphaned_objects} · 缺失 ${ev.missing_references} · 清理 ${ev.pruned_objects}（释放 ${fmtBytes(Number(ev.reclaimed_bytes || 0))}）`;
+    case 'control_plane_backup_created':
+      return `备份 ${ev.filename}（${fmtBytes(Number(ev.size_bytes || 0))}）${ev.uploaded_to_oss ? ' · 已同步至 NAS/OSS' : ''}`;
     case 'model_invoked':
       return `${ev.provider}/${ev.model} (${ev.tier}) · prompt ${ev.prompt_tokens} + completion ${ev.completion_tokens} tok · ${ev.latency_ms}ms`;
     default:
@@ -76,7 +82,7 @@ function summarizeEvent(ev: Record<string, unknown>): string {
 }
 
 export const AuditPage: React.FC = () => {
-  const { logs, wsConnected, clearLogs, audit: fallbackAudit, overview } = useAimp();
+  const { logs, wsConnected, clearLogs } = useAimp();
   const [tab, setTab] = useState<'governance' | 'consumption' | 'logs'>('governance');
 
   const [summary, setSummary] = useState<AuditCenterSummary | null>(null);
@@ -90,29 +96,47 @@ export const AuditPage: React.FC = () => {
 
   const [logFilter, setLogFilter] = useState('');
 
+  const [exporting, setExporting] = useState(false);
+  const [notice, setNotice] = useState('');
+  const request = useRef<AbortController>();
+  const filters = new URLSearchParams();
+  if (category !== 'all') filters.set('category', category);
+  if (actorFilter.trim()) filters.set('actor', actorFilter.trim());
+  if (userFilter.trim()) filters.set('user_id', userFilter.trim());
+  if (searchText.trim()) filters.set('q', searchText.trim());
+  const query = filters.toString();
+
   const fetchAuditCenter = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     setLoading(true);
+    setNotice('');
     try {
-      const params = new URLSearchParams({ limit: '200' });
-      if (category !== 'all') params.set('category', category);
-      if (actorFilter.trim()) params.set('actor', actorFilter.trim());
-      if (userFilter.trim()) params.set('user_id', userFilter.trim());
-      if (searchText.trim()) params.set('q', searchText.trim());
-      const [sum, list] = await Promise.all([
-        apiJson<AuditCenterSummary>('/api/v1/audit/summary'),
-        apiJson<AuditRecord[]>(`/api/v1/audit?${params.toString()}`),
-      ]);
+      const sum = await apiJson<AuditCenterSummary>('/api/v1/audit/summary', { signal });
+      const list = await apiJson<AuditRecord[]>(`/api/v1/audit?limit=200&${query}`, { signal });
+      if (signal.aborted) return;
       setSummary(sum);
-      setRecords(Array.isArray(list) ? list : []);
+      setRecords(list);
     } catch {
-      setRecords(fallbackAudit);
+      if (signal.aborted) return;
+      setRecords([]);
+      setSummary(null);
+      setNotice('审计记录加载失败，请检查连接后刷新。');
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [category, actorFilter, userFilter, searchText, fallbackAudit]);
+  }, [query]);
 
   useEffect(() => {
-    void fetchAuditCenter();
+    setRecords([]);
+    setLoading(true);
+    const timer = window.setTimeout(() => void fetchAuditCenter(), 180);
+    return () => {
+      clearTimeout(timer);
+      request.current?.abort();
+    };
   }, [fetchAuditCenter]);
 
   const displayedAudit = records.slice().reverse();
@@ -123,18 +147,38 @@ export const AuditPage: React.FC = () => {
     return `${l.stream} ${l.task_id || ''} ${l.line}`.toLowerCase().includes(q);
   });
 
-  const exportFile = (format: 'json' | 'csv') => {
+  const exportFile = async (format: 'json' | 'csv') => {
+    setExporting(true);
+    setNotice('');
+    try {
+      // The timeline is capped; an export uses the complete filtered API result.
+      const rows = await apiJson<AuditRecord[]>(`/api/v1/audit?${query}`);
+      if (!Array.isArray(rows)) throw new Error();
+      download(rows, format);
+      setNotice(`已导出 ${rows.length} 条记录。`);
+    } catch {
+      setNotice('导出失败，请重新尝试。');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const download = (rows: AuditRecord[], format: 'json' | 'csv') => {
     let content = '';
     let mime = 'application/json;charset=utf-8';
     let ext = 'json';
     if (format === 'json') {
-      content = JSON.stringify(displayedAudit, null, 2);
+      content = JSON.stringify(rows, null, 2);
     } else {
       mime = 'text/csv;charset=utf-8';
       ext = 'csv';
-      const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-      const header = ['seq', 'timestamp', 'actor', 'kind', 'summary', 'task_id', 'entry_hash'].join(',');
-      const lines = displayedAudit.map((r) => [
+      const esc = (v: unknown) => {
+        const value = String(v ?? '');
+        const safe = /^\s*[=+@-]/.test(value) ? "'" + value : value;
+        return `"${safe.replace(/"/g, '""')}"`;
+      };
+      const header = ['seq', 'timestamp', 'actor', 'kind', 'summary', 'task_id', 'entry_hash', 'graph_id', 'prev_hash', 'event_json'].join(',');
+      const lines = rows.map((r) => [
         r.seq,
         r.timestamp,
         r.actor,
@@ -142,6 +186,9 @@ export const AuditPage: React.FC = () => {
         summarizeEvent(r.event),
         r.task_id || '',
         r.entry_hash,
+        r.graph_id || '',
+        r.prev_hash,
+        JSON.stringify(r.event),
       ].map(esc).join(','));
       content = `\uFEFF${header}\n${lines.join('\n')}`;
     }
@@ -154,10 +201,13 @@ export const AuditPage: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const verified = summary ? summary.audit_verified : overview?.audit_verified !== false;
+  const verified = summary?.audit_verified;
 
   return (
     <div className="space-y-5">
+      {summary?.audit_pending && (
+        <div role="alert" className="ui-warning">部分管理操作已保存，正在等待写入审计文件。请检查磁盘和写入权限，恢复后刷新以补记。</div>
+      )}
       {/* Top KPI Cards */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
@@ -166,7 +216,7 @@ export const AuditPage: React.FC = () => {
             <ShieldCheck className={`h-4 w-4 ${verified ? 'text-emerald-500' : 'text-red-500'}`} />
           </div>
           <div className={`mt-1.5 text-lg font-bold ${verified ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-600'}`}>
-            {verified ? '校验完整' : '发现异常'}
+            {verified == null ? '等待校验' : verified ? '校验完整' : '发现异常'}
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-slate-400">总事件 {summary?.total_events ?? records.length}</div>
         </div>
@@ -212,7 +262,7 @@ export const AuditPage: React.FC = () => {
                 key={key as string}
                 type="button"
                 onClick={() => setTab(key as typeof tab)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                className={`inline-flex min-h-11 items-center gap-2 rounded-lg px-3.5 py-1.5 text-sm font-semibold transition ${
                   active
                     ? 'bg-white text-blue-700 shadow-xs dark:bg-slate-800 dark:text-blue-300'
                     : 'text-slate-600 dark:text-slate-400'
@@ -230,15 +280,17 @@ export const AuditPage: React.FC = () => {
             <>
               <button
                 type="button"
-                onClick={() => exportFile('csv')}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                disabled={exporting || loading || !summary || summary.audit_pending}
+                onClick={() => void exportFile('csv')}
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-semibold disabled:opacity-50 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
               >
                 <Download className="h-3.5 w-3.5" />导出 CSV
               </button>
               <button
                 type="button"
-                onClick={() => exportFile('json')}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                disabled={exporting || loading || !summary || summary.audit_pending}
+                onClick={() => void exportFile('json')}
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-semibold disabled:opacity-50 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
               >
                 <Download className="h-3.5 w-3.5" />导出 JSON
               </button>
@@ -248,7 +300,7 @@ export const AuditPage: React.FC = () => {
             type="button"
             onClick={() => void fetchAuditCenter()}
             disabled={loading}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-semibold disabled:opacity-50 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />刷新
           </button>
@@ -266,7 +318,7 @@ export const AuditPage: React.FC = () => {
                   key={cat}
                   type="button"
                   onClick={() => setCategory(cat)}
-                  className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                  className={`min-h-11 rounded-xl px-3 py-1 text-sm font-semibold transition ${
                     category === cat
                       ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
@@ -281,23 +333,27 @@ export const AuditPage: React.FC = () => {
                 value={userFilter}
                 onChange={(e) => setUserFilter(e.target.value)}
                 placeholder="按用户 ID 过滤"
-                className="w-32 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                className="min-h-11 w-36 max-w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
               />
               <input
                 value={actorFilter}
                 onChange={(e) => setActorFilter(e.target.value)}
                 placeholder="按操作者过滤"
-                className="w-32 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                className="min-h-11 w-36 max-w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
               />
               <input
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
                 placeholder="搜索事件关键词..."
-                className="w-44 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                className="min-h-11 w-52 max-w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
           </div>
 
+          <div role="status" className="flex flex-wrap justify-between gap-2 text-sm text-slate-600 dark:text-slate-300">
+            <span>{loading ? '正在加载…' : `显示最近 ${records.length} 条，导出包含全部匹配记录。`}</span>
+            <span>{exporting ? '正在导出…' : notice}</span>
+          </div>
           <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
             {displayedAudit.map((r) => {
               const kind = String(r.event.kind || 'event');
@@ -318,19 +374,20 @@ export const AuditPage: React.FC = () => {
                       <span className="text-xs font-bold text-slate-800 dark:text-slate-100">{meta.title}</span>
                       {r.task_id && <span className="font-mono text-[11px] text-blue-600 dark:text-blue-400">[{r.task_id}]</span>}
                     </div>
-                    <div className="flex items-center gap-2 font-mono text-[11px] text-slate-500">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-slate-500">
                       <span>操作者: {r.actor}</span>
                       <span>· {fmtTime(r.timestamp)}</span>
                       <button
                         type="button"
                         onClick={() => setExpandedSeq(expanded ? null : r.seq)}
-                        className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+                        aria-expanded={expanded}
+                        className="min-h-11 rounded-lg border border-slate-300 px-3 text-xs hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
                       >
-                        {expanded ? '收起' : '原始 JSON'}
+                        {expanded ? '收起' : r.event.changes ? '查看权限变更' : '原始 JSON'}
                       </button>
                     </div>
                   </div>
-                  <div className="mt-1.5 text-xs text-slate-600 dark:text-slate-300">{summarizeEvent(r.event)}</div>
+                  <div className="mt-1.5 break-words text-sm text-slate-600 dark:text-slate-300">{summarizeEvent(r.event)}</div>
                   {expanded && (
                     <pre className="mt-2 overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-200">
                       {JSON.stringify({ ...r, entry_hash_prefix: r.entry_hash.slice(0, 16) }, null, 2)}
@@ -339,7 +396,7 @@ export const AuditPage: React.FC = () => {
                 </div>
               );
             })}
-            {!displayedAudit.length && (
+            {!loading && !notice && !displayedAudit.length && (
               <div className="py-12 text-center text-xs text-slate-400">当前筛选条件下暂无审计记录。</div>
             )}
           </div>

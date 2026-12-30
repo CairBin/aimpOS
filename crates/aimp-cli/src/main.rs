@@ -1,6 +1,8 @@
+mod managed;
 use aimp_kernel::{
-    build_object_store, build_router, try_build_router_with_rbac, probe_object_store,
-    run_runtime_benchmark, AuthPolicy, DoctorCheck, DoctorStatus, KernelEngine,
+    build_object_store, build_router, probe_object_store, restore_backup_archive,
+    run_runtime_benchmark, try_build_router_with_rbac, try_build_split_routers_with_rbac,
+    verify_backup_archive_bytes, AuthPolicy, DoctorCheck, DoctorStatus, KernelEngine,
     RuntimeBenchRequest,
 };
 use aimp_mcp::{HttpKernelClient, McpServer};
@@ -113,8 +115,49 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Create, verify, or restore a consistent Control-Plane backup archive (SQLite + audit + schedules)
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
     /// Run a full local end-to-end showcase of all OS subsystems
     Demo,
+}
+
+#[derive(Subcommand)]
+enum BackupAction {
+    /// Generate a private backup key file. Keep a separate copy and set AIMP_BACKUP_KEY_FILE.
+    Keygen {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Create a backup from a stopped Kernel (use the authenticated Web console for live backups)
+    Create {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value_t = false)]
+        upload_to_oss: bool,
+        #[arg(long)]
+        encrypt: bool,
+    },
+    /// Verify ZIP CRC-32, manifest SHA-256, SQLite PRAGMA integrity_check, and audit hash chain
+    Verify {
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    /// Restore SQLite DB, audit ledger, schedules, and overrides from a verified backup archive
+    Restore {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -124,6 +167,9 @@ enum KernelAction {
         config: Option<PathBuf>,
         #[arg(long)]
         bind: Option<String>,
+        /// Optional dedicated WebSocket listen address for `/ws/node` & `/ws/logs` (e.g. `0.0.0.0:7071`)
+        #[arg(long)]
+        ws_bind: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
@@ -161,7 +207,20 @@ enum McpAction {
 
 #[derive(Subcommand)]
 enum NodeAction {
+    /// Generate the offline release signing key and the public key pinned on workers.
+    Keygen {
+        #[arg(long)]
+        private: PathBuf,
+        #[arg(long)]
+        public: PathBuf,
+    },
+    /// Publish this platform's executable and detached signature to the release share.
+    Publish(managed::Publish),
+    /// Install or run a signed worker, following the version chosen in the control plane.
+    Managed(managed::Options),
     Join {
+        #[arg(long, hide = true)]
+        managed_id: Option<Uuid>,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -208,7 +267,9 @@ async fn main() -> Result<()> {
     // Route logs to stderr so `aimp mcp serve` keeps stdout strictly valid JSON-RPC 2.0.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let cli = Cli::parse();
@@ -218,6 +279,7 @@ async fn main() -> Result<()> {
                 KernelAction::Serve {
                     config,
                     bind,
+                    ws_bind,
                     db,
                     audit,
                     supervisor_model,
@@ -229,6 +291,9 @@ async fn main() -> Result<()> {
         } => {
             let (cfg, loaded_from) = AimpConfig::load_optional(config.as_deref())?;
             let bind_addr = bind.unwrap_or_else(|| cfg.kernel.bind.clone());
+            let ws_bind_addr = ws_bind
+                .or_else(|| cfg.kernel.resolve_ws_bind())
+                .filter(|v| !v.trim().is_empty() && v.trim() != bind_addr.trim());
             let db_path = db.unwrap_or_else(|| PathBuf::from(&cfg.kernel.db));
             let audit_path = audit.unwrap_or_else(|| PathBuf::from(&cfg.kernel.audit));
             let resolved_token = admin_password
@@ -253,11 +318,21 @@ async fn main() -> Result<()> {
                 );
             }
             if !auth_policy.is_protected() {
-                let local = bind_addr
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|addr| addr.ip().is_loopback())
-                    || bind_addr.starts_with("localhost:");
-                anyhow::ensure!(local, "refusing an unauthenticated LAN listener; configure AIMP_ADMIN_PASSWORD or bind to loopback");
+                let is_loopback = |addr: &str| {
+                    addr.parse::<std::net::SocketAddr>()
+                        .is_ok_and(|a| a.ip().is_loopback())
+                        || addr.starts_with("localhost:")
+                };
+                anyhow::ensure!(
+                    is_loopback(&bind_addr),
+                    "refusing an unauthenticated LAN listener; configure AIMP_ADMIN_PASSWORD or bind to loopback"
+                );
+                if let Some(ref ws_a) = ws_bind_addr {
+                    anyhow::ensure!(
+                        is_loopback(ws_a),
+                        "refusing an unauthenticated LAN WebSocket listener; configure AIMP_ADMIN_PASSWORD or bind ws_bind to loopback"
+                    );
+                }
             }
 
             let (sup_provider, cfg_sup_model) = cfg.build_supervisor_provider();
@@ -273,14 +348,41 @@ async fn main() -> Result<()> {
             let active_sup_model = engine.current_supervisor_model();
             let active_sup_live = engine.current_strong_provider().is_some();
             let auth_protected = auth_policy.is_protected();
-            let app = try_build_router_with_rbac(engine.clone(), auth_policy).map_err(anyhow::Error::msg)?;
+
+            let (web_app, ws_server) = if let Some(ref ws_addr) = ws_bind_addr {
+                let (web, ws) = try_build_split_routers_with_rbac(engine.clone(), auth_policy)
+                    .map_err(anyhow::Error::msg)?;
+                let ws_listener = TcpListener::bind(ws_addr).await?;
+                (web, Some((ws_listener, ws)))
+            } else {
+                let combined = try_build_router_with_rbac(engine.clone(), auth_policy)
+                    .map_err(anyhow::Error::msg)?;
+                (combined, None)
+            };
+
             let listener = TcpListener::bind(&bind_addr).await?;
             let actual_addr = listener.local_addr()?;
+            let actual_ws_addr = match &ws_server {
+                Some((ws_l, _)) => Some(ws_l.local_addr()?),
+                None => None,
+            };
             engine.set_runtime_endpoint_info(actual_addr.to_string(), auth_protected);
+            engine.set_runtime_ws_endpoint(actual_ws_addr.map(|a| a.to_string()));
             let _scheduler_handle = engine.spawn_background_scheduler();
 
+            let ws_display_addr = actual_ws_addr.unwrap_or(actual_addr);
             println!("AIMP Kernel Console: http://{actual_addr}/");
-            println!("AIMP Node Relay WS : ws://{actual_addr}/ws/node");
+            println!(
+                "AIMP Node Relay WS : ws://{ws_display_addr}/ws/node{}",
+                if actual_ws_addr.is_some() {
+                    " (dedicated WS port)"
+                } else {
+                    ""
+                }
+            );
+            if let Some(ws_a) = actual_ws_addr {
+                println!("AIMP Live Logs WS  : ws://{ws_a}/ws/logs (dedicated WS port)");
+            }
             println!("SQLite State Store : {}", db_path.display());
             println!("Object Storage     : {storage_label}");
             println!("Audit Ledger       : {}", audit_path.display());
@@ -322,7 +424,7 @@ async fn main() -> Result<()> {
                 }
                 let mut node_cfg = NodeConfig::default_local(
                     cfg.node.name.clone(),
-                    format!("ws://{actual_addr}/ws/node"),
+                    format!("ws://{ws_display_addr}/ws/node"),
                 );
                 node_cfg.auth_token = node_token;
                 if !cfg.node.runtimes.is_empty() {
@@ -334,14 +436,24 @@ async fn main() -> Result<()> {
                 node_cfg.max_processes = cfg.node.max_processes;
                 let node = NodeAgent::new(node_cfg, router);
                 let (_tx, rx) = watch::channel(false);
-                println!("Embedded Local Node: '{}' connecting to Relay...", cfg.node.name);
+                println!(
+                    "Embedded Local Node: '{}' connecting to Relay...",
+                    cfg.node.name
+                );
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     node.run_forever(rx).await;
                 });
             }
 
-            axum::serve(listener, app).await?;
+            if let Some((ws_listener, ws_app)) = ws_server {
+                tokio::try_join!(
+                    axum::serve(listener, web_app),
+                    axum::serve(ws_listener, ws_app),
+                )?;
+            } else {
+                axum::serve(listener, web_app).await?;
+            }
         }
         Commands::Mcp {
             action:
@@ -377,8 +489,18 @@ async fn main() -> Result<()> {
             server.serve_stdio().await?;
         }
         Commands::Node {
+            action: NodeAction::Keygen { private, public },
+        } => managed::keygen(&private, &public)?,
+        Commands::Node {
+            action: NodeAction::Publish(opts),
+        } => managed::publish(opts)?,
+        Commands::Node {
+            action: NodeAction::Managed(opts),
+        } => managed::run(opts).await?,
+        Commands::Node {
             action:
                 NodeAction::Join {
+                    managed_id,
                     config,
                     kernel,
                     name,
@@ -391,7 +513,11 @@ async fn main() -> Result<()> {
             let ws_url = kernel.unwrap_or_else(|| cfg.node.kernel_ws_url.clone());
             let node_name = name.unwrap_or_else(|| cfg.node.name.clone());
             let resolved_token = auth_token
-                .or_else(|| std::env::var("AIMP_NODE_TOKEN").ok().filter(|v| !v.trim().is_empty()))
+                .or_else(|| {
+                    std::env::var("AIMP_NODE_TOKEN")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
                 .or_else(|| cfg.node.resolve_auth_token())
                 .or_else(|| cfg.kernel.resolve_auth_token());
             let mut merged_labels = cfg.node.labels.clone();
@@ -435,6 +561,9 @@ async fn main() -> Result<()> {
             }
 
             let mut node_cfg = NodeConfig::default_local(&node_name, &ws_url);
+            if let Some(id) = managed_id {
+                node_cfg.node_id = format!("managed-{id}");
+            }
             node_cfg.auth_token = resolved_token;
             node_cfg.runtimes = runtimes;
             node_cfg.labels = merged_labels;
@@ -457,7 +586,10 @@ async fn main() -> Result<()> {
             tokio::fs::write(&output, EXAMPLE_CONFIG_TOML).await?;
             println!("Wrote example configuration to {}", output.display());
             println!("Edit API keys or export OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY, then run:");
-            println!("  aimp kernel serve --config {} --with-local-node", output.display());
+            println!(
+                "  aimp kernel serve --config {} --with-local-node",
+                output.display()
+            );
         }
         Commands::Submit {
             kernel,
@@ -539,7 +671,10 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("===================================================================");
-                println!("  AIMP Isolation Container Stress Benchmark ({})  ", report.runtime);
+                println!(
+                    "  AIMP Isolation Container Stress Benchmark ({})  ",
+                    report.runtime
+                );
                 println!("===================================================================");
                 println!("Summary     : {}", report.summary);
                 println!(
@@ -569,9 +704,112 @@ async fn main() -> Result<()> {
                 }
             }
             if !report.ok {
-                anyhow::bail!("benchmark completed with {} failed iteration(s)", report.failed);
+                anyhow::bail!(
+                    "benchmark completed with {} failed iteration(s)",
+                    report.failed
+                );
             }
         }
+        Commands::Backup { action } => match action {
+            BackupAction::Keygen { output } => {
+                aimp_kernel::engine::generate_backup_key(&output).map_err(anyhow::Error::msg)?
+            }
+            BackupAction::Create {
+                config,
+                output,
+                label,
+                upload_to_oss,
+                encrypt,
+            } => {
+                let (cfg, loaded_from) = AimpConfig::load_optional(config.as_deref())?;
+                let db_path = PathBuf::from(&cfg.kernel.db);
+                let audit_path = PathBuf::from(&cfg.kernel.audit);
+                anyhow::ensure!(
+                    encrypt
+                        || output
+                            .as_ref()
+                            .is_none_or(|p| p.extension().is_none_or(|x| x != "aimpbak")),
+                    "use --encrypt for .aimpbak output"
+                );
+                let engine = KernelEngine::open_backup_source(&db_path, &audit_path)?;
+                engine.attach_runtime_config(cfg.clone(), loaded_from);
+                if upload_to_oss {
+                    let obj_store = build_object_store(&cfg.storage)?;
+                    engine.set_object_store(obj_store, cfg.storage.inline_preview_chars);
+                }
+                let _ = engine.load_overrides_file("aimp.overrides.json");
+                let info = engine
+                    .create_backup(upload_to_oss, label, "cli", encrypt, false)
+                    .await?;
+                if let Some(custom_out) = output {
+                    if let Some(parent) = custom_out.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let mut src = std::fs::File::open(&info.local_path)?;
+                    let mut dst = std::fs::File::create_new(&custom_out)?;
+                    std::io::copy(&mut src, &mut dst)?;
+                    dst.sync_all()?;
+                    println!("Backup Archive : {}", custom_out.display());
+                } else {
+                    println!("Backup Archive : {}", info.local_path);
+                }
+                println!("Backup ID      : {}", info.backup_id);
+                println!(
+                    "Size / SHA-256 : {} bytes | {}",
+                    info.size_bytes, info.sha256
+                );
+                println!(
+                    "Contents       : {} graphs, {} processes, {} audit records",
+                    info.graphs_total, info.processes_total, info.audit_records
+                );
+                if let Some(uri) = info.oss_uri {
+                    if !uri.starts_with("oss://") {
+                        anyhow::bail!(
+                            "backup saved locally, requested OSS upload did not reach OSS"
+                        );
+                    }
+                    println!("NAS/OSS Mirror : {uri}");
+                } else if upload_to_oss {
+                    anyhow::bail!("backup saved locally, OSS mirror upload failed");
+                }
+            }
+            BackupAction::Verify { archive } => {
+                let bytes = std::fs::read(&archive)
+                    .with_context(|| format!("failed to read {}", archive.display()))?;
+                let fname = archive
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("backup.zip");
+                let rep = verify_backup_archive_bytes(fname, &bytes);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.ok {
+                    anyhow::bail!("backup verification failed: {}", rep.errors.join("; "));
+                }
+            }
+            BackupAction::Restore {
+                archive,
+                config,
+                force,
+            } => {
+                let (cfg, _) = AimpConfig::load_optional(config.as_deref())?;
+                let db_path = PathBuf::from(&cfg.kernel.db);
+                let audit_path = PathBuf::from(&cfg.kernel.audit);
+                let schedules_path = PathBuf::from("aimp-schedules.json");
+                let overrides_path = PathBuf::from("aimp.overrides.json");
+                let rep = restore_backup_archive(
+                    &archive,
+                    &db_path,
+                    &audit_path,
+                    &schedules_path,
+                    &overrides_path,
+                    force,
+                )
+                .map_err(anyhow::Error::msg)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        },
         Commands::Demo => run_demo().await?,
     }
     Ok(())
@@ -581,7 +819,14 @@ fn decode_cli_bytes(bytes: &[u8]) -> String {
     // Windows tools like `wsl.exe --version` emit UTF-16LE (often with NUL high bytes).
     let looks_utf16le = bytes.len() >= 4
         && (bytes.starts_with(&[0xFF, 0xFE])
-            || bytes.iter().skip(1).step_by(2).take(16).filter(|&&b| b == 0).count() >= 4);
+            || bytes
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .take(16)
+                .filter(|&&b| b == 0)
+                .count()
+                >= 4);
     if looks_utf16le {
         let slice = if bytes.starts_with(&[0xFF, 0xFE]) {
             &bytes[2..]
@@ -794,7 +1039,10 @@ async fn run_doctor_cli(
             name: "SQLite Control Plane DB".into(),
             status: DoctorStatus::Warn,
             latency_ms: None,
-            detail: format!("{} (not created yet — will initialize on serve)", db_path.display()),
+            detail: format!(
+                "{} (not created yet — will initialize on serve)",
+                db_path.display()
+            ),
         });
     }
 
@@ -930,10 +1178,12 @@ async fn run_demo() -> Result<()> {
     // 1. Strong/Weak Model Collaboration + Automatic Escalation
     // -------------------------------------------------------------------------
     println!("[1/5] Strong/Weak Model Collaboration & Auto-Escalation");
-    let mock_pool = Arc::new(MockLlmProvider::new("multi-tier-pool", |req| match req.tier {
+    let mock_pool = Arc::new(MockLlmProvider::new("multi-tier-pool", |req| {
+        match req.tier {
         ModelTier::Weak => Ok("draft_patch_missing_error_handling".into()),
         ModelTier::Medium => Ok("partial_patch_missing_tests".into()),
         ModelTier::Strong => Ok("VERIFIED_PATCH: pub fn safe_div(a: i64, b: i64) -> Option<i64> { a.checked_div(b) }".into()),
+    }
     }));
     let router = ModelRouter::new();
     for (tier, name) in [
@@ -1034,8 +1284,16 @@ async fn run_demo() -> Result<()> {
     let wt_b = wt_mgr
         .create_worktree(&repo_dir, "main", "aimp/worker-b", tmp.path().join("wt-b"))
         .await?;
-    tokio::fs::write(wt_a.worktree_path.join("auth.rs"), "pub fn verify() -> bool { true }\n").await?;
-    tokio::fs::write(wt_b.worktree_path.join("cache.rs"), "pub fn hit() -> bool { true }\n").await?;
+    tokio::fs::write(
+        wt_a.worktree_path.join("auth.rs"),
+        "pub fn verify() -> bool { true }\n",
+    )
+    .await?;
+    tokio::fs::write(
+        wt_b.worktree_path.join("cache.rs"),
+        "pub fn hit() -> bool { true }\n",
+    )
+    .await?;
     wt_mgr.commit_all(&wt_a, "feat: add auth module").await?;
     wt_mgr.commit_all(&wt_b, "feat: add cache module").await?;
     let merge_a = wt_mgr.merge_into_base(&wt_a).await?;
@@ -1056,7 +1314,10 @@ async fn run_demo() -> Result<()> {
         if prompt.contains("cargo test") || prompt.contains("cargo check") {
             Ok(r#"{"decision":"approve","reason":"safe build/test verification","stdin_response":"y"}"#.into())
         } else {
-            Ok(r#"{"decision":"reject","reason":"unexpected action","feedback":"stay focused"}"#.into())
+            Ok(
+                r#"{"decision":"reject","reason":"unexpected action","feedback":"stay focused"}"#
+                    .into(),
+            )
         }
     }));
     let supervisor = Arc::new(TaskSupervisor::new(

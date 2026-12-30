@@ -1,3 +1,4 @@
+import { OperationsPanel } from './OperationsPanel';
 import React, { useEffect, useRef, useState } from 'react';
 import { Activity, ArrowRight, ChevronRight, CirclePause, Cpu, KeyRound, Network, Play, Plus, Power, Server, Wrench } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -8,7 +9,7 @@ import { TokenDialog } from './TokenDialog';
 
 type Mode = 'active' | 'maintenance' | 'disabled';
 type Sample = { at: string; cpu: number; available_mb: number; gpu: number | null; active: number };
-type Session = { info: NodeInfo; samples: Sample[] };
+type Session = { upgrading?: boolean; info: NodeInfo; samples: Sample[] };
 type Group = { name: string; source: 'config' | 'issued' | 'shared'; mode: Mode; sessions: Session[]; last_seen?: string };
 type Fleet = { revision: string; nodes: Group[]; shared: boolean; has_unbound_sessions: boolean };
 const endpoint = '/api/v1/admin/nodes';
@@ -71,6 +72,7 @@ function SessionDetail({ session }: { session: Session }) {
   return <article className="min-w-0 space-y-5 border-t border-slate-200 py-5 dark:border-slate-800">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <span className="flex items-center gap-2 text-sm font-medium"><Cpu className="size-4" />{caps.os} / {caps.arch}</span>
+      <span className="ui-muted">{info.worker_version || '版本未知'} · {session.upgrading ? '等待任务结束后升级' : info.managed ? '托管更新' : '手动更新'}</span>
       <span className="ui-muted">心跳 {fmtTime(info.last_heartbeat)}</span>
       <span className="font-mono text-sm">{m.active_processes} / {m.max_processes} 槽位</span>
     </div>
@@ -138,7 +140,7 @@ export function NodeOperations() {
   const groups = admin ? fleet?.nodes ?? [] : visibleGroups(nodes);
   const current = groups.find(n => n.name === selected) ?? groups[0];
   const available = groups.filter(n => n.mode === 'active').flatMap(n => n.sessions);
-  const free = available.reduce((v, s) => v + Math.max(0, s.info.metrics.max_processes - s.info.metrics.active_processes), 0);
+  const free = available.filter(s => !s.upgrading).reduce((v, s) => v + Math.max(0, s.info.metrics.max_processes - s.info.metrics.active_processes), 0);
   const down = groups.filter(n => n.mode === 'active' && !n.sessions.length && n.last_seen);
   const sessions = groups.flatMap(n => n.sessions);
   const editable = admin && current && current.source !== 'shared';
@@ -186,6 +188,7 @@ export function NodeOperations() {
           <Plus className="size-4" />{creating ? '取消注册' : '注册节点'}
         </button>}
       </div>
+      {admin && <OperationsPanel nodes={sessions.map(s => s.info)} />}
       {creating && <form className="space-y-4 rounded-xl bg-slate-50 p-5 dark:bg-slate-950" onSubmit={e => { e.preventDefault(); void change('register'); }}>
         {canRegister ? <>
           <p className="ui-muted">为每台 Worker 签发独立令牌。新节点先进入维护模式，核对环境和容量后再开放派发。</p>
@@ -272,7 +275,13 @@ export function NodeOperations() {
         {!current.sessions.length && current.mode !== 'disabled' && <div className="space-y-3">
           {current.last_seen && <p className="ui-muted">断线任务会等待符合授权和运行条件的节点接手。中断的审批需要人工处理。</p>}
           {editable && <><p className="ui-muted">在 Worker 上配置 <code>AIMP_NODE_TOKEN</code> 后执行。按环境调整运行时和内核地址。跨机时请使用 Worker 可访问的内核地址。</p>
-            <pre className="overflow-auto rounded-xl bg-slate-950 p-4 text-sm text-slate-100"><code>{`aimp node join --kernel ${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/node --name=${current.name} --runtime host`}</code></pre>
+            <pre className="overflow-auto rounded-xl bg-slate-950 p-4 text-sm text-slate-100"><code>{(() => {
+              const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+              const wsHost = auth?.ws_separated && auth?.ws_port
+                ? `${location.hostname.includes(':') && !location.hostname.startsWith('[') ? `[${location.hostname}]` : location.hostname}:${auth.ws_port}`
+                : location.host;
+              return `aimp node join --kernel ${proto}://${wsHost}/ws/node --name=${current.name} --runtime host`;
+            })()}</code></pre>
           </>}
         </div>}
       </div>

@@ -71,6 +71,7 @@ pub(crate) struct Registry {
 pub(crate) type SharedRegistry = Arc<RwLock<Registry>>;
 
 pub(crate) struct Admission {
+    pub worker_version: Option<String>,
     pub tiers: Vec<ModelTier>,
     pub generation: Option<Uuid>,
     pub bound: bool,
@@ -301,7 +302,7 @@ impl KernelEngine {
             sessions.sort_by_key(|n| &n.info.node_id);
             let live = sessions
                 .iter()
-                .map(|n| json!({"info":n.info, "samples":n.samples}))
+                .map(|n| json!({"info":n.info, "samples":n.samples, "upgrading":n.upgrading()}))
                 .collect::<Vec<_>>();
             rows.push(json!({
                 "name":name, "source":source, "mode":rule.map(|r| r.mode).unwrap_or_default(),
@@ -386,13 +387,26 @@ impl KernelEngine {
             token = Some(raw);
         }
         let data = serde_json::to_string(&rules).map_err(|_| Storage)?;
-        store.save_node_registry(&data).map_err(|e| {
-            tracing::error!("failed to save node registry: {e}");
-            Storage
-        })?;
+        let revision = Uuid::new_v4();
+        let event = AuditEvent::NodePolicyChanged {
+            name: name.clone(),
+            action: action.into(),
+            mode: match mode {
+                Mode::Active => "active",
+                Mode::Maintenance => "maintenance",
+                Mode::Disabled => "disabled",
+            }
+            .into(),
+            revision,
+        };
+        store
+            .save_governance(&[("node_registry_v1", &data)], &[], "admin", &event)
+            .map_err(|e| {
+                tracing::error!("failed to save node registry: {e}");
+                Storage
+            })?;
         reg.rules = rules;
-        reg.revision = Uuid::new_v4();
-        let revision = reg.revision;
+        reg.revision = revision;
         // Only idle sessions can be removed here. Running work uses the normal failover path.
         nodes.retain(|_, n| {
             if n.info.name != name {
@@ -411,22 +425,7 @@ impl KernelEngine {
         });
         drop(nodes);
         drop(reg);
-        let _ = self.inner.audit.append(
-            None,
-            None,
-            "admin",
-            AuditEvent::NodePolicyChanged {
-                name: name.clone(),
-                action: action.into(),
-                mode: match mode {
-                    Mode::Active => "active",
-                    Mode::Maintenance => "maintenance",
-                    Mode::Disabled => "disabled",
-                }
-                .into(),
-                revision,
-            },
-        );
+        self.flush_governance();
         self.push_log(
             None,
             None,

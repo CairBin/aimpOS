@@ -53,6 +53,10 @@ pub struct PersistedSnapshot {
 pub struct SqliteStateStore {
     path_label: String,
     conn: Arc<Mutex<Connection>>,
+    // Lives as long as the database, including its clones. A separate SQLite
+    // lock avoids interfering with WAL writers and is released on process exit.
+    _lifetime: Option<Arc<Mutex<Connection>>>,
+    pub(crate) backup_source: bool,
 }
 
 impl SqliteStateStore {
@@ -63,10 +67,13 @@ impl SqliteStateStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        let guard = Self::lifetime_lock(&path_buf, false)?;
         let conn = Connection::open(&path_buf)?;
         Self::init_schema(&conn)?;
         Ok(Self {
             path_label: path_buf.display().to_string(),
+            _lifetime: Some(Arc::new(Mutex::new(guard))),
+            backup_source: false,
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -76,7 +83,40 @@ impl SqliteStateStore {
         Self::init_schema(&conn)?;
         Ok(Self {
             path_label: ":memory:".to_string(),
+            _lifetime: None,
+            backup_source: false,
             conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub(crate) fn lifetime_lock(path: &Path, exclusive: bool) -> Result<Connection, StoreError> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".aimp-lock");
+        let guard = Connection::open(PathBuf::from(name))?;
+        guard.busy_timeout(std::time::Duration::ZERO)?;
+        guard.execute_batch(if exclusive {
+            "BEGIN EXCLUSIVE"
+        } else {
+            "BEGIN; SELECT count(*) FROM sqlite_master;"
+        })?;
+        Ok(guard)
+    }
+
+    pub(crate) fn offline_backup_source(path: &Path) -> Result<Self, StoreError> {
+        if !path.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "backup source database not found",
+            )
+            .into());
+        }
+        let guard = Self::lifetime_lock(path, true)?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self {
+            path_label: path.display().to_string(),
+            conn: Arc::new(Mutex::new(conn)),
+            _lifetime: Some(Arc::new(Mutex::new(guard))),
+            backup_source: true,
         })
     }
 
@@ -105,12 +145,46 @@ impl SqliteStateStore {
         Ok(())
     }
 
+    /// Creates a transactionally consistent, compact single-file SQLite snapshot using `VACUUM INTO`,
+    /// safe even while WAL transactions are active or when backed by an in-memory database.
+    pub fn snapshot_to_bytes(&self) -> Result<Vec<u8>, StoreError> {
+        let temp = tempfile::tempdir()?;
+        let snap_path = temp.path().join("snapshot.db");
+        let conn = self.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", [snap_path.to_string_lossy().as_ref()])?;
+        Ok(std::fs::read(snap_path)?)
+    }
+
+    pub fn verify_sqlite_bytes(bytes: &[u8]) -> Result<String, StoreError> {
+        Self::inspect_snapshot(bytes).map(|s| s.0)
+    }
+
+    pub(crate) fn inspect_snapshot(bytes: &[u8]) -> Result<(String, usize, usize), StoreError> {
+        if !bytes.starts_with(b"SQLite format 3\0") {
+            return Err(rusqlite::Error::InvalidQuery.into());
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("verify.db");
+        std::fs::write(&path, bytes)?;
+        let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        let status = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        let graphs = conn.query_row("SELECT count(payload_json) FROM graphs", [], |r| r.get(0))?;
+        let processes =
+            conn.query_row("SELECT count(record_json) FROM processes", [], |r| r.get(0))?;
+        conn.prepare("SELECT key, value FROM meta")?;
+        Ok((status, graphs, processes))
+    }
+
     fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
 
+            CREATE TABLE IF NOT EXISTS governance_outbox (
+                seq INTEGER PRIMARY KEY, actor TEXT NOT NULL, event TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -377,11 +451,88 @@ impl SqliteStateStore {
         ).optional()?)
     }
 
-    pub(crate) fn save_node_registry(&self, data: &str) -> Result<(), StoreError> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('node_registry_v1', ?1)",
-            [data],
+    pub(crate) fn operation_policy(&self) -> Result<Option<String>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM meta WHERE key='operations_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persist state and its pending audit record in one transaction. No token hashes
+    /// or credentials belong in the audit payload.
+    pub(crate) fn save_governance(
+        &self,
+        settings: &[(&str, &str)],
+        records: &[ProcessRecord],
+        actor: &str,
+        event: &aimp_proto::AuditEvent,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (key, data) in settings {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![key, data],
+            )?;
+        }
+        for rec in records {
+            if tx.execute(
+                "UPDATE processes SET record_json=?1, updated_at=?2 WHERE process_id=?3",
+                params![
+                    serde_json::to_string(rec)?,
+                    rec.updated_at.to_rfc3339(),
+                    rec.process_id.to_string()
+                ],
+            )? != 1
+            {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+        }
+        tx.execute(
+            "INSERT INTO governance_outbox(actor, event) VALUES (?1,?2)",
+            params![actor, serde_json::to_string(event)?],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keep the DB mutex through delivery so a concurrent retry cannot interleave.
+    /// Each event carries a unique revision or operation ID for crash replay.
+    pub(crate) fn flush_governance(
+        &self,
+        ledger: &aimp_supervisor::AuditLedger,
+    ) -> Result<(), StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().unwrap();
+        while let Some((seq, actor, raw)) = conn
+            .query_row(
+                "SELECT seq, actor, event FROM governance_outbox ORDER BY seq LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let event = serde_json::from_str(&raw)?;
+            if !ledger.contains_event(&event) {
+                ledger
+                    .append(None, None, actor, event)
+                    .map_err(std::io::Error::other)?;
+            }
+            conn.execute("DELETE FROM governance_outbox WHERE seq=?1", [seq])?;
+        }
         Ok(())
     }
 
@@ -394,6 +545,7 @@ impl SqliteStateStore {
         ).optional()?)
     }
 
+    #[cfg(test)]
     pub(crate) fn save_account_directory(&self, data: &str) -> Result<(), StoreError> {
         self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('supervisor_directory_v1', ?1)",
@@ -409,14 +561,6 @@ impl SqliteStateStore {
             [],
             |row| row.get(0),
         ).optional()?)
-    }
-
-    pub(crate) fn save_supervisor_groups(&self, data: &str) -> Result<(), StoreError> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('supervisor_groups_v1', ?1)",
-            [data],
-        )?;
-        Ok(())
     }
 
     pub fn load_all(&self) -> Result<PersistedSnapshot, StoreError> {
@@ -543,4 +687,28 @@ impl SqliteStateStore {
             usage_records,
         })
     }
+}
+
+#[test]
+fn failed_group_update_rolls_back_accounts_and_audit() {
+    let db = SqliteStateStore::in_memory().unwrap();
+    db.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_group BEFORE INSERT ON meta WHEN NEW.key='supervisor_groups_v1' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;").unwrap();
+    let result = db.save_governance(
+        &[
+            ("supervisor_directory_v1", "{}"),
+            ("supervisor_groups_v1", "{}"),
+        ],
+        &[],
+        "admin",
+        &aimp_proto::AuditEvent::ConfigChanged {
+            section: "test".into(),
+            summary: String::new(),
+        },
+    );
+    assert!(result.is_err());
+    assert!(db.account_directory().unwrap().is_none());
+    assert!(db.supervisor_groups().unwrap().is_none());
+    let ledger = aimp_supervisor::AuditLedger::in_memory();
+    db.flush_governance(&ledger).unwrap();
+    assert!(ledger.records().is_empty());
 }

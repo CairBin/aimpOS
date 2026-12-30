@@ -28,7 +28,7 @@ COPY --from=builder /src/target/release/aimp /usr/local/bin/aimp
 
 # Default working directory for state DB, config, and temporary worktrees
 WORKDIR /data
-EXPOSE 7070
+EXPOSE 7070 7071
 
 ENTRYPOINT ["aimp"]
 CMD ["--help"]

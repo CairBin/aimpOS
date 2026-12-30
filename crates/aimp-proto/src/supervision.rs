@@ -75,12 +75,16 @@ pub enum AuditEvent {
         action: String,
         enabled: bool,
         revision: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<serde_json::Value>,
     },
     PermissionGroupChanged {
         group_id: String,
         action: String,
         affected_users: Vec<String>,
         revision: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<serde_json::Value>,
     },
     StorageQuotaExceeded {
         user_id: String,
@@ -93,6 +97,25 @@ pub enum AuditEvent {
         user_id: String,
         deleted_objects: usize,
         reclaimed_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_objects: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<Uuid>,
+    },
+    StorageReconciled {
+        scanned_objects: usize,
+        orphaned_objects: usize,
+        missing_references: usize,
+        pruned_objects: usize,
+        reclaimed_bytes: u64,
+        operation_id: Uuid,
+    },
+    ControlPlaneBackupCreated {
+        backup_id: Uuid,
+        filename: String,
+        size_bytes: u64,
+        sha256: String,
+        uploaded_to_oss: bool,
     },
     ConfigChanged {
         section: String,
@@ -192,7 +215,10 @@ impl AuditEvent {
             | Self::ConfigChanged { .. } => "permissions",
             Self::NodePolicyChanged { .. } | Self::NodeOffline { .. } => "nodes",
             Self::ModelInvoked { .. } | Self::ModelEscalated { .. } => "resources",
-            Self::StorageQuotaExceeded { .. } | Self::UserStoragePurged { .. } => "storage",
+            Self::StorageQuotaExceeded { .. }
+            | Self::UserStoragePurged { .. }
+            | Self::StorageReconciled { .. }
+            | Self::ControlPlaneBackupCreated { .. } => "storage",
             Self::GraphSubmitted { .. }
             | Self::TaskScheduled { .. }
             | Self::LeaseAcquired { .. }
@@ -217,6 +243,8 @@ impl AuditEvent {
             Self::PermissionGroupChanged { .. } => "permission_group_changed",
             Self::StorageQuotaExceeded { .. } => "storage_quota_exceeded",
             Self::UserStoragePurged { .. } => "user_storage_purged",
+            Self::StorageReconciled { .. } => "storage_reconciled",
+            Self::ControlPlaneBackupCreated { .. } => "control_plane_backup_created",
             Self::ConfigChanged { .. } => "config_changed",
             Self::GraphSubmitted { .. } => "graph_submitted",
             Self::TaskScheduled { .. } => "task_scheduled",

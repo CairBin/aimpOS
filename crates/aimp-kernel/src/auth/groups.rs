@@ -190,7 +190,6 @@ impl AuthPolicy {
 
         let mut next = current.clone();
         let mut accounts_touched = false;
-        let mut groups_touched = false;
         let mut affected_users: Vec<String> = Vec::new();
         let (group_id, action): (String, &'static str) = match change {
             Create {
@@ -225,7 +224,6 @@ impl AuthPolicy {
                         template,
                     },
                 );
-                groups_touched = true;
                 (id, "create")
             }
             Update {
@@ -258,7 +256,6 @@ impl AuthPolicy {
                         template: template.clone(),
                     },
                 );
-                groups_touched = true;
                 if sync_members {
                     let members: Vec<String> = self
                         .effective(&next)
@@ -278,7 +275,6 @@ impl AuthPolicy {
                 if next.groups.remove(&id).is_none() {
                     return Err(Invalid("用户组不存在".into()));
                 }
-                groups_touched = true;
                 let members: Vec<String> = self
                     .effective(&next)
                     .into_iter()
@@ -361,42 +357,38 @@ impl AuthPolicy {
 
         next.revision = Uuid::new_v4();
         for uid in &affected_users {
-            next.generations.insert(uid.clone(), next.revision);
-            next.suspended.remove(uid);
-        }
-
-        if groups_touched {
-            let group_json = serde_json::to_string(&next.groups).map_err(|_| Storage)?;
-            if let Some(store) = engine.account_store() {
-                store.save_supervisor_groups(&group_json).map_err(|e| {
-                    tracing::error!("supervisor groups write failed: {e}");
-                    Storage
-                })?;
+            // Membership changes must never approve a stale grant. Removing a
+            // group is safe: it only drops the tag and preserves suspension.
+            if action != "delete" && next.suspended.contains(uid) {
+                return Err(Invalid(format!("用户 {uid} 待复核，请先单独复核其权限")));
             }
+            next.generations.insert(uid.clone(), next.revision);
         }
-        if accounts_touched {
-            let dir_json = serde_json::to_string(&next.records).map_err(|_| Storage)?;
-            self.publish(engine, &next, Some(&dir_json)).map_err(|e| {
-                tracing::error!("account directory batch write failed: {e}");
-                Storage
-            })?;
-        }
-
+        let before = self.effective(&current);
+        let after = self.effective(&next);
+        let members: BTreeMap<_, _> = affected_users
+            .iter()
+            .map(|uid| {
+                (
+                    uid,
+                    json!({"before":before.get(uid), "after":after.get(uid)}),
+                )
+            })
+            .collect();
+        let event = AuditEvent::PermissionGroupChanged {
+            changes: Some(
+                json!({"before":current.groups.get(&group_id), "after":next.groups.get(&group_id), "members": members}),
+            ),
+            group_id,
+            action: action.into(),
+            affected_users: affected_users.clone(),
+            revision: next.revision,
+        };
+        self.publish(engine, &next, Some(&event)).map_err(|e| {
+            tracing::error!("permission group transaction failed: {e}");
+            Storage
+        })?;
         *current = next;
-        if let Err(e) = engine.audit().append(
-            None,
-            None,
-            "admin",
-            AuditEvent::PermissionGroupChanged {
-                group_id,
-                action: action.into(),
-                affected_users: affected_users.clone(),
-                revision: current.revision,
-            },
-        ) {
-            tracing::warn!("permission group audit failed: {e}");
-        }
-
         let mut response = self.render_groups_view(&current);
         response["directory"] = self.view(&current);
         response["affected_users"] = json!(affected_users);

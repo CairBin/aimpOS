@@ -259,3 +259,53 @@ async fn failed_publication_and_corrupted_snapshot_do_not_start_empty_work() {
     assert!(failed(&engine, missing).await.contains("checksum"));
     assert!(rx.is_empty());
 }
+
+#[tokio::test]
+async fn purge_respects_inflight_work_and_removes_only_confirmed_workspace_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = SqliteStateStore::in_memory().unwrap();
+    let e = kernel(&db, tmp.path());
+    let mut rx = worker(&e, "win", true);
+    let (_, first) = submit(&e, "alpha", "project");
+    let mut image = dispatched(&mut rx, first).await;
+    image.files.push(file(b"a"));
+    let bytes = serde_json::to_vec(&image).unwrap().len() as u64;
+    result(&e, "win", first, ProcessState::Completed, image).await;
+    let (_, second) = submit(&e, "alpha", "project");
+    let mut next = dispatched(&mut rx, second).await;
+    assert!(e
+        .purge_user_storage("alpha", "workspaces", "admin")
+        .await
+        .is_err());
+    assert_eq!(e.account_quotas()[0].storage_used_bytes, bytes);
+    next.files.push(WorkspaceFile {
+        path: "b".into(),
+        content_base64: aimp_proto::encode_base64(b"more"),
+        executable: false,
+    });
+    let final_bytes = serde_json::to_vec(&next).unwrap().len() as u64;
+    result(&e, "win", second, ProcessState::Completed, next).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while e.account_quotas()[0].storage_used_bytes != final_bytes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = e
+        .purge_user_storage("alpha", "workspaces", "admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            report.deleted_objects,
+            report.reclaimed_bytes,
+            report.remaining_bytes
+        ),
+        (1, final_bytes, 0)
+    );
+    let restored = kernel(&db, tmp.path());
+    let mut rx = worker(&restored, "linux", true);
+    let (_, third) = submit(&restored, "alpha", "project");
+    assert!(dispatched(&mut rx, third).await.files.is_empty());
+}

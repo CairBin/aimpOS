@@ -162,6 +162,17 @@ impl AuditLedger {
         Ok(record)
     }
 
+    /// Used for replay of durable governance events carrying unique revision IDs.
+    pub fn contains_event(&self, event: &AuditEvent) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .records
+            .iter()
+            .rev()
+            .any(|r| &r.event == event)
+    }
+
     pub fn records(&self) -> Vec<AuditRecord> {
         self.inner.lock().unwrap().records.clone()
     }

@@ -60,6 +60,9 @@ pub trait ObjectStore: Send + Sync {
     async fn get_object(&self, key: &str) -> Result<Vec<u8>, ObjectStoreError>;
 
     async fn delete_object(&self, key: &str) -> Result<(), ObjectStoreError>;
+
+    /// Lists stored objects under the relative logical prefix (pass `""` to list all managed objects).
+    async fn list_objects(&self, prefix: &str) -> Result<Vec<StoredObjectInfo>, ObjectStoreError>;
 }
 
 fn validate_key(key: &str) -> Result<String, ObjectStoreError> {
@@ -130,10 +133,63 @@ impl ObjectStore for LocalObjectStore {
     async fn delete_object(&self, key: &str) -> Result<(), ObjectStoreError> {
         let clean = validate_key(key)?;
         let path = self.root.join(&clean);
-        if path.exists() {
-            tokio::fs::remove_file(&path).await?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
         }
-        Ok(())
+    }
+
+    async fn list_objects(&self, prefix: &str) -> Result<Vec<StoredObjectInfo>, ObjectStoreError> {
+        let root = self.root.clone();
+        let norm_prefix = prefix.trim().trim_start_matches('/').replace('\\', "/");
+        let objects = tokio::task::spawn_blocking(
+            move || -> Result<Vec<StoredObjectInfo>, ObjectStoreError> {
+                let mut out = Vec::new();
+                if !root.try_exists()? {
+                    return Ok(out);
+                }
+                let mut stack = vec![root.clone()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir)? {
+                        let path = entry?.path();
+                        let meta = std::fs::symlink_metadata(&path)?;
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_dir() {
+                            stack.push(path);
+                            continue;
+                        }
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let rel = path.strip_prefix(&root).map_err(|_| {
+                            ObjectStoreError::InvalidKey("path outside storage root".into())
+                        })?;
+                        let key = rel
+                            .to_str()
+                            .ok_or_else(|| {
+                                ObjectStoreError::InvalidKey("non-UTF8 path in storage root".into())
+                            })?
+                            .replace(std::path::MAIN_SEPARATOR, "/");
+                        if !norm_prefix.is_empty() && !key.starts_with(&norm_prefix) {
+                            continue;
+                        }
+                        out.push(StoredObjectInfo {
+                            uri: format!("local://{key}"),
+                            key,
+                            size_bytes: meta.len(),
+                        });
+                    }
+                }
+                out.sort_by(|a, b| a.key.cmp(&b.key));
+                Ok(out)
+            },
+        )
+        .await
+        .map_err(|e| ObjectStoreError::Io(std::io::Error::other(e.to_string())))??;
+        Ok(objects)
     }
 }
 
@@ -220,6 +276,128 @@ impl OssObjectStore {
             let url = format!("{proto}://{host}{req_path}");
             (url, host, req_path)
         }
+    }
+
+    async fn signed_bucket_query(
+        &self,
+        query_params: &[(&str, String)],
+    ) -> Result<String, ObjectStoreError> {
+        let (proto, host_port) = self.split_endpoint();
+        let (host, req_path, canonical_uri) = if self.cfg.path_style {
+            let host = host_port.to_string();
+            let req_path = format!("/{}", self.cfg.bucket);
+            let canonical_uri = match self.cfg.scheme {
+                SigScheme::OssV4 => format!("/{}/", self.cfg.bucket),
+                SigScheme::S3V4 => req_path.clone(),
+            };
+            (host, req_path, canonical_uri)
+        } else {
+            let host = format!("{}.{host_port}", self.cfg.bucket);
+            let req_path = "/".to_string();
+            let canonical_uri = match self.cfg.scheme {
+                SigScheme::OssV4 => format!("/{}/", self.cfg.bucket),
+                SigScheme::S3V4 => "/".to_string(),
+            };
+            (host, req_path, canonical_uri)
+        };
+
+        let mut sorted: Vec<(String, String)> = query_params
+            .iter()
+            .map(|(k, v)| (percent_encode_component(k), percent_encode_component(v)))
+            .collect();
+        sorted.sort();
+        let canonical_query = sorted
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let url = if canonical_query.is_empty() {
+            format!("{proto}://{host}{req_path}")
+        } else {
+            format!("{proto}://{host}{req_path}?{canonical_query}")
+        };
+
+        let now = Utc::now();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let payload_hash = sha256_hex(b"");
+
+        let (date_hdr, hash_hdr, auth_header) = match self.cfg.scheme {
+            SigScheme::OssV4 => {
+                let canonical_headers = format!(
+                    "host:{host}\nx-oss-content-sha256:{payload_hash}\nx-oss-date:{amz_date}\n"
+                );
+                let additional_headers = "host";
+                let canonical_request = format!(
+                    "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{additional_headers}\n{payload_hash}"
+                );
+                let scope = format!("{date_stamp}/{}/oss/aliyun_v4_request", self.cfg.region);
+                let string_to_sign = format!(
+                    "OSS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+                    sha256_hex(canonical_request.as_bytes())
+                );
+                let k_date = hmac_sha256(
+                    format!("aliyun_v4{}", self.cfg.access_key_secret).as_bytes(),
+                    date_stamp.as_bytes(),
+                );
+                let k_region = hmac_sha256(&k_date, self.cfg.region.as_bytes());
+                let k_service = hmac_sha256(&k_region, b"oss");
+                let k_signing = hmac_sha256(&k_service, b"aliyun_v4_request");
+                let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+                let auth = format!(
+                    "OSS4-HMAC-SHA256 Credential={}/{},AdditionalHeaders={},Signature={}",
+                    self.cfg.access_key_id, scope, additional_headers, signature
+                );
+                ("x-oss-date", "x-oss-content-sha256", auth)
+            }
+            SigScheme::S3V4 => {
+                let canonical_headers = format!(
+                    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+                );
+                let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+                let canonical_request = format!(
+                    "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+                );
+                let scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
+                let string_to_sign = format!(
+                    "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+                    sha256_hex(canonical_request.as_bytes())
+                );
+                let k_date = hmac_sha256(
+                    format!("AWS4{}", self.cfg.access_key_secret).as_bytes(),
+                    date_stamp.as_bytes(),
+                );
+                let k_region = hmac_sha256(&k_date, self.cfg.region.as_bytes());
+                let k_service = hmac_sha256(&k_region, b"s3");
+                let k_signing = hmac_sha256(&k_service, b"aws4_request");
+                let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+                let auth = format!(
+                    "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+                    self.cfg.access_key_id, scope, signed_headers, signature
+                );
+                ("x-amz-date", "x-amz-content-sha256", auth)
+            }
+        };
+
+        let resp = self
+            .client
+            .get(&url)
+            .header("Host", &host)
+            .header(date_hdr, &amz_date)
+            .header(hash_hdr, &payload_hash)
+            .header("Authorization", auth_header)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(ObjectStoreError::RemoteStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(text)
     }
 
     async fn signed_request(
@@ -394,6 +572,79 @@ impl ObjectStore for OssObjectStore {
         self.signed_request(Method::DELETE, key, None, None).await?;
         Ok(())
     }
+
+    async fn list_objects(&self, prefix: &str) -> Result<Vec<StoredObjectInfo>, ObjectStoreError> {
+        let norm_sub = prefix.trim().trim_start_matches('/').replace('\\', "/");
+        let base_prefix = self.cfg.prefix.trim().trim_matches('/');
+        let full_prefix = match (base_prefix.is_empty(), norm_sub.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => norm_sub,
+            (false, true) => format!("{base_prefix}/"),
+            (false, false) => format!("{base_prefix}/{norm_sub}"),
+        };
+        let strip_prefix = if base_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{base_prefix}/")
+        };
+
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        for page in 1..=200 {
+            let mut params = vec![
+                ("list-type", "2".to_string()),
+                ("max-keys", "1000".to_string()),
+            ];
+            if !full_prefix.is_empty() {
+                params.push(("prefix", full_prefix.clone()));
+            }
+            if let Some(ref ct) = token {
+                params.push(("continuation-token", ct.clone()));
+            }
+            let xml = self.signed_bucket_query(&params).await?;
+            let listing = parse_list_objects_v2_xml(&xml)?;
+            for ListItem {
+                key: raw_key,
+                size: size_bytes,
+            } in listing.contents
+            {
+                if !raw_key.starts_with(&full_prefix) {
+                    return Err(ObjectStoreError::InvalidKey(
+                        "object outside requested prefix".into(),
+                    ));
+                }
+                let rel_key = if strip_prefix.is_empty() {
+                    raw_key
+                } else if let Some(stripped) = raw_key.strip_prefix(&strip_prefix) {
+                    stripped.to_string()
+                } else {
+                    continue;
+                };
+                if rel_key.is_empty() || rel_key.ends_with('/') {
+                    continue;
+                }
+                let uri = self.uri_for(&rel_key);
+                out.push(StoredObjectInfo {
+                    key: rel_key,
+                    uri,
+                    size_bytes,
+                });
+            }
+            if !listing.is_truncated {
+                break;
+            }
+            let next = listing.next_continuation_token.unwrap_or_default();
+            if page == 200 || !seen_tokens.insert(next.clone()) {
+                return Err(ObjectStoreError::Config(
+                    "incomplete listing: page limit or repeated continuation token".into(),
+                ));
+            }
+            token = Some(next);
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
 }
 
 /// Dual-write hybrid store combining a primary OSS/S3 bucket (e.g. NAS MinIO or Aliyun OSS)
@@ -473,11 +724,100 @@ impl ObjectStore for HybridObjectStore {
     async fn delete_object(&self, key: &str) -> Result<(), ObjectStoreError> {
         let p = self.primary.delete_object(key).await;
         let m = self.mirror.delete_object(key).await;
-        if p.is_ok() || m.is_ok() {
-            Ok(())
-        } else {
-            p
+        // Release a user's quota only once both physical copies are gone.
+        p.and(m)
+    }
+
+    async fn list_objects(&self, prefix: &str) -> Result<Vec<StoredObjectInfo>, ObjectStoreError> {
+        use std::collections::BTreeMap;
+        let p_res = self.primary.list_objects(prefix).await;
+        let m_res = self.mirror.list_objects(prefix).await;
+        let mut merged: BTreeMap<String, StoredObjectInfo> = BTreeMap::new();
+        match (p_res, m_res) {
+            (Ok(p_list), Ok(m_list)) => {
+                for item in m_list {
+                    merged.insert(item.key.clone(), item);
+                }
+                for item in p_list {
+                    merged
+                        .entry(item.key.clone())
+                        .and_modify(|e| {
+                            e.uri = item.uri.clone();
+                            e.size_bytes = e.size_bytes.max(item.size_bytes);
+                        })
+                        .or_insert(item);
+                }
+                Ok(merged.into_values().collect())
+            }
+            // A partial mirror listing cannot justify missing-file alerts or a prune.
+            (Err(err), _) | (_, Err(err)) => Err(err),
         }
+    }
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListItem {
+    key: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListPage {
+    #[serde(default)]
+    contents: Vec<ListItem>,
+    is_truncated: bool,
+    next_continuation_token: Option<String>,
+    key_count: Option<usize>,
+}
+
+fn parse_list_objects_v2_xml(xml: &str) -> Result<ListPage, ObjectStoreError> {
+    #[derive(Deserialize)]
+    enum Response {
+        ListBucketResult(ListPage),
+    }
+    let Response::ListBucketResult(page) = quick_xml::de::from_str(xml)
+        .map_err(|e| ObjectStoreError::Config(format!("invalid list response: {e}")))?;
+    if (page.is_truncated
+        && page
+            .next_continuation_token
+            .as_deref()
+            .is_none_or(str::is_empty))
+        || page.key_count.is_some_and(|n| n != page.contents.len())
+        || page.contents.iter().any(|item| item.key.is_empty())
+    {
+        return Err(ObjectStoreError::Config("incomplete object listing".into()));
+    }
+    Ok(page)
+}
+
+#[test]
+fn incomplete_listings_never_authorize_cleanup() {
+    let xml = r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>a&amp;lt;b</Key><Size>7</Size></Contents></ListBucketResult>"#;
+    let result = parse_list_objects_v2_xml(xml).unwrap();
+    assert_eq!(result.contents[0].key, "a&lt;b");
+    for bad in [
+        xml.replace("false", "true"),
+        xml.replace(">1<", ">2<"),
+        xml.replace(">7<", ">?<"),
+        xml.replace("ListBucketResult", "Error"),
+        xml.replace("</Contents>", ""),
+    ] {
+        assert!(parse_list_objects_v2_xml(&bad).is_err());
     }
 }
 

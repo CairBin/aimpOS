@@ -1,12 +1,32 @@
+mod backup;
+mod deploy_wizard;
 pub(crate) mod fleet;
 mod governance;
-mod recovery;
+mod monitor;
+pub(crate) mod operations;
+mod vault;
+pub use vault::generate_backup_key;
 mod quota;
+mod reconcile;
+mod recovery;
+mod reservations;
 mod workspace_sync;
 use workspace_sync::{StagedSnapshot, WorkspaceSchedule};
+pub use backup::{
+    restore_backup_archive, verify_backup_archive_bytes, BackupEntryHash, ControlPlaneBackupInfo,
+    ControlPlaneBackupManifest, ControlPlaneBackupVerifyReport, ControlPlaneRestoreReport,
+};
+pub use deploy_wizard::{
+    deploy_wizard_presets, DeployWizardBundle, DeployWizardPreset, DeployWizardRequest,
+    GeneratedCommand, GeneratedConfigFile,
+};
 pub use governance::{
     AuditCategoryCounts, AuditCenterSummary, AuditFilter, UserResourceConsumption,
     UserStoragePurgeReport, UserStorageUsage,
+};
+pub use monitor::{ClusterMonitorSummary, MachineMonitorCard, MonitorAlert, MonitorReconcileStatus};
+pub use reconcile::{
+    MissingReferenceInfo, OrphanedObjectInfo, StorageReconcileReport, UserStorageDrift,
 };
 pub use quota::AccountQuota;
 use quota::{occupies_slot, UsageBook};
@@ -158,6 +178,10 @@ pub struct ClusterOverview {
     pub audit_records: usize,
     pub audit_verified: bool,
     pub audit_head_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_port: Option<u16>,
+    #[serde(default)]
+    pub ws_separated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,7 +603,15 @@ pub struct AssetDiffResponse {
     pub right_html: Option<String>,
 }
 
+impl ConnectedNode {
+    fn upgrading(&self) -> bool {
+        self.upgrade_until
+            .is_some_and(|until| until > std::time::Instant::now())
+    }
+}
+
 struct ConnectedNode {
+    upgrade_until: Option<std::time::Instant>,
     bound: bool,
     disconnect: Option<tokio::sync::oneshot::Sender<()>>,
     samples: VecDeque<fleet::Sample>,
@@ -598,9 +630,44 @@ struct ReadyTask {
     submitted: DateTime<Utc>,
 }
 
+struct StoredReport {
+    uri: String,
+    html_uri: Option<String>,
+    bytes: u64,
+    html_bytes: u64,
+    _permit: Option<quota::StoragePermit>,
+}
+
+impl StoredReport {
+    fn attach(&self, process: &mut ProcessRecord) {
+        process.artifact_uri = Some(self.uri.clone());
+        process.html_artifact_uri = self.html_uri.clone();
+        process.html_artifact_bytes = self.html_bytes;
+        process.output_bytes = Some(self.bytes);
+    }
+}
+
+struct StoredFiles {
+    files: Vec<ArtifactFileEntry>,
+    bundle_uri: Option<String>,
+    bundle_bytes: u64,
+    _permit: Option<quota::StoragePermit>,
+}
+
+// Keep uploaded results and their quota reservations private until the scheduler
+// accepts this exact assignment. A reconnect can occur during any store await.
+struct WorkerUploads {
+    attempt: u32,
+    report: Option<(StoredReport, String)>,
+    files: Option<StoredFiles>,
+}
+
 struct KernelInner {
     // Last successful owner across dispatch passes. None is the system queue.
     schedule_lock: std::sync::Mutex<Option<String>>,
+    pending_storage: std::sync::Mutex<HashMap<String, u64>>,
+    storage_maintenance: tokio::sync::Mutex<()>,
+    purging_workspace: std::sync::Mutex<Option<String>>,
     accounts: RwLock<Option<BTreeMap<String, quota::AccountEntry>>>,
     registry: fleet::SharedRegistry,
     nodes: RwLock<HashMap<NodeId, ConnectedNode>>,
@@ -626,11 +693,17 @@ struct KernelInner {
     runtime_config: RwLock<AimpConfig>,
     config_source: RwLock<String>,
     public_bind_addr: RwLock<String>,
+    public_ws_bind_addr: RwLock<Option<String>>,
     auth_enabled: RwLock<bool>,
     balance_cache: RwLock<Option<(DateTime<Utc>, Vec<ProviderBalanceInfo>)>>,
     schedules: ScheduleRegistry,
     overrides_path: RwLock<Option<PathBuf>>,
     overrides: RwLock<RuntimeOverrides>,
+    last_reconcile: RwLock<Option<StorageReconcileReport>>,
+    reconcile_failed: std::sync::atomic::AtomicBool,
+    operations: operations::Operations,
+    backup_dir: RwLock<Option<PathBuf>>,
+    latest_backup: RwLock<Option<ControlPlaneBackupInfo>>,
 }
 
 /// Distributed AI OS Control Plane:
@@ -773,6 +846,9 @@ impl KernelEngine {
             supervisor: None,
             inner: Arc::new(KernelInner {
                 schedule_lock: std::sync::Mutex::new(None),
+                pending_storage: Default::default(),
+                storage_maintenance: Default::default(),
+                purging_workspace: Default::default(),
                 accounts: RwLock::new(None),
                 registry: Default::default(),
                 nodes: RwLock::new(HashMap::new()),
@@ -798,11 +874,17 @@ impl KernelEngine {
                 runtime_config: RwLock::new(AimpConfig::default()),
                 config_source: RwLock::new("<defaults>".to_string()),
                 public_bind_addr: RwLock::new("127.0.0.1:7070".to_string()),
+                public_ws_bind_addr: RwLock::new(None),
                 auth_enabled: RwLock::new(false),
                 balance_cache: RwLock::new(None),
                 schedules: ScheduleRegistry::in_memory(),
                 overrides_path: RwLock::new(None),
                 overrides: RwLock::new(RuntimeOverrides::default()),
+                last_reconcile: RwLock::new(None),
+                reconcile_failed: false.into(),
+                operations: Default::default(),
+                backup_dir: RwLock::new(None),
+                latest_backup: RwLock::new(None),
             }),
         }
     }
@@ -824,6 +906,7 @@ impl KernelEngine {
         supervisor_model: impl Into<String>,
     ) -> Result<Self, KernelError> {
         let supervisor_model = supervisor_model.into();
+        let operations = operations::Operations::load(&store)?;
         let snapshot = store.load_all()?;
 
         let mut processes = snapshot.processes;
@@ -898,6 +981,9 @@ impl KernelEngine {
             supervisor: None,
             inner: Arc::new(KernelInner {
                 schedule_lock: std::sync::Mutex::new(None),
+                pending_storage: Default::default(),
+                storage_maintenance: Default::default(),
+                purging_workspace: Default::default(),
                 accounts: RwLock::new(None),
                 registry: fleet::Registry::restore(&store, snapshot.nodes_history)?,
                 nodes: RwLock::new(HashMap::new()),
@@ -923,11 +1009,17 @@ impl KernelEngine {
                 runtime_config: RwLock::new(AimpConfig::default()),
                 config_source: RwLock::new("<defaults>".to_string()),
                 public_bind_addr: RwLock::new("127.0.0.1:7070".to_string()),
+                public_ws_bind_addr: RwLock::new(None),
                 auth_enabled: RwLock::new(false),
                 balance_cache: RwLock::new(None),
                 schedules,
                 overrides_path: RwLock::new(None),
                 overrides: RwLock::new(RuntimeOverrides::default()),
+                last_reconcile: RwLock::new(None),
+                reconcile_failed: false.into(),
+                operations,
+                backup_dir: RwLock::new(None),
+                latest_backup: RwLock::new(None),
             }),
         })
     }
@@ -1052,6 +1144,25 @@ impl KernelEngine {
         *self.inner.auth_enabled.write().unwrap() = auth_enabled;
     }
 
+    pub fn set_runtime_ws_endpoint(&self, ws_bind_addr: Option<String>) {
+        *self.inner.public_ws_bind_addr.write().unwrap() = ws_bind_addr;
+    }
+
+    /// Returns `(ws_port, ws_separated)` where `ws_separated` is true when WS runs on a dedicated port.
+    pub fn ws_endpoint_info(&self) -> (Option<u16>, bool) {
+        let web = self.inner.public_bind_addr.read().unwrap().clone();
+        let ws = self.inner.public_ws_bind_addr.read().unwrap().clone();
+        let parse_port = |addr: &str| {
+            addr.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        };
+        match ws {
+            Some(ws_addr) if ws_addr != web => (parse_port(&ws_addr), true),
+            Some(ws_addr) => (parse_port(&ws_addr), false),
+            None => (parse_port(&web), false),
+        }
+    }
+
     pub fn current_strong_provider(&self) -> Option<Arc<dyn LlmProvider>> {
         self.inner.strong_provider.read().unwrap().clone()
     }
@@ -1074,6 +1185,10 @@ impl KernelEngine {
     /// and sets the maximum inline preview length retained inside SQLite.
     pub fn set_object_store(&self, store: Arc<dyn ObjectStore>, inline_preview_chars: usize) {
         *self.inner.object_store.write().unwrap() = store;
+        *self.inner.last_reconcile.write().unwrap() = None;
+        self.inner
+            .reconcile_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.inner.inline_preview_chars.write().unwrap() = inline_preview_chars.max(64);
     }
 
@@ -1263,9 +1378,21 @@ impl KernelEngine {
         tx: mpsc::UnboundedSender<KernelToNode>,
         model_tiers: Vec<ModelTier>,
     ) -> Uuid {
-        self.register_session(node_id, name, capabilities, metrics, tx, fleet::Admission {
-            tiers: model_tiers, generation: None, bound: true, disconnect: None,
-        }).unwrap_or_default()
+        self.register_session(
+            node_id,
+            name,
+            capabilities,
+            metrics,
+            tx,
+            fleet::Admission {
+                worker_version: None,
+                tiers: model_tiers,
+                generation: None,
+                bound: true,
+                disconnect: None,
+            },
+        )
+        .unwrap_or_default()
     }
 
     pub(crate) fn register_session(
@@ -1283,6 +1410,10 @@ impl KernelEngine {
         let samples = VecDeque::from([fleet::Sample::new(&metrics)]);
         let model_tiers = permit.tiers;
         let info = NodeInfo {
+            managed: permit.bound && node_id.starts_with(&format!("{name}:managed-")),
+            worker_version: permit
+                .worker_version
+                .filter(|v| v.len() <= 48 && semver::Version::parse(v).is_ok()),
             maintenance: mode == fleet::Mode::Maintenance,
             node_id: node_id.clone(),
             name: name.clone(),
@@ -1308,9 +1439,16 @@ impl KernelEngine {
                 }
             }
             self.inner.nodes.write().unwrap().insert(
-                node_id.clone(), ConnectedNode {
-                    info, tx, model_tiers, samples, bound: permit.bound, disconnect: permit.disconnect
-                }
+                node_id.clone(),
+                ConnectedNode {
+                    upgrade_until: None,
+                    info,
+                    tx,
+                    model_tiers,
+                    samples,
+                    bound: permit.bound,
+                    disconnect: permit.disconnect,
+                },
             );
         }
         info!(%node_id, %session_id, "node registered with kernel relay");
@@ -1513,6 +1651,8 @@ impl KernelEngine {
                 artifact_uri: None,
                 html_artifact_uri: None,
                 artifact_bundle_uri: None,
+                artifact_bundle_bytes: 0,
+                html_artifact_bytes: 0,
                 artifact_files: Vec::new(),
                 output_bytes: None,
                 error: None,
@@ -1832,25 +1972,22 @@ impl KernelEngine {
     pub fn schedule_ready_tasks(&self) {
         // Concurrent submissions and worker completions must not dispatch the same PID twice.
         let mut cursor = self.inner.schedule_lock.lock().unwrap();
-        let (mut free_slots, mut total_docker_cpu_millis, mut total_docker_memory_mb): (u64, u64, u64) = {
-            let nodes = self.inner.nodes.read().unwrap();
-            let mut slots = 0u64;
-            let mut cpu = 0u64;
-            let mut mem = 0u64;
-            for n in nodes.values().filter(|n| n.info.online && !n.info.maintenance && !n.tx.is_closed()) {
-                slots = slots.saturating_add(u64::from(
+        let mut free_slots: u64 = self
+            .inner
+            .nodes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|n| n.info.online && !n.info.maintenance && !n.upgrading() && !n.tx.is_closed())
+            .map(|n| {
+                u64::from(
                     n.info
                         .metrics
                         .max_processes
                         .saturating_sub(n.info.metrics.active_processes),
-                ));
-                if n.info.capabilities.runtimes.contains(&aimp_proto::RuntimeKind::Docker) {
-                    cpu = cpu.saturating_add(u64::from(n.info.capabilities.cpu_cores) * 1000);
-                    mem = mem.saturating_add(n.info.capabilities.memory_mb);
-                }
-            }
-            (slots, cpu, mem)
-        };
+                )
+            })
+            .sum();
         if free_slots == 0 {
             return;
         }
@@ -1928,14 +2065,7 @@ impl KernelEngine {
             }
         }
 
-        for used in reservations.values() {
-            total_docker_cpu_millis = total_docker_cpu_millis.saturating_sub(used.cpu_millis);
-            total_docker_memory_mb = total_docker_memory_mb.saturating_sub(used.memory_mb);
-        }
-
-        // Priority-tiered fair scheduling: higher priority dispatches first; within the same
-        // priority tier, preserve round-robin cursor fairness. Admin/system tasks (owner == None)
-        // default to i32::MAX so system control tasks are never starved by user quotas.
+        // Admin/system tasks share the default priority and respect user reservations.
         type PriorityBucket = Vec<(Option<String>, VecDeque<ReadyTask>)>;
         let mut tiers: BTreeMap<std::cmp::Reverse<i32>, PriorityBucket> = BTreeMap::new();
         for (owner, mut queue) in queues {
@@ -1966,36 +2096,6 @@ impl KernelEngine {
                         worker_limits: quota.limits.worker.clone(),
                     }
                 });
-                // Compute reserved cluster headroom held for OTHER enabled, unblocked accounts.
-                let (other_reserved_slots, other_reserved_cpu, other_reserved_mem) =
-                    if let Some(id) = owner.as_ref() {
-                        quotas.values().filter(|q| {
-                            q.user_id != *id && q.enabled && q.budget_blocker().is_none()
-                        }).fold((0u64, 0u64, 0u64), |(s, c, m), q| {
-                            (
-                                s.saturating_add(q.reserved_slots.saturating_sub(q.active) as u64),
-                                c.saturating_add(
-                                    q.reserved_docker_cpu_millis
-                                        .saturating_sub(q.docker_reserved.cpu_millis),
-                                ),
-                                m.saturating_add(
-                                    q.reserved_docker_memory_mb
-                                        .saturating_sub(q.docker_reserved.memory_mb),
-                                ),
-                            )
-                        })
-                    } else {
-                        (0, 0, 0)
-                    };
-
-                if let Some(id) = owner.as_ref() {
-                    let quota = &quotas[id];
-                    let within_own_slots = quota.active < quota.reserved_slots;
-                    if !within_own_slots && free_slots <= other_reserved_slots {
-                        continue;
-                    }
-                }
-
                 // Skip an incompatible runtime or held lease without costing the user their turn.
                 while let Some(task) = queue.pop_front() {
                     let resources = task.resources;
@@ -2004,36 +2104,16 @@ impl KernelEngine {
                         if !resources.fits(quota.docker_reserved, &quota.limits.worker) {
                             continue;
                         }
-                        if resources.cpu_millis > 0 {
-                            let projected_cpu =
-                                quota.docker_reserved.cpu_millis.saturating_add(resources.cpu_millis);
-                            let within_own_cpu = projected_cpu <= quota.reserved_docker_cpu_millis;
-                            if !within_own_cpu
-                                && total_docker_cpu_millis.saturating_sub(resources.cpu_millis)
-                                    < other_reserved_cpu
-                            {
-                                continue;
-                            }
-                        }
-                        if resources.memory_mb > 0 {
-                            let projected_mem =
-                                quota.docker_reserved.memory_mb.saturating_add(resources.memory_mb);
-                            let within_own_mem = projected_mem <= quota.reserved_docker_memory_mb;
-                            if !within_own_mem
-                                && total_docker_memory_mb.saturating_sub(resources.memory_mb)
-                                    < other_reserved_mem
-                            {
-                                continue;
-                            }
-                        }
                     }
-                    if self.try_dispatch(task, scope.as_ref(), &mut reservations, &mut workspaces) {
+                    if self.try_dispatch(
+                        task,
+                        scope.as_ref(),
+                        &mut reservations,
+                        &mut workspaces,
+                        &quotas,
+                    ) {
                         *cursor = owner.clone();
                         free_slots -= 1;
-                        total_docker_cpu_millis =
-                            total_docker_cpu_millis.saturating_sub(resources.cpu_millis);
-                        total_docker_memory_mb =
-                            total_docker_memory_mb.saturating_sub(resources.memory_mb);
                         if free_slots == 0 {
                             return;
                         }
@@ -2061,6 +2141,7 @@ impl KernelEngine {
         scope: Option<&aimp_proto::ExecutionScope>,
         reservations: &mut HashMap<NodeId, aimp_proto::DockerResources>,
         workspaces: &mut WorkspaceSchedule,
+        quotas: &BTreeMap<String, AccountQuota>,
     ) -> bool {
         let ReadyTask {
             resources,
@@ -2078,8 +2159,14 @@ impl KernelEngine {
         if scope.is_some_and(|s| s.check_task(&unit).is_err()) {
             return false;
         }
-        let project = scope.and_then(|s| s.synced_project(&unit).map(|name| (s.user_id.clone(), name)));
-        if project.as_ref().is_some_and(|key| workspaces.busy(key)) {
+        let project = scope.and_then(|s| {
+            s.synced_project(&unit)
+                .map(|name| (s.user_id.clone(), name))
+        });
+        if project.as_ref().is_some_and(|key| {
+            workspaces.busy(key)
+                || self.inner.purging_workspace.lock().unwrap().as_ref() == Some(&key.0)
+        }) {
             return false;
         }
         let required_runtime = unit.runtime.kind();
@@ -2091,6 +2178,7 @@ impl KernelEngine {
                 .filter(|n| {
                     n.info.online
                         && !n.info.maintenance
+                        && !n.upgrading()
                         && !n.tx.is_closed()
                         && n.info.capabilities.runtimes.contains(&required_runtime)
                         && (project.is_none() || n.info.capabilities.supports_workspace_sync)
@@ -2110,6 +2198,15 @@ impl KernelEngine {
                             .required_labels
                             .iter()
                             .all(|(k, v)| n.info.capabilities.labels.get(k) == Some(v))
+                        && reservations::preserves_capacity(
+                            &nodes,
+                            quotas,
+                            reservations,
+                            &n.info.node_id,
+                            scope.map(|s| s.user_id.as_str()),
+                            required_runtime,
+                            resources,
+                        )
                 })
                 .max_by(|a, b| {
                     let score = |m: &NodeMetrics| -> f32 {
@@ -2312,7 +2409,16 @@ impl KernelEngine {
         resume_after: Option<DateTime<Utc>>,
     ) {
         self.commit_process_update(
-            node_id, process_id, state, container_id, checkpoint, output, error, resume_after, None,
+            node_id,
+            process_id,
+            state,
+            container_id,
+            checkpoint,
+            output,
+            error,
+            resume_after,
+            None,
+            None,
         );
     }
 
@@ -2328,6 +2434,7 @@ impl KernelEngine {
         error: Option<String>,
         resume_after: Option<DateTime<Utc>>,
         mut staged: Option<StagedSnapshot>,
+        uploads: Option<WorkerUploads>,
     ) {
         let schedule = self.inner.schedule_lock.lock().unwrap();
         let mut updated_record = None;
@@ -2350,6 +2457,26 @@ impl KernelEngine {
                 }
                 if staged.as_ref().is_some_and(|v| v.attempt != proc.attempt) {
                     return;
+                }
+                if let Some(uploads) = uploads {
+                    if proc.node_id.as_deref() != Some(node_id) || proc.attempt != uploads.attempt {
+                        return;
+                    }
+                    if let Some(files) = uploads.files {
+                        proc.artifact_files = files.files;
+                        proc.artifact_bundle_uri = files.bundle_uri;
+                        proc.artifact_bundle_bytes = files.bundle_bytes;
+                    }
+                    if let Some((report, full_output)) = uploads.report {
+                        report.attach(proc);
+                        let mut cache = self.inner.recent_full_outputs.write().unwrap();
+                        if cache.len() >= 32 {
+                            if let Some(first_key) = cache.keys().next().copied() {
+                                cache.remove(&first_key);
+                            }
+                        }
+                        cache.insert(process_id, full_output);
+                    }
                 }
                 let was_terminal = proc.state.is_terminal();
                 let was_paused_quota = proc.state == ProcessState::PausedQuota;
@@ -2496,15 +2623,18 @@ impl KernelEngine {
                 if state == ProcessState::Completed && rec.artifact_uri.is_none() {
                     if let Some(ref out_text) = output {
                         if !out_text.trim().is_empty() {
+                            // Standalone kernels keep their legacy disk archive. Managed
+                            // users must never fall back to an unmetered shared directory.
+                            let standalone = self.inner.accounts.read().unwrap().is_none();
                             let meta = self.inner.graphs.read().unwrap().get(&graph_id).map(|g| {
                                 let idx = g
                                     .units
                                     .iter()
                                     .position(|u| u.id == task_id)
                                     .unwrap_or(0);
-                                (g.title.clone(), idx)
+                                (g.title.clone(), idx, standalone || g.owner_id.is_none())
                             });
-                            if let Some((g_title, unit_idx)) = meta {
+                            if let Some((g_title, unit_idx, true)) = meta {
                                 if let Ok(written) = archive_task_deliverable(
                                     &self.inner.deliverables_root,
                                     graph_id,
@@ -2664,6 +2794,39 @@ impl KernelEngine {
         artifact_files: Vec<ArtifactFilePayload>,
         workspace_image: Option<aimp_proto::WorkspaceImage>,
     ) {
+        let Some(attempt) = self
+            .inner
+            .processes
+            .read()
+            .unwrap()
+            .get(&process_id)
+            .filter(|p| {
+                p.node_id.as_deref() == Some(node_id)
+                    && !p.state.is_terminal()
+                    && p.state != ProcessState::Orphaned
+            })
+            .map(|p| p.attempt)
+        else {
+            return;
+        };
+        let still_assigned = || {
+            self.inner
+                .processes
+                .read()
+                .unwrap()
+                .get(&process_id)
+                .is_some_and(|p| {
+                    p.node_id.as_deref() == Some(node_id)
+                        && p.attempt == attempt
+                        && !p.state.is_terminal()
+                        && p.state != ProcessState::Orphaned
+                })
+        };
+        let mut uploads = WorkerUploads {
+            attempt,
+            report: None,
+            files: None,
+        };
         if state == ProcessState::Completed {
             if let Some(limits) = self.process_worker_limits(process_id) {
                 if let Err(reason) = limits.check_output(output.as_deref(), &artifact_files) {
@@ -2708,6 +2871,9 @@ impl KernelEngine {
         }
 
         if state == ProcessState::Completed {
+            if !still_assigned() {
+                return;
+            }
             if let Some(patch_str) = patch.filter(|p| !p.trim().is_empty()) {
                 let unit_opt = self
                     .inner
@@ -2781,20 +2947,28 @@ impl KernelEngine {
             }
         }
 
+        if !still_assigned() {
+            return;
+        }
         // Archive any captured real workspace files (source code, configs, images, binaries)
         // to ObjectStore + build a universal UTF-8 ZIP bundle BEFORE finalizing the process record.
         if state == ProcessState::Completed && !artifact_files.is_empty() {
-            if let Some((archived_entries, zip_uri)) = self
-                .archive_real_artifact_files(process_id, output.as_deref(), &artifact_files)
+            if let Some(files) = self
+                .archive_real_artifact_files(
+                    process_id,
+                    attempt,
+                    output.as_deref(),
+                    &artifact_files,
+                )
                 .await
             {
-                let count = archived_entries.len();
-                {
-                    let mut procs = self.inner.processes.write().unwrap();
-                    if let Some(p) = procs.get_mut(&process_id) {
-                        p.artifact_files = archived_entries;
-                        p.artifact_bundle_uri = zip_uri.clone();
-                    }
+                let count = files.files.len();
+                if files.files.iter().any(|f| f.uri.is_none()) {
+                    state = ProcessState::Failed;
+                    error = Some("artifact upload failed; check object storage".into());
+                }
+                if !still_assigned() {
+                    return;
                 }
                 self.push_log(
                     Some(process_id),
@@ -2802,8 +2976,14 @@ impl KernelEngine {
                     "artifacts",
                     format!(
                         "archived {count} real file(s) -> {}",
-                        zip_uri.as_deref().unwrap_or("object_store")
+                        files.bundle_uri.as_deref().unwrap_or("object_store")
                     ),
+                );
+                uploads.files = Some(files);
+            } else {
+                state = ProcessState::Failed;
+                error = Some(
+                    "could not archive artifacts: invalid payload or storage quota exceeded".into(),
                 );
             }
         }
@@ -2814,33 +2994,21 @@ impl KernelEngine {
             if let Some(full_output) = output.as_ref() {
                 let preview_cap = *self.inner.inline_preview_chars.read().unwrap();
                 if full_output.chars().count() > preview_cap {
-                    if let Some((art_uri, html_uri, byte_len)) =
-                        self.offload_output_to_object_store(process_id, full_output).await
+                    if let Some(report) = self
+                        .offload_output_to_object_store(process_id, attempt, full_output)
+                        .await
                     {
-                        {
-                            let mut cache = self.inner.recent_full_outputs.write().unwrap();
-                            if cache.len() >= 32 {
-                                if let Some(first_key) = cache.keys().next().copied() {
-                                    cache.remove(&first_key);
-                                }
-                            }
-                            cache.insert(process_id, full_output.clone());
+                        if !still_assigned() {
+                            return;
                         }
-                        {
-                            let mut procs = self.inner.processes.write().unwrap();
-                            if let Some(p) = procs.get_mut(&process_id) {
-                                p.artifact_uri = Some(art_uri.clone());
-                                p.html_artifact_uri = html_uri;
-                                p.output_bytes = Some(byte_len);
-                            }
-                        }
-                        output = Some(make_inline_preview(full_output, preview_cap));
+                        let preview = make_inline_preview(full_output, preview_cap);
                         self.push_log(
                             Some(process_id),
                             None,
                             "storage",
-                            format!("offloaded {byte_len} bytes -> {art_uri}"),
+                            format!("offloaded {} bytes -> {}", report.bytes, report.uri),
                         );
+                        uploads.report = Some((report, output.replace(preview).unwrap()));
                     }
                 }
             }
@@ -2856,14 +3024,16 @@ impl KernelEngine {
             error,
             resume_after,
             staged,
+            Some(uploads),
         );
     }
 
     async fn offload_output_to_object_store(
         &self,
         process_id: ProcessId,
+        attempt: u32,
         raw_output: &str,
-    ) -> Option<(String, Option<String>, u64)> {
+    ) -> Option<StoredReport> {
         let (graph_id, task_id, graph_title, unit_idx, owner_id) = {
             let procs = self.inner.processes.read().unwrap();
             let p = procs.get(&process_id)?;
@@ -2888,6 +3058,12 @@ impl KernelEngine {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '_' })
             .collect();
+        // A late upload from an older dispatch must never overwrite a retry.
+        let safe_task = if attempt > 1 {
+            format!("{safe_task}_attempt_{attempt}")
+        } else {
+            safe_task
+        };
         let safe_title: String = graph_title
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || ('\u{4E00}'..='\u{9FFF}').contains(c))
@@ -2905,24 +3081,16 @@ impl KernelEngine {
 
         let clean_body = strip_node_prefix(raw_output);
         let byte_len = clean_body.len() as u64;
-        if let Err((used, limit)) =
-            self.check_storage_write_quota(owner_id.as_deref(), byte_len, "deliverable")
-        {
-            warn!(
-                %process_id,
-                used,
-                incoming = byte_len,
-                limit,
-                "user storage quota exceeded; skipping object store deliverable offload"
-            );
-            self.push_log(
-                Some(process_id),
-                None,
-                "storage",
-                format!("user storage quota exceeded ({used} + {byte_len} > {limit} bytes); offload skipped"),
-            );
-            return None;
-        }
+        let html = extract_html_document(clean_body);
+        let incoming = byte_len.saturating_add(html.as_ref().map_or(0, |doc| doc.len() as u64));
+        let permit = match self.reserve_storage(owner_id.as_deref(), incoming, "deliverable") {
+            Ok(permit) => permit,
+            Err((used, limit)) => {
+                self.push_log(Some(process_id), None, "storage",
+                    format!("user storage quota exceeded ({used} + {incoming} > {limit} bytes); output kept inline"));
+                return None;
+            }
+        };
         let md_key = format!("{user_prefix}{folder}/{:02}_{safe_task}.md", unit_idx + 1);
         let art_uri = match store
             .put_object(&md_key, clean_body.as_bytes(), "text/markdown; charset=utf-8")
@@ -2935,23 +3103,33 @@ impl KernelEngine {
             }
         };
 
-        let Some(html_doc) = extract_html_document(clean_body) else {
-            return Some((art_uri, None, byte_len));
+        let mut report = StoredReport {
+            uri: art_uri,
+            bytes: byte_len,
+            html_uri: None,
+            html_bytes: 0,
+            _permit: permit,
         };
-        let html_key = format!("{user_prefix}{folder}/{:02}_{safe_task}.html", unit_idx + 1);
-        let html_uri = store
-            .put_object(&html_key, html_doc.as_bytes(), "text/html; charset=utf-8")
-            .await
-            .ok();
-        Some((art_uri, html_uri, byte_len))
+        if let Some(doc) = html {
+            let key = format!("{user_prefix}{folder}/{:02}_{safe_task}.html", unit_idx + 1);
+            if let Ok(uri) = store
+                .put_object(&key, doc.as_bytes(), "text/html; charset=utf-8")
+                .await
+            {
+                report.html_uri = Some(uri);
+                report.html_bytes = doc.len() as u64;
+            }
+        }
+        Some(report)
     }
 
     async fn archive_real_artifact_files(
         &self,
         process_id: ProcessId,
+        attempt: u32,
         raw_output: Option<&str>,
         payloads: &[ArtifactFilePayload],
-    ) -> Option<(Vec<ArtifactFileEntry>, Option<String>)> {
+    ) -> Option<StoredFiles> {
         let (graph_id, task_id, graph_title, unit_idx, owner_id) = {
             let procs = self.inner.processes.read().unwrap();
             let p = procs.get(&process_id)?;
@@ -2970,28 +3148,6 @@ impl KernelEngine {
             (p.graph_id, p.task_id.clone(), title, idx, owner)
         };
 
-        let total_incoming: u64 = payloads
-            .iter()
-            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        if let Err((used, limit)) =
-            self.check_storage_write_quota(owner_id.as_deref(), total_incoming, "artifact_files")
-        {
-            warn!(
-                %process_id,
-                used,
-                incoming = total_incoming,
-                limit,
-                "user storage quota exceeded; refusing artifact file upload to object store"
-            );
-            self.push_log(
-                Some(process_id),
-                None,
-                "storage",
-                format!("user storage quota exceeded ({used} + {total_incoming} > {limit} bytes); artifact upload blocked"),
-            );
-            return None;
-        }
-
         let store = self.object_store();
         let graph_key = graph_id.simple();
         let safe_task: String = task_id
@@ -3004,6 +3160,12 @@ impl KernelEngine {
                 }
             })
             .collect();
+        // A late upload from an older dispatch must never overwrite a retry.
+        let safe_task = if attempt > 1 {
+            format!("{safe_task}_attempt_{attempt}")
+        } else {
+            safe_task
+        };
         let safe_title: String = graph_title
             .chars()
             .filter(|c| {
@@ -3025,61 +3187,63 @@ impl KernelEngine {
             .unwrap_or_default();
         let task_prefix = format!("{user_prefix}{folder}/{:02}_{safe_task}", unit_idx + 1);
 
-        let mut archived = Vec::with_capacity(payloads.len());
-        let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(payloads.len() + 1);
-
+        // Decode once and measure the actual bytes, not the worker's size hint.
+        let mut zip_entries = Vec::with_capacity(payloads.len() + 1);
+        let mut paths = HashSet::new();
+        let mut incoming = 0u64;
         for item in payloads {
-            let clean_rel = item
-                .path
-                .replace('\\', "/")
+            let path = item.path.replace('\\', "/");
+            if path
                 .split('/')
-                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                .collect::<Vec<_>>()
-                .join("/");
-            if clean_rel.is_empty() {
-                continue;
+                .any(|p| p.is_empty() || p == "." || p == "..")
+                || !paths.insert(path.clone())
+            {
+                return None;
             }
-            let Ok(bytes) = decode_base64(&item.content_base64) else {
-                continue;
-            };
-            let key = format!("{task_prefix}/files/{clean_rel}");
-            let uri = match store.put_object(&key, &bytes, &item.content_type).await {
-                Ok(u) => Some(u),
-                Err(err) => {
-                    warn!(%process_id, path = %clean_rel, %err, "failed to upload artifact file");
-                    None
-                }
-            };
-            zip_entries.push((clean_rel.clone(), bytes));
-            archived.push(ArtifactFileEntry {
-                path: clean_rel,
-                size_bytes: item.size_bytes,
+            let bytes = decode_base64(&item.content_base64).ok()?;
+            incoming = incoming.checked_add(bytes.len() as u64)?;
+            zip_entries.push((path, bytes));
+        }
+        if let Some(out) = raw_output {
+            let clean = strip_node_prefix(out);
+            if !clean.trim().is_empty() && !paths.contains("_REPORT.md") {
+                zip_entries.push(("_REPORT.md".into(), clean.as_bytes().to_vec()));
+            }
+        }
+        let zip = build_zip_archive(&zip_entries);
+        incoming = incoming.checked_add(zip.len() as u64)?;
+        let permit = self
+            .reserve_storage(owner_id.as_deref(), incoming, "artifact_files")
+            .ok()?;
+        let mut files = Vec::with_capacity(payloads.len());
+        for (item, (path, bytes)) in payloads.iter().zip(zip_entries) {
+            let key = format!("{task_prefix}/files/{path}");
+            let uri = store
+                .put_object(&key, &bytes, &item.content_type)
+                .await
+                .ok();
+            files.push(ArtifactFileEntry {
+                path,
+                size_bytes: bytes.len() as u64,
                 sha256: item.sha256.clone(),
                 content_type: item.content_type.clone(),
                 is_binary: item.is_binary,
                 uri,
             });
         }
-
-        if let Some(out) = raw_output {
-            let clean_body = strip_node_prefix(out);
-            if !clean_body.trim().is_empty() {
-                zip_entries.push(("_REPORT.md".into(), clean_body.as_bytes().to_vec()));
-            }
-        }
-
-        let zip_uri = if !zip_entries.is_empty() {
-            let zip_bytes = build_zip_archive(&zip_entries);
-            let zip_key = format!("{task_prefix}_bundle.zip");
-            store
-                .put_object(&zip_key, &zip_bytes, "application/zip")
-                .await
-                .ok()
+        let key = format!("{task_prefix}_bundle.zip");
+        let bundle_uri = store.put_object(&key, &zip, "application/zip").await.ok();
+        let bundle_bytes = if bundle_uri.is_some() {
+            zip.len() as u64
         } else {
-            None
+            0
         };
-
-        Some((archived, zip_uri))
+        Some(StoredFiles {
+            files,
+            bundle_uri,
+            bundle_bytes,
+            _permit: permit,
+        })
     }
 
     /// Lists all real archived files for a process (synthesizing virtual `output.md` / `preview.html`
@@ -3413,6 +3577,7 @@ impl KernelEngine {
     pub async fn migrate_db_outputs_to_object_store(
         &self,
     ) -> Result<StorageMigrationReport, KernelError> {
+        let _maintenance = self.inner.storage_maintenance.lock().await;
         let db_size_before = self
             .inner
             .store
@@ -3427,7 +3592,10 @@ impl KernelEngine {
                 .values()
                 .filter_map(|p| {
                     let out = p.output.as_ref()?;
-                    if out.chars().count() > preview_cap {
+                    if p.state.is_terminal()
+                        && p.artifact_uri.is_none()
+                        && out.chars().count() > preview_cap
+                    {
                         Some((p.process_id, out.clone()))
                     } else {
                         None
@@ -3440,15 +3608,11 @@ impl KernelEngine {
         let mut bytes_offloaded = 0u64;
 
         for (pid, full_out) in candidates {
-            if let Some((art_uri, html_uri, byte_len)) =
-                self.offload_output_to_object_store(pid, &full_out).await
-            {
+            if let Some(report) = self.offload_output_to_object_store(pid, 0, &full_out).await {
                 let updated_rec = {
                     let mut procs = self.inner.processes.write().unwrap();
                     if let Some(p) = procs.get_mut(&pid) {
-                        p.artifact_uri = Some(art_uri);
-                        p.html_artifact_uri = html_uri;
-                        p.output_bytes = Some(byte_len);
+                        report.attach(p);
                         p.output = Some(make_inline_preview(&full_out, preview_cap));
                         p.updated_at = Utc::now();
                         Some(p.clone())
@@ -3459,7 +3623,7 @@ impl KernelEngine {
                 if let Some(rec) = updated_rec {
                     self.persist_process_update(&rec);
                     migrated += 1;
-                    bytes_offloaded += byte_len;
+                    bytes_offloaded += report.bytes;
                 }
             }
         }
@@ -3492,15 +3656,11 @@ impl KernelEngine {
             for (pid, key) in local_uri_candidates {
                 if let Ok(bytes) = local_reader.get_object(&key).await {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
-                    if let Some((art_uri, html_uri, byte_len)) =
-                        self.offload_output_to_object_store(pid, &text).await
-                    {
+                    if let Some(report) = self.offload_output_to_object_store(pid, 0, &text).await {
                         let updated_rec = {
                             let mut procs = self.inner.processes.write().unwrap();
                             if let Some(p) = procs.get_mut(&pid) {
-                                p.artifact_uri = Some(art_uri);
-                                p.html_artifact_uri = html_uri;
-                                p.output_bytes = Some(byte_len);
+                                report.attach(p);
                                 p.updated_at = Utc::now();
                                 Some(p.clone())
                             } else {
@@ -3510,7 +3670,7 @@ impl KernelEngine {
                         if let Some(rec) = updated_rec {
                             self.persist_process_update(&rec);
                             migrated += 1;
-                            bytes_offloaded += byte_len;
+                            bytes_offloaded += report.bytes;
                         }
                     }
                 }
@@ -4240,6 +4400,8 @@ impl KernelEngine {
             audit_records: audit_records_vec.len(),
             audit_verified,
             audit_head_hash,
+            ws_port: self.ws_endpoint_info().0,
+            ws_separated: self.ws_endpoint_info().1,
         }
     }
 
@@ -4693,7 +4855,13 @@ impl KernelEngine {
 
     /// Generates copy-pasteable `aimp node join` commands for LAN / WSL2 / Docker machines.
     pub fn node_join_command(&self) -> NodeJoinCommandInfo {
-        let bind = self.inner.public_bind_addr.read().unwrap().clone();
+        let bind = self
+            .inner
+            .public_ws_bind_addr
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.inner.public_bind_addr.read().unwrap().clone());
         let auth_enabled = *self.inner.auth_enabled.read().unwrap();
         let port = bind
             .rsplit_once(':')
@@ -5187,6 +5355,8 @@ impl KernelEngine {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             let mut tick_count: u64 = 0;
+            let mut scan: Option<tokio::task::JoinHandle<()>> = None;
+            let mut backup: Option<tokio::task::JoinHandle<()>> = None;
             let mut month = Utc::now().format("%Y-%m").to_string();
             loop {
                 ticker.tick().await;
@@ -5210,7 +5380,27 @@ impl KernelEngine {
                 }
                 // Check cooldown expirations every 15s; probe remote balance APIs every 60s
                 // (only when at least one process is currently in PausedQuota).
-                let _ = engine.try_auto_resume_paused_quota(tick_count.is_multiple_of(4)).await;
+                let _ = engine
+                    .try_auto_resume_paused_quota(tick_count.is_multiple_of(4))
+                    .await;
+                if backup.as_ref().is_none_or(|j| j.is_finished()) && engine.automatic_backup_due()
+                {
+                    let worker = engine.clone();
+                    backup = Some(tokio::spawn(async move {
+                        if let Err(e) = worker.run_automatic_backup("scheduler").await {
+                            warn!(%e, "scheduled backup failed");
+                        }
+                    }));
+                }
+                // Periodic non-destructive NAS reconciliation every 15 minutes (60 ticks * 15s)
+                if tick_count.is_multiple_of(60) && scan.as_ref().is_none_or(|j| j.is_finished()) {
+                    let scanner = engine.clone();
+                    scan = Some(tokio::spawn(async move {
+                        if let Err(err) = scanner.reconcile_storage(None, None, "scheduler").await {
+                            warn!(%err, "automatic storage reconciliation failed");
+                        }
+                    }));
+                }
             }
         })
     }

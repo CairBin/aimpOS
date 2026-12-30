@@ -79,7 +79,9 @@ pub(super) struct StagedSnapshot {
     pub attempt: u32,
     blob: WorkspaceBlob,
     store: Arc<dyn ObjectStore>,
+    engine: KernelEngine,
     committed: bool,
+    _permit: Option<quota::StoragePermit>,
 }
 
 impl StagedSnapshot {
@@ -107,12 +109,35 @@ impl StagedSnapshot {
     fn retire(&self, retired: Vec<WorkspaceBlob>) {
         if !retired.is_empty() {
             let store = self.store.clone();
+            let engine = self.engine.clone();
             tokio::spawn(async move {
+                let _maintenance = engine.inner.storage_maintenance.lock().await;
                 for blob in retired {
                     if let Err(err) = store.delete_object(&blob_key_for(&blob)).await {
                         warn!(snapshot = %blob.id, "workspace cleanup failed: {err}");
+                        continue;
+                    }
+                    // Superseded generations remain in history, but a deleted head
+                    // must not keep charging quota after the next publish or restart.
+                    let _schedule = engine.inner.schedule_lock.lock().unwrap();
+                    let mut processes = engine.inner.processes.write().unwrap();
+                    for p in processes.values_mut().filter(|p| p.state.is_terminal()) {
+                        let Some(ws) = &p.workspace else { continue };
+                        if ws.head.as_ref().is_none_or(|b| b.id != blob.id) {
+                            continue;
+                        }
+                        let mut updated = p.clone();
+                        updated.workspace.as_mut().unwrap().head = None;
+                        if let Some(db) = &engine.inner.store {
+                            if let Err(err) = db.update_process_record(&updated) {
+                                warn!(snapshot = %blob.id, "retired snapshot still billed: {err}");
+                                continue;
+                            }
+                        }
+                        *p = updated;
                     }
                 }
+                engine.schedule_ready_tasks();
             });
         }
     }
@@ -217,20 +242,18 @@ impl KernelEngine {
         owner_id: Option<&str>,
         image: WorkspaceImage,
     ) -> Result<StagedSnapshot, &'static str> {
-        let size: usize = image.decode()?.iter().map(Vec::len).sum();
-        if self
-            .check_storage_write_quota(owner_id, size as u64, "workspace_snapshot")
-            .is_err()
-        {
-            return Err("storage quota exceeded (max_storage_bytes)");
-        }
+        image.decode()?;
         let serialized = serde_json::to_vec(&image).map_err(|_| "cannot encode workspace")?;
+        let size = serialized.len() as u64;
+        let permit = self
+            .reserve_storage(owner_id, size, "workspace_snapshot")
+            .map_err(|_| "storage quota exceeded (max_storage_bytes)")?;
         let id = Uuid::new_v4();
         let key = user_blob_key(owner_id, id);
         let blob = WorkspaceBlob {
             id,
             sha256: format!("{:x}", Sha256::digest(&serialized)),
-            bytes: size as u64,
+            bytes: size,
             files: image.files.len(),
             object_key: Some(key.clone()),
         };
@@ -246,7 +269,9 @@ impl KernelEngine {
             attempt: image.attempt,
             blob,
             store,
+            engine: self.clone(),
             committed: false,
+            _permit: permit,
         })
     }
 }

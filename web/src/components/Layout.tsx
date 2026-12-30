@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  ChartNoAxesCombined,
   Bell,
   Boxes,
   Cpu,
@@ -59,12 +60,14 @@ export const Layout: React.FC = () => {
     { to: '/artifacts', label: '产物中心', icon: FolderArchive },
   ];
   const infraNav: NavItem[] = [
-    ...(auth?.protected && auth.role === 'admin' ? [{ to: '/accounts', label: '用户与节点', icon: Users }] : []),
+    { to: '/resources', label: supervisor ? '我的资源' : '用户资源', icon: ChartNoAxesCombined },
+    { to: '/monitor', label: '集群监控', icon: Activity },
+    ...(auth?.role === 'admin' ? [{ to: '/accounts', label: '用户与用户组', icon: Users }] : []),
     { to: '/models', label: '模型管理', icon: Cpu },
     { to: '/cluster', label: supervisor ? '计算节点' : '节点运维', icon: Boxes, badge: overview?.nodes_online },
     { to: '/automation', label: '定时与通知', icon: Bell },
-    { to: '/storage', label: '存储与体检', icon: Database },
-    { to: '/audit', label: '日志与审计', icon: ScrollText },
+    { to: '/storage', label: '存储与备份', icon: Database },
+    { to: '/audit', label: '审计中心', icon: ScrollText },
   ];
 
   const primaryBalance = balances.find((b) => b.total_balance != null);
@@ -76,12 +79,14 @@ export const Layout: React.FC = () => {
     '/overview': '团队指挥',
     '/tasks': '任务中心',
     '/artifacts': '产物中心',
-    '/accounts': '用户与节点',
+    '/resources': supervisor ? '我的资源' : '用户资源看板',
+    '/monitor': '集群监控中心',
+    '/accounts': '用户与用户组管理',
     '/models': '模型管理中心',
-    '/cluster': supervisor ? '计算节点' : '节点运维与压测',
+    '/cluster': supervisor ? '计算节点' : '节点运维与部署向导',
     '/automation': '7×24 定时自治与通知',
-    '/storage': '对象存储与系统体检',
-    '/audit': '实时日志与 SHA-256 审计',
+    '/storage': '对象存储、NAS 对账与备份',
+    '/audit': '系统管理审计中心',
   };
   const pageTitle = pageTitleMap[location.pathname] || 'AIMP 工作台';
 
@@ -115,7 +120,7 @@ export const Layout: React.FC = () => {
       </div>
 
       <nav aria-label="主导航" className="flex-1 space-y-8 overflow-y-auto px-3 py-5">
-        {[primaryNav, infraNav.filter(item => !supervisor || ['/cluster', '/audit'].includes(item.to))].map((group, i) => (
+        {[primaryNav, infraNav.filter(item => !supervisor || ['/cluster', '/audit', '/resources'].includes(item.to))].map((group, i) => (
           <div key={i}>
             <div className="mb-3 px-4 text-xs font-medium tracking-wider text-slate-500 dark:text-slate-400">
               {i === 0 ? '工作台' : '集群与治理'}

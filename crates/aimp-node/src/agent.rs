@@ -244,6 +244,7 @@ impl NodeAgent {
         let telemetry = Arc::new(HostTelemetrySampler::new());
         let init_telem = telemetry.sample();
         let _ = out_tx.send(NodeToKernel::Register {
+            worker_version: Some(env!("CARGO_PKG_VERSION").into()),
             node_id: self.config.node_id.clone(),
             name: self.config.name.clone(),
             capabilities: self.capabilities(),

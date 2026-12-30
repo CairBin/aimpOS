@@ -47,7 +47,7 @@ function grantToTemplate(g: Grant): GroupTemplate {
 }
 
 export const AccountsPage: React.FC = () => {
-  const { overview, nodes, refreshAll } = useAimp();
+  const { auth, overview, nodes, refreshAll } = useAimp();
   const [tab, setTab] = useState<'users' | 'groups'>('users');
   const [directory, setDirectory] = useState<Directory>();
   const [groupsDir, setGroupsDir] = useState<GroupsDirectory>();
@@ -62,7 +62,7 @@ export const AccountsPage: React.FC = () => {
   const [notice, setNotice] = useState('');
 
   // Batch selection state on Supervisor list
-  const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [selection, setCheckedIds] = useState<string[]>([]);
   const [batchGroupId, setBatchGroupId] = useState('');
 
   // Group editor state
@@ -128,10 +128,14 @@ export const AccountsPage: React.FC = () => {
   }
 
   useEffect(() => {
+    if (!auth?.protected) {
+      setBusy(false);
+      return;
+    }
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
-  }, []);
+  }, [auth?.protected]);
 
   useEffect(() => {
     if (!dirty && !secret) return;
@@ -235,6 +239,9 @@ export const AccountsPage: React.FC = () => {
   const accounts = directory?.accounts ?? [];
   const groups = groupsDir?.groups ?? [];
   const rows = accounts.filter(a => a.id.toLowerCase().includes(query.trim().toLowerCase()));
+  const selectable = rows.filter(a => !a.suspended).map(a => a.id);
+  const checkedIds = selectable.filter(id => selection.includes(id));
+  const allChecked = selectable.length > 0 && checkedIds.length === selectable.length;
   const quotas = new Map(overview?.account_quotas?.map(q => [q.user_id, q]));
   const usage = selected && quotas.get(selected.id);
   const toggleCheck = (uid: string) =>
@@ -259,6 +266,21 @@ export const AccountsPage: React.FC = () => {
       {reload}
     </div>
   );
+
+  if (!auth?.protected) {
+    return (
+      <div className="ui-panel space-y-4 p-7">
+        <h2 className="flex items-center gap-2 text-lg font-semibold">
+          <Users className="size-5 text-blue-600" />
+          启用多用户与用户组管理
+        </h2>
+        <p className="text-sm text-slate-600 dark:text-slate-300">
+          当前 Kernel 运行在无鉴权开放模式（仅本机回环）。为防止未授权创建 Supervisor 或修改权限模板，请先在 <code>aimp.toml</code> 的 <code>[kernel]</code> 段配置 <code>admin_password</code>（或设置环境变量 <code>AIMP_ADMIN_PASSWORD</code>）并重启 Kernel。
+        </p>
+        <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 font-mono text-xs text-slate-100">{`[kernel]\nbind = "0.0.0.0:7070"\nws_bind = "0.0.0.0:7071"   # 可选：Web 端口与 WS 端口分离\nadmin_password = "your-strong-password"`}</pre>
+      </div>
+    );
+  }
 
   if (!directory) return failure || <p role="status" className="ui-muted">正在加载用户与节点…</p>;
 
@@ -307,16 +329,18 @@ export const AccountsPage: React.FC = () => {
                 {accounts.length > 0 && (
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-                    onClick={() => setCheckedIds(checkedIds.length === rows.length ? [] : rows.map(r => r.id))}
+                    className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-medium hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                    disabled={busy || !selectable.length}
+                    onClick={() => setCheckedIds(allChecked ? [] : selectable)}
                   >
                     <CheckSquare className="size-3.5" />
-                    {checkedIds.length === rows.length && rows.length > 0 ? '取消全选' : '全选'}
+                    {allChecked ? '取消全选' : '全选'}
                   </button>
                 )}
               </div>
               <p className="ui-muted tabular-nums">
                 {accounts.length} 个用户 · {accounts.filter(a => a.grant.enabled).length} 个启用 · {directory.nodes.length} 个独立节点
+                {rows.some(a => a.suspended) && <span className="block text-amber-700 dark:text-amber-300">待复核账号需单独确认权限，批量操作会跳过这些账号。</span>}
               </p>
               <button type="button" disabled={busy} className="ui-primary w-full" onClick={() => open()}>
                 <UserPlus className="size-5" />新建用户
@@ -408,13 +432,17 @@ export const AccountsPage: React.FC = () => {
                       active ? 'border-blue-600 bg-blue-50 dark:bg-blue-500/10' : 'border-transparent hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <input
-                      type="checkbox"
-                      aria-label={`选择 ${account.id}`}
-                      checked={checked}
-                      onChange={() => toggleCheck(account.id)}
-                      className="size-4 shrink-0 accent-blue-600"
-                    />
+                    <label className="grid size-11 shrink-0 place-items-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700"
+                      title={account.suspended ? '请先单独复核权限' : '加入批量操作'}>
+                      <input
+                        type="checkbox"
+                        aria-label={`选择 ${account.id}`}
+                        disabled={busy || account.suspended}
+                        checked={checked}
+                        onChange={() => toggleCheck(account.id)}
+                        className="size-5 accent-blue-600 disabled:opacity-40"
+                      />
+                    </label>
                     <button
                       type="button"
                       disabled={busy}

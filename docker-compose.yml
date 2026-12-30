@@ -5,12 +5,13 @@
 #   docker compose --profile kernel up -d --build kernel
 #
 # Prepare a separate ./aimp-worker.toml with [models] only on worker machines.
+# For multiple workers, use the wizard-generated Compose with separate names and tokens.
 # Scenario B: Run ONLY worker container nodes on a Linux Server pointing to your Raspberry Pi Kernel:
 #   KERNEL_WS_URL=ws://<PI_IP>:7070/ws/node AIMP_NODE_TOKEN="$AIMP_NODE_TOKEN" \
-#     CARGO_BUILD_JOBS=8 docker compose up -d --build --scale worker=4 worker
+#     CARGO_BUILD_JOBS=8 docker compose up -d --build worker
 #
-# Scenario C: Run BOTH the Kernel + 2 Worker containers on one server:
-#   CARGO_BUILD_JOBS=8 docker compose --profile kernel up -d --build --scale worker=2
+# Scenario C: Run BOTH the Kernel + 1 Worker container on one server:
+#   CARGO_BUILD_JOBS=8 docker compose --profile kernel up -d --build
 
 services:
   kernel:
@@ -25,6 +26,8 @@ services:
     mem_limit: "512m"
     ports:
       - "7070:7070"
+      # Optional dedicated WebSocket port when AIMP_WS_BIND=0.0.0.0:7071 or [kernel].ws_bind is set
+      - "7071:7071"
     volumes:
       # Writable bind mount so Web Console Model Management (`persist_to_toml`) writes back cleanly.
       # IMPORTANT: Create ./aimp.toml BEFORE `docker compose up`, or Docker will create a directory!
@@ -36,6 +39,8 @@ services:
       - aimp_data:/data
     environment:
       - RUST_LOG=info
+      - AIMP_WS_BIND=${AIMP_WS_BIND:-}
+      - AIMP_BACKUP_KEY_FILE
       - AIMP_ADMIN_PASSWORD=${AIMP_ADMIN_PASSWORD:-}
       - AIMP_AUTH_TOKEN=${AIMP_AUTH_TOKEN:-}
       - AIMP_NODE_TOKEN

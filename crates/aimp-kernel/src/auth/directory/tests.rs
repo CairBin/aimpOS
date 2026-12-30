@@ -208,7 +208,9 @@ fn rejects_ambiguous_ids_bad_scopes_and_invalid_saved_directory() {
     let p = policy();
     p.initialize_directory(&e).unwrap();
     let revision = p.directory.read().unwrap().revision;
-    for id in ["..", "Admin", "NUL", "LOCAL", "system", "new user"] {
+    for id in [
+        "..", "Admin", "NUL", "LOCAL", "system", "_system", "_System", "_batch", "new user",
+    ] {
         assert!(p
             .change_account(
                 &e,
@@ -235,4 +237,48 @@ fn rejects_ambiguous_ids_bad_scopes_and_invalid_saved_directory() {
     assert!(store.account_directory().unwrap().is_none());
     store.save_account_directory("not json").unwrap();
     assert!(p.initialize_directory(&e).is_err());
+}
+
+#[test]
+fn group_changes_cannot_reapprove_a_suspended_override() {
+    let store = SqliteStateStore::in_memory().unwrap();
+    let e = engine(&store);
+    let p = policy();
+    p.initialize_directory(&e).unwrap();
+    let change = |p: &AuthPolicy, mut body: Value| {
+        body["revision"] = p.directory_view()["revision"].clone();
+        p.change_group(&e, serde_json::from_value(body).unwrap())
+    };
+    assert!(change(
+        &p,
+        json!({"action":"create","id":"dev","name":"dev","template":{"allow_execution":true}})
+    )
+    .is_ok());
+    let apply = json!({"action":"apply","id":"dev","user_ids":["local"]});
+    assert!(change(&p, apply.clone()).is_ok());
+    assert!(p.authenticate("local-test").unwrap().can_execute());
+    let mut p = policy();
+    p.accounts.as_mut().unwrap()[0].limits.max_concurrent = Some(2);
+    p.initialize_directory(&e).unwrap();
+    assert!(p.authenticate("local-test").is_none());
+    assert!(change(&p, apply).is_err());
+    assert!(change(
+        &p,
+        json!({"action":"batch_status","enabled":true,"user_ids":["local"]})
+    )
+    .is_err());
+    assert!(change(&p, json!({"action":"delete","id":"dev"})).is_ok());
+    for _ in 0..2 {
+        assert!(p.authenticate("local-test").is_none());
+        assert!(p.directory_view()["accounts"][0]["grant"]["group_id"].is_null());
+        assert!(!e.account_quotas()[0].enabled);
+        p.initialize_directory(&e).unwrap();
+    }
+    assert_eq!(e.audit().records().len(), 3);
+    let payload = serde_json::to_value(e.audit().records()).unwrap();
+    assert_eq!(
+        payload[1]["event"]["changes"]["members"]["local"]["after"]["allow_execution"],
+        true
+    );
+    assert!(!payload.to_string().contains("PRIVATE_VARIABLE"));
 }

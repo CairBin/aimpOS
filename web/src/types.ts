@@ -78,6 +78,8 @@ export interface GraphSummary {
 }
 
 export interface NodeInfo {
+  worker_version?: string;
+  managed?: boolean;
   maintenance?: boolean;
   node_id: string;
   name: string;
@@ -201,6 +203,7 @@ export interface UserStoragePurgeReport {
   user_id: string;
   scope: string;
   deleted_objects: number;
+  failed_objects: number;
   reclaimed_bytes: number;
   remaining_bytes: number;
 }
@@ -214,6 +217,18 @@ export interface AuditCategoryCounts {
 }
 
 export interface UserResourceConsumption {
+  monthly_tokens?: number | null;
+  monthly_cost_usd?: number | null;
+  max_concurrent?: number | null;
+  docker_allocated: { cpu_millis: number; memory_mb: number; gpus: number };
+  nodes_in_use: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  killed_tasks: number;
+  waiting_approval: number;
+  paused_quota: number;
+  deliverable_bytes: number;
+  workspace_snapshot_bytes: number;
   user_id: string;
   group_id: string | null;
   enabled: boolean;
@@ -234,12 +249,188 @@ export interface UserResourceConsumption {
 
 export interface AuditCenterSummary {
   audit_verified: boolean;
+  audit_pending: boolean;
   total_events: number;
   counts: AuditCategoryCounts;
   recent_permission_changes: AuditRecord[];
   recent_node_operations: AuditRecord[];
   recent_storage_events: AuditRecord[];
   resource_consumption: UserResourceConsumption[];
+}
+
+export interface DeployWizardPreset {
+  id: string;
+  title: string;
+  subtitle: string;
+  os_hint: string;
+  default_node_name: string;
+  default_runtimes: string[];
+  default_labels: Record<string, string>;
+  default_scale: number;
+  default_max_processes: number;
+  default_gpu_count: number;
+}
+
+export interface DeployWizardBundle {
+  profile: string;
+  summary: string;
+  kernel_web_url: string;
+  kernel_ws_url: string;
+  files: Array<{
+    filename: string;
+    language: string;
+    description: string;
+    content: string;
+  }>;
+  commands: Array<{
+    title: string;
+    os: string;
+    shell: string;
+    command: string;
+  }>;
+  checklist: string[];
+}
+
+export interface OrphanedObjectInfo {
+  prunable: boolean;
+  key: string;
+  uri: string;
+  size_bytes: number;
+  owner_id: string;
+  category: string;
+}
+
+export interface MissingReferenceInfo {
+  process_id: string;
+  graph_id: string;
+  task_id: string;
+  owner_id: string;
+  kind: string;
+  key: string;
+  uri: string;
+}
+
+export interface UserStorageDrift {
+  user_id: string;
+  storage_namespace: string;
+  tracked_bytes: number;
+  physical_bytes: number;
+  drift_bytes: number;
+  orphaned_count: number;
+  orphaned_bytes: number;
+  missing_count: number;
+}
+
+export interface StorageReconcileReport {
+  scan_id: string;
+  failed_deletions: number;
+  scanned_at: string;
+  backend: string;
+  scanned_objects: number;
+  scanned_bytes: number;
+  tracked_objects: number;
+  tracked_bytes: number;
+  orphaned_objects: OrphanedObjectInfo[];
+  missing_references: MissingReferenceInfo[];
+  user_drifts: UserStorageDrift[];
+  pruned_objects: number;
+  reclaimed_bytes: number;
+  healthy: boolean;
+}
+
+export interface ControlPlaneBackupInfo {
+  encrypted: boolean;
+  automatic: boolean;
+  readable: boolean;
+  backup_id: string;
+  filename: string;
+  created_at: string;
+  label?: string | null;
+  size_bytes: number;
+  sha256: string;
+  audit_records: number;
+  graphs_total: number;
+  processes_total: number;
+  oss_uri?: string | null;
+  local_path: string;
+}
+
+export interface ControlPlaneBackupVerifyReport {
+  ok: boolean;
+  filename: string;
+  sha256: string;
+  sqlite_integrity: string;
+  audit_verified: boolean;
+  audit_records: number;
+  verified_entries: number;
+  errors: string[];
+}
+
+export interface MonitorAlert {
+  id: string;
+  severity: 'critical' | 'warning' | 'info' | string;
+  category: string;
+  title: string;
+  detail: string;
+  target_route: string;
+  subject?: string | null;
+}
+
+export interface MachineMonitorCard {
+  name: string;
+  source: string;
+  mode: string;
+  status: 'online' | 'maintenance' | 'offline' | 'disabled' | string;
+  online_sessions: number;
+  os: string;
+  arch: string;
+  cpu_cores: number;
+  cpu_usage_pct: number | null;
+  total_memory_mb: number;
+  free_memory_mb: number;
+  memory_used_pct: number | null;
+  gpu_count: number;
+  gpu_usage_pct: number | null;
+  active_processes: number;
+  max_processes: number;
+  last_heartbeat?: string | null;
+  runtimes: string[];
+  labels: Record<string, string>;
+}
+
+export interface ClusterMonitorSummary {
+  generated_at: string;
+  health: 'healthy' | 'degraded' | 'critical' | string;
+  ws_port?: number | null;
+  ws_separated: boolean;
+  storage_backend: string;
+  db_size_bytes: number;
+  total_nodes: number;
+  online_nodes: number;
+  maintenance_nodes: number;
+  offline_nodes: number;
+  disabled_nodes: number;
+  total_slots: number;
+  used_slots: number;
+  total_cpu_cores: number;
+  total_memory_mb: number;
+  total_gpus: number;
+  paused_quota_processes: number;
+  pending_approvals: number;
+  detached_approvals: number;
+  audit_verified: boolean;
+  audit_pending: boolean;
+  machines: MachineMonitorCard[];
+  user_resources: UserResourceConsumption[];
+  alerts: MonitorAlert[];
+  last_reconcile?: {
+    healthy: boolean;
+    scanned_at: string;
+    scanned_objects: number;
+    orphaned_count: number;
+    missing_count: number;
+  } | null;
+  latest_backup?: ControlPlaneBackupInfo | null;
 }
 
 export interface ClusterOverview {
@@ -261,6 +452,8 @@ export interface ClusterOverview {
   audit_records: number;
   audit_verified: boolean;
   audit_head_hash: string;
+  ws_port?: number | null;
+  ws_separated?: boolean;
 }
 
 export interface PendingHumanApproval {
@@ -402,6 +595,8 @@ export interface AuthStatus {
   can_execute: boolean;
   can_write: boolean;
   readonly_token_enabled: boolean;
+  ws_port?: number | null;
+  ws_separated?: boolean;
 }
 
 export interface ModelProbeResult {

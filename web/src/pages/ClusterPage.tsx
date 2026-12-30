@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Copy, Gauge, Lock, Play, Terminal } from 'lucide-react';
 import { apiJson, fmtBytes, fmtTime } from '../api/client';
+import { DeployWizard } from '../components/DeployWizard';
 import { NodeOperations } from '../components/NodeOperations';
 import { useAimp } from '../context/AimpContext';
 import type { RuntimeBenchReport } from '../types';
@@ -94,6 +95,7 @@ export const ClusterPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <NodeOperations />
+      {!supervisor && <DeployWizard />}
       {quotas.length > 0 && (
         <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

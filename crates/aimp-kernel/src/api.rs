@@ -79,9 +79,36 @@ struct AuditQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoragePurgeRequest {
+    scope: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReconcileQuery {
     #[serde(default)]
-    scope: Option<String>,
+    refresh: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileRequest {
+    #[serde(default)]
+    prune_orphans: bool,
+    scan_id: Option<Uuid>,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBackupRequest {
+    #[serde(default)]
+    encrypt: bool,
+    #[serde(default)]
+    upload_to_oss: bool,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,13 +155,51 @@ pub fn try_build_router_with_rbac(
 ) -> Result<Router, String> {
     policy.bind_registry(&engine)?;
     policy.initialize_directory(&engine)?;
-    Ok(router_with_directory(engine, policy))
+    Ok(router_with_directory(engine, Arc::new(policy), true))
 }
 
-fn router_with_directory(engine: KernelEngine, policy: AuthPolicy) -> Router {
+/// Builds separated `(web_router, ws_router)` sharing the exact same `AuthPolicy` & sessions:
+/// - `web_router`: serves Web Console (`/`), `/health`, and `/api/v1/*` (no WebSocket routes)
+/// - `ws_router`: serves `/ws/node` (compute node relay), `/ws/logs` (live logs), and `/health`
+pub fn try_build_split_routers_with_rbac(
+    engine: KernelEngine,
+    mut policy: AuthPolicy,
+) -> Result<(Router, Router), String> {
+    policy.bind_registry(&engine)?;
+    policy.initialize_directory(&engine)?;
     let policy_arc = Arc::new(policy);
+    let web = router_with_directory(engine.clone(), policy_arc.clone(), false);
+    let ws = ws_only_router(engine, policy_arc);
+    Ok((web, ws))
+}
+
+fn ws_only_router(engine: KernelEngine, policy_arc: Arc<AuthPolicy>) -> Router {
+    let logs = Router::new().route("/ws/logs", get(ws_logs_stream));
+    let relay = Router::new()
+        .route("/ws/node", get(ws_node_relay))
+        .route_layer(middleware::from_fn(require_cluster_role));
+    let protected_ws = logs
+        .merge(relay)
+        .route_layer(middleware::from_fn_with_state(
+            (policy_arc.clone(), engine),
+            require_rbac_auth,
+        ))
+        .layer(Extension(policy_arc));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected_ws)
+}
+
+fn router_with_directory(
+    engine: KernelEngine,
+    policy_arc: Arc<AuthPolicy>,
+    include_ws: bool,
+) -> Router {
 
     let tasks = Router::new()
+        .route("/api/v1/worker/update", post(worker_update))
+        .route("/api/v1/resources/users", get(user_resources))
         .route("/api/v1/auth/whoami", get(auth_whoami))
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/assets", get(list_assets))
@@ -193,10 +258,19 @@ fn router_with_directory(engine: KernelEngine, policy: AuthPolicy) -> Router {
         .route(
             "/api/v1/storage/users/:user_id/purge",
             post(purge_user_storage),
-        )
-        .route("/ws/logs", get(ws_logs_stream));
+        );
+    let tasks = if include_ws {
+        tasks.route("/ws/logs", get(ws_logs_stream))
+    } else {
+        tasks
+    };
 
     let admin = Router::new()
+        .route(
+            "/api/v1/admin/operations",
+            get(operations_view).post(change_operations),
+        )
+        .route("/api/v1/admin/backups/run", post(run_scheduled_backup))
         .route("/api/v1/admin/nodes", get(admin_nodes).post(change_node))
         .route(
             "/api/v1/admin/accounts",
@@ -206,14 +280,36 @@ fn router_with_directory(engine: KernelEngine, policy: AuthPolicy) -> Router {
             "/api/v1/admin/groups",
             get(admin_groups).post(change_group),
         )
+        .route(
+            "/api/v1/admin/backups",
+            get(list_control_plane_backups).post(create_control_plane_backup),
+        )
+        .route(
+            "/api/v1/admin/backups/:filename/download",
+            get(download_control_plane_backup),
+        )
+        .route(
+            "/api/v1/admin/backups/:filename/verify",
+            post(verify_control_plane_backup),
+        )
         .route_layer(middleware::from_fn(require_protected_admin));
 
     let cluster = Router::new()
+        .route("/api/v1/monitor/summary", get(monitor_summary))
+        .route(
+            "/api/v1/cluster/deploy-wizard/presets",
+            get(list_deploy_wizard_presets),
+        )
+        .route("/api/v1/cluster/deploy-wizard", post(run_deploy_wizard))
         .route("/api/v1/bench/runtime", post(bench_runtime))
         .route("/api/v1/nodes/join-command", get(node_join_command))
         .route("/api/v1/gc/run", post(run_gc))
         .route("/api/v1/storage/migrate-db", post(migrate_db_storage))
         .route("/api/v1/storage/test", post(test_storage))
+        .route(
+            "/api/v1/storage/reconcile",
+            get(get_storage_reconcile).post(run_storage_reconcile),
+        )
         .route("/api/v1/balances", get(provider_balances))
         .route("/api/v1/doctor", get(run_doctor))
         .route("/api/v1/config/runtime", get(runtime_config))
@@ -235,15 +331,19 @@ fn router_with_directory(engine: KernelEngine, policy: AuthPolicy) -> Router {
             "/api/v1/notifications/config",
             get(notification_config).post(hot_update_notifications),
         )
-        .route("/api/v1/notifications/test", post(test_notification))
-        .route("/ws/node", get(ws_node_relay))
-        .route_layer(middleware::from_fn(require_cluster_role));
+        .route("/api/v1/notifications/test", post(test_notification));
+    let cluster = if include_ws {
+        cluster.route("/ws/node", get(ws_node_relay))
+    } else {
+        cluster
+    }
+    .route_layer(middleware::from_fn(require_cluster_role));
 
     let protected = tasks
         .merge(cluster)
         .merge(admin)
         .route_layer(middleware::from_fn_with_state(
-            (policy_arc.clone(), engine),
+            (policy_arc.clone(), engine.clone()),
             require_rbac_auth,
         ))
         .layer(Extension(policy_arc.clone()));
@@ -252,7 +352,8 @@ fn router_with_directory(engine: KernelEngine, policy: AuthPolicy) -> Router {
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
-        .layer(Extension(policy_arc));
+        .layer(Extension(policy_arc))
+        .layer(Extension(engine));
 
     Router::new()
         .route("/", get(dashboard))
@@ -311,7 +412,7 @@ async fn require_rbac_auth(
     let path = req.uri().path();
     let relay = path == "/ws/node";
     let allowed = match principal.role {
-        AuthRole::Node => relay,
+        AuthRole::Node => relay || path == "/api/v1/worker/update",
         AuthRole::Admin => {
             !relay
                 || !policy.is_protected()
@@ -353,9 +454,14 @@ fn auth_info(policy: &AuthPolicy, principal: Option<&Principal>) -> serde_json::
 
 async fn auth_status(
     Extension(policy): Extension<Arc<AuthPolicy>>,
+    Extension(engine): Extension<KernelEngine>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    Json(auth_info(&policy, policy.resolve(&headers).as_ref()))
+    let mut info = auth_info(&policy, policy.resolve(&headers).as_ref());
+    let (ws_port, ws_separated) = engine.ws_endpoint_info();
+    info["ws_port"] = json!(ws_port);
+    info["ws_separated"] = json!(ws_separated);
+    Json(info)
 }
 
 async fn auth_login(
@@ -411,6 +517,48 @@ async fn auth_whoami(
         }
     }
     Json(info)
+}
+
+async fn user_resources(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
+    Json(engine.resource_consumption())
+}
+async fn operations_view(Extension(engine): Extension<KernelEngine>) -> impl IntoResponse {
+    Json(engine.operations_view())
+}
+async fn change_operations(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Json(change): Json<crate::engine::operations::Change>,
+) -> Response {
+    match engine.change_operations(change, principal.user_id()) {
+        Ok(()) => Json(engine.operations_view()).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+    }
+}
+async fn run_scheduled_backup(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    match engine.run_automatic_backup(principal.user_id()).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+    }
+}
+async fn worker_update(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<crate::engine::operations::WorkerPoll>,
+) -> Response {
+    if principal.role != AuthRole::Node {
+        return forbidden();
+    }
+    let Some(name) = principal.node_name else {
+        return forbidden();
+    };
+    match engine.worker_poll(&name, req) {
+        Some(status) => Json(status).into_response(),
+        None => forbidden(),
+    }
 }
 
 async fn admin_nodes(Extension(engine): Extension<KernelEngine>) -> Response {
@@ -500,15 +648,13 @@ async fn purge_user_storage(
     Extension(engine): Extension<KernelEngine>,
     Extension(principal): Extension<Principal>,
     Path(user_id): Path<String>,
-    req: Option<Json<StoragePurgeRequest>>,
+    Json(req): Json<StoragePurgeRequest>,
 ) -> Response {
-    let scope = req
-        .and_then(|Json(r)| r.scope)
-        .unwrap_or_else(|| "all".to_owned());
     match engine
-        .purge_user_storage(&user_id, &scope, principal.user_id())
+        .purge_user_storage(&user_id, &req.scope, principal.user_id())
         .await
     {
+        Err(KernelError::Store(_)) => directory_unavailable(),
         Ok(report) => Json(report).into_response(),
         Err(KernelError::ExecutionDenied) => forbidden(),
         Err(err) => (
@@ -1225,6 +1371,181 @@ async fn audit_summary(Extension(engine): Extension<KernelEngine>) -> impl IntoR
     Json(engine.audit_center_summary())
 }
 
+async fn monitor_summary(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+) -> impl IntoResponse {
+    let mut report = engine.cluster_monitor_summary();
+    if principal.role != AuthRole::Admin || !policy.is_protected() {
+        if let Some(backup) = &mut report.latest_backup {
+            backup.local_path.clear();
+            backup.oss_uri = None;
+            backup.label = None;
+        }
+    }
+    Json(report)
+}
+
+async fn list_deploy_wizard_presets() -> impl IntoResponse {
+    Json(crate::deploy_wizard_presets())
+}
+
+async fn run_deploy_wizard(
+    Extension(engine): Extension<KernelEngine>,
+    Json(req): Json<crate::DeployWizardRequest>,
+) -> impl IntoResponse {
+    match engine.generate_deploy_wizard(req) {
+        Ok(bundle) => Json(bundle).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+async fn get_storage_reconcile(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<ReconcileQuery>,
+) -> Response {
+    if !q.refresh.unwrap_or(false) {
+        if let Some(cached) = engine.last_storage_reconcile() {
+            return Json(cached).into_response();
+        }
+    }
+    match engine
+        .reconcile_storage(None, None, principal.user_id())
+        .await
+    {
+        Ok(rep) => Json(rep).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn run_storage_reconcile(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Extension(policy): Extension<Arc<AuthPolicy>>,
+    Json(body): Json<ReconcileRequest>,
+) -> Response {
+    if body.prune_orphans && (!policy.is_protected() || principal.role != AuthRole::Admin) {
+        return forbidden();
+    }
+    if body.prune_orphans != body.scan_id.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"清理需要提供最近预览的 scan_id"})),
+        )
+            .into_response();
+    }
+    match engine
+        .reconcile_storage(body.scan_id, body.user_id.as_deref(), principal.user_id())
+        .await
+    {
+        Ok(rep) => Json(rep).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_control_plane_backups(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    if principal.role != AuthRole::Admin {
+        return forbidden();
+    }
+    Json(engine.list_control_plane_backups()).into_response()
+}
+
+async fn create_control_plane_backup(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<CreateBackupRequest>,
+) -> Response {
+    if principal.role != AuthRole::Admin {
+        return forbidden();
+    }
+    match engine
+        .create_backup(
+            body.upload_to_oss,
+            body.label,
+            principal.user_id(),
+            body.encrypt,
+            false,
+        )
+        .await
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(KernelError::ExecutionDenied) => forbidden(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn download_control_plane_backup(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Path(filename): Path<String>,
+) -> Response {
+    if principal.role != AuthRole::Admin {
+        return forbidden();
+    }
+    match engine.read_control_plane_backup_bytes(&filename) {
+        Ok(bytes) => {
+            let safe_disp = filename.replace('"', "");
+            let mut resp = bytes.into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static(if filename.ends_with(".aimpbak") {
+                    "application/octet-stream"
+                } else {
+                    "application/zip"
+                }),
+            );
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\""))
+            {
+                resp.headers_mut()
+                    .insert(axum::http::header::CONTENT_DISPOSITION, val);
+            }
+            resp
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn verify_control_plane_backup(
+    Extension(engine): Extension<KernelEngine>,
+    Extension(principal): Extension<Principal>,
+    Path(filename): Path<String>,
+) -> Response {
+    if principal.role != AuthRole::Admin {
+        return forbidden();
+    }
+    match engine.verify_control_plane_backup(&filename) {
+        Ok(rep) => Json(rep).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn ws_logs_stream(
     Extension(principal): Extension<Principal>,
     ws: WebSocketUpgrade,
@@ -1352,6 +1673,7 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine, principal: 
         }
         match serde_json::from_str::<NodeToKernel>(&text) {
             Ok(NodeToKernel::Register {
+                worker_version,
                 node_id,
                 name,
                 capabilities,
@@ -1380,6 +1702,7 @@ async fn handle_node_socket(socket: WebSocket, engine: KernelEngine, principal: 
                     metrics,
                     tx.clone(),
                     fleet::Admission {
+                        worker_version,
                         tiers: principal.model_tiers.clone(),
                         generation: principal.generation,
                         bound: expected_name.is_some(),

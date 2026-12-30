@@ -330,6 +330,128 @@ pub fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// Reads and verifies a PKZIP 2.0 Store archive produced by `build_zip_archive`, validating
+/// End-of-Central-Directory, Local File Headers, entry names, and IEEE CRC-32 checksums.
+pub fn read_zip_archive(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if bytes.len() < 22 {
+        return Err("archive too small to be a valid ZIP".into());
+    }
+    // Locate EOCD signature 0x06054b50 from the tail (allows up to 64 KiB comment)
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let eocd_pos = (search_start..=bytes.len() - 22)
+        .rev()
+        .find(|&i| bytes[i..i + 4] == 0x0605_4b50u32.to_le_bytes())
+        .ok_or_else(|| "ZIP End-of-Central-Directory signature not found".to_string())?;
+
+    let read_u16 = |pos: usize| -> Result<u16, String> {
+        let slice = bytes
+            .get(pos..pos + 2)
+            .ok_or_else(|| "unexpected EOF reading u16".to_string())?;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    };
+    let read_u32 = |pos: usize| -> Result<u32, String> {
+        let slice = bytes
+            .get(pos..pos + 4)
+            .ok_or_else(|| "unexpected EOF reading u32".to_string())?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+
+    let entry_count = usize::from(read_u16(eocd_pos + 10)?);
+    let cd_size = read_u32(eocd_pos + 12)? as usize;
+    let cd_offset = read_u32(eocd_pos + 16)? as usize;
+    if read_u16(eocd_pos + 4)? != 0
+        || read_u16(eocd_pos + 6)? != 0
+        || usize::from(read_u16(eocd_pos + 8)?) != entry_count
+        || eocd_pos + 22 + usize::from(read_u16(eocd_pos + 20)?) != bytes.len()
+        || cd_offset.checked_add(cd_size) != Some(eocd_pos)
+    {
+        return Err("ZIP central directory extends past EOCD".into());
+    }
+
+    let mut pos = cd_offset;
+    let mut next_local = 0;
+    let mut names = std::collections::HashSet::new();
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        if read_u32(pos)? != 0x0201_4b50 {
+            return Err("invalid ZIP central directory entry signature".into());
+        }
+        let method = read_u16(pos + 10)?;
+        if method != 0 {
+            return Err(format!(
+                "unsupported ZIP compression method {method} (only Store=0 supported)"
+            ));
+        }
+        let expected_crc = read_u32(pos + 16)?;
+        let comp_size = read_u32(pos + 20)? as usize;
+        let uncomp_size = read_u32(pos + 24)? as usize;
+        if comp_size != uncomp_size {
+            return Err("ZIP Store entry compressed/uncompressed size mismatch".into());
+        }
+        let name_len = usize::from(read_u16(pos + 28)?);
+        let extra_len = usize::from(read_u16(pos + 30)?);
+        let comment_len = usize::from(read_u16(pos + 32)?);
+        let local_offset = read_u32(pos + 42)? as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let raw_name = std::str::from_utf8(
+            bytes
+                .get(name_start..name_end)
+                .ok_or_else(|| "truncated ZIP entry name".to_string())?,
+        )
+        .map_err(|_| "invalid UTF-8 ZIP entry name".to_string())?;
+        let clean_name = sanitize_zip_entry_path(raw_name)
+            .ok_or_else(|| format!("unsafe ZIP entry path: {raw_name}"))?;
+
+        // Parse local file header and verify payload + CRC-32
+        if read_u32(local_offset)? != 0x0403_4b50 {
+            return Err(format!("invalid local file header for {clean_name}"));
+        }
+        let local_name_len = usize::from(read_u16(local_offset + 26)?);
+        let local_extra_len = usize::from(read_u16(local_offset + 28)?);
+        if clean_name != raw_name
+            || !names.insert(raw_name)
+            || local_offset != next_local
+            || local_name_len != name_len
+            || bytes.get(local_offset + 30..local_offset + 30 + local_name_len)
+                != Some(raw_name.as_bytes())
+            || read_u16(local_offset + 6)? != read_u16(pos + 8)?
+            || read_u16(local_offset + 8)? != method
+            || read_u32(local_offset + 14)? != expected_crc
+            || read_u32(local_offset + 18)? as usize != comp_size
+            || read_u32(local_offset + 22)? as usize != uncomp_size
+        {
+            return Err("inconsistent or duplicate ZIP entry".into());
+        }
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(uncomp_size)
+            .ok_or_else(|| "ZIP entry size overflow".to_string())?;
+        if data_end > cd_offset {
+            return Err("ZIP entry overlaps central directory".into());
+        }
+        next_local = data_end;
+        let payload = bytes
+            .get(data_start..data_end)
+            .ok_or_else(|| format!("truncated ZIP entry data for {clean_name}"))?;
+        let actual_crc = crc32_ieee(payload);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "CRC-32 mismatch for {clean_name}: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
+
+        entries.push((clean_name, payload.to_vec()));
+        pos = name_end + extra_len + comment_len;
+    }
+
+    if pos != eocd_pos || next_local != cd_offset {
+        return Err("unaccounted ZIP data".into());
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +489,17 @@ mod tests {
         assert_eq!(&zip[eocd_pos..eocd_pos + 4], &[0x50, 0x4B, 0x05, 0x06]);
         let total_entries = u16::from_le_bytes([zip[eocd_pos + 10], zip[eocd_pos + 11]]);
         assert_eq!(total_entries, 3);
+
+        let decoded = read_zip_archive(&zip).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0].0, "src/main.rs");
+        assert_eq!(decoded[0].1, b"fn main() {}\n");
+        assert_eq!(decoded[1].0, "文档/说明.md");
+        assert_eq!(decoded[2].1, vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF]);
+
+        // Flip 1 byte in payload -> CRC-32 verification must fail
+        let mut corrupted = zip.clone();
+        corrupted[45] ^= 0xFF;
+        assert!(read_zip_archive(&corrupted).is_err());
     }
 }

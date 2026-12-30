@@ -315,6 +315,10 @@ pub struct KernelSection {
     pub heartbeat_timeout_secs: u64,
     #[serde(default = "default_bind")]
     pub bind: String,
+    /// Optional dedicated listen address for WebSockets (`/ws/node` and `/ws/logs`),
+    /// separating Web Console/REST API port (`bind`) from WS port (e.g. `"0.0.0.0:7071"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_bind: Option<String>,
     #[serde(default = "default_db")]
     pub db: String,
     #[serde(default = "default_audit")]
@@ -363,6 +367,21 @@ fn resolve_optional_secret(
 }
 
 impl KernelSection {
+    /// Resolves optional dedicated WebSocket listener address (`AIMP_WS_BIND` env overrides `ws_bind`).
+    pub fn resolve_ws_bind(&self) -> Option<String> {
+        if let Ok(v) = std::env::var("AIMP_WS_BIND") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        self.ws_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
     /// Resolves the Admin Password / Bearer Token (checks `admin_password`, `AIMP_ADMIN_PASSWORD`,
     /// `auth_token`, and `AIMP_AUTH_TOKEN` in priority order).
     pub fn resolve_auth_token(&self) -> Option<String> {
@@ -412,6 +431,7 @@ impl Default for KernelSection {
             node_model_tiers: BTreeMap::new(),
             heartbeat_timeout_secs: default_heartbeat_timeout(),
             bind: default_bind(),
+            ws_bind: None,
             db: default_db(),
             audit: default_audit(),
             auth_token: None,

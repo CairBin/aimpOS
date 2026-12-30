@@ -12,7 +12,7 @@ use uuid::Uuid;
 pub(super) fn valid_id(id: &str) -> bool {
     aimp_proto::valid_account_name(id)
         && aimp_proto::valid_workspace_name(id)
-        && !["admin", "readonly", "node", "system"]
+        && !["admin", "readonly", "node", "system", "_system", "_batch"]
             .iter()
             .any(|s| s.eq_ignore_ascii_case(id))
 }
@@ -256,7 +256,7 @@ impl AuthPolicy {
         &self,
         engine: &KernelEngine,
         dir: &Directory,
-        data: Option<&str>,
+        event: Option<&AuditEvent>,
     ) -> Result<(), crate::StoreError> {
         let accounts = self
             .effective(dir)
@@ -275,6 +275,15 @@ impl AuthPolicy {
                 )
             })
             .collect();
+        let data = event
+            .map(|e| -> Result<_, serde_json::Error> {
+                Ok((
+                    serde_json::to_string(&dir.records)?,
+                    serde_json::to_string(&dir.groups)?,
+                    e,
+                ))
+            })
+            .transpose()?;
         engine.publish_accounts(accounts, data)
     }
 
@@ -307,7 +316,9 @@ impl AuthPolicy {
         }
         for (id, rec) in &dir.records {
             if !valid_id(id) || !names.insert(id.to_ascii_lowercase()) {
-                return Err("invalid or duplicate saved supervisor".into());
+                return Err(format!(
+                    "invalid, reserved or duplicate saved supervisor {id}"
+                ));
             }
             let base = self
                 .configured()
@@ -340,6 +351,7 @@ impl AuthPolicy {
             self.publish(engine, &dir, None)
                 .map_err(|e| e.to_string())?;
         }
+        engine.flush_governance();
         *self.directory.write().unwrap() = dir;
         Ok(())
     }
@@ -441,27 +453,21 @@ impl AuthPolicy {
         }
         next.revision = Uuid::new_v4();
         next.generations.insert(id.clone(), next.revision);
-        let data = serde_json::to_string(&next.records).map_err(|_| Storage)?;
-        self.publish(engine, &next, Some(&data)).map_err(|e| {
+        let before = self.effective(&current);
+        let after = self.effective(&next);
+        let event = AuditEvent::SupervisorAccountChanged {
+            enabled: after.get(&id).is_some_and(|g| g.enabled),
+            changes: (action != "rotate")
+                .then(|| json!({"before":before.get(&id), "after":after.get(&id)})),
+            user_id: id,
+            action: action.into(),
+            revision: next.revision,
+        };
+        self.publish(engine, &next, Some(&event)).map_err(|e| {
             tracing::error!("account directory write failed: {e}");
             Storage
         })?;
         *current = next;
-        let enabled = !current.suspended.contains(&id)
-            && current.records.get(&id).is_none_or(|r| r.grant.enabled);
-        if let Err(e) = engine.audit().append(
-            None,
-            None,
-            "admin",
-            AuditEvent::SupervisorAccountChanged {
-                user_id: id,
-                action: action.into(),
-                enabled,
-                revision: current.revision,
-            },
-        ) {
-            tracing::warn!("account audit failed: {e}");
-        }
         let mut response = self.view(&current);
         if let Some(token) = token {
             response["token"] = json!(token);

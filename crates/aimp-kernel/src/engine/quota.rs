@@ -133,6 +133,10 @@ impl AccountQuota {
         if process.artifact_uri.is_some() {
             self.deliverable_bytes = self.deliverable_bytes.saturating_add(bytes);
         }
+        self.deliverable_bytes = self
+            .deliverable_bytes
+            .saturating_add(process.html_artifact_bytes)
+            .saturating_add(process.artifact_bundle_bytes);
         for file in &process.artifact_files {
             self.output_bytes = self.output_bytes.saturating_add(file.size_bytes);
             if file.uri.is_some() {
@@ -239,11 +243,19 @@ impl KernelEngine {
     pub(crate) fn publish_accounts(
         &self,
         accounts: Vec<(SupervisorAccount, bool)>,
-        data: Option<&str>,
+        data: Option<(String, String, &AuditEvent)>,
     ) -> Result<(), crate::StoreError> {
         let _guard = self.inner.schedule_lock.lock().unwrap();
-        if let (Some(store), Some(data)) = (&self.inner.store, data) {
-            store.save_account_directory(data)?;
+        if let Some((records, groups, event)) = data {
+            self.persist_governance(
+                &[
+                    ("supervisor_directory_v1", &records),
+                    ("supervisor_groups_v1", &groups),
+                ],
+                &[],
+                "admin",
+                event,
+            )?;
         }
         *self.inner.accounts.write().unwrap() = Some(
             accounts
@@ -373,39 +385,74 @@ impl KernelEngine {
         Ok(())
     }
 
-    /// Write-time NAS/OSS storage cap guard for deliverables and workspace snapshots.
-    pub(super) fn check_storage_write_quota(
+    /// Hold admission until the process record reflects the PUT, including while
+    /// an upload is awaiting I/O. No synchronous lock crosses an await.
+    pub(super) fn reserve_storage(
         &self,
         owner_id: Option<&str>,
-        incoming_bytes: u64,
+        bytes: u64,
         resource: &str,
-    ) -> Result<(), (u64, u64)> {
-        let Some(uid) = owner_id else {
-            return Ok(());
-        };
+    ) -> Result<Option<StoragePermit>, (u64, u64)> {
+        let Some(uid) = owner_id else { return Ok(None) };
+        let _admission = self.inner.schedule_lock.lock().unwrap();
+        let pending = self
+            .inner
+            .pending_storage
+            .lock()
+            .unwrap()
+            .get(uid)
+            .copied()
+            .unwrap_or_default();
+        // Read pending first: releasing an earlier permit means its bytes have
+        // already become visible to this snapshot, or the write was cancelled.
         let snapshot = self.quota_snapshot(Utc::now());
         let Some(row) = snapshot.get(uid) else {
-            return Ok(());
+            return Err((0, 0));
         };
-        let Some(limit) = row.limits.max_storage_bytes else {
-            return Ok(());
-        };
-        if row.storage_used_bytes.saturating_add(incoming_bytes) > limit {
-            let _ = self.inner.audit.append(
-                None,
-                None,
-                uid,
-                AuditEvent::StorageQuotaExceeded {
-                    user_id: uid.to_owned(),
-                    used_bytes: row.storage_used_bytes,
-                    incoming_bytes,
-                    limit_bytes: limit,
-                    resource: resource.to_owned(),
-                },
-            );
-            return Err((row.storage_used_bytes, limit));
+        let used = row.storage_used_bytes.saturating_add(pending);
+        if let Some(limit) = row.limits.max_storage_bytes {
+            if used.checked_add(bytes).is_none_or(|v| v > limit) {
+                let _ = self.inner.audit.append(
+                    None,
+                    None,
+                    uid,
+                    AuditEvent::StorageQuotaExceeded {
+                        user_id: uid.to_owned(),
+                        used_bytes: used,
+                        incoming_bytes: bytes,
+                        limit_bytes: limit,
+                        resource: resource.to_owned(),
+                    },
+                );
+                return Err((used, limit));
+            }
         }
-        Ok(())
+        let mut holds = self.inner.pending_storage.lock().unwrap();
+        let held = holds.entry(uid.to_owned()).or_default();
+        *held = held.saturating_add(bytes);
+        Ok(Some(StoragePermit {
+            engine: self.clone(),
+            uid: uid.to_owned(),
+            bytes,
+        }))
+    }
+}
+
+pub(super) struct StoragePermit {
+    engine: KernelEngine,
+    uid: String,
+    bytes: u64,
+}
+
+impl Drop for StoragePermit {
+    fn drop(&mut self) {
+        let mut holds = self.engine.inner.pending_storage.lock().unwrap();
+        if let Some(held) = holds.get_mut(&self.uid) {
+            *held = held.saturating_sub(self.bytes);
+            if *held == 0 {
+                holds.remove(&self.uid);
+            }
+        }
     }
 }
 

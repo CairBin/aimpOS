@@ -3,8 +3,15 @@
 
 [kernel]
 bind = "127.0.0.1:7070"
+# Optional dedicated WebSocket listen address for `/ws/node` and `/ws/logs` (env: AIMP_WS_BIND / CLI: --ws-bind)
+# ws_bind = "0.0.0.0:7071"
 db = "aimp-state.db"
 audit = "aimp-audit.jsonl"
+# Automatic backup policy is managed from the authenticated Storage page.
+# Generate a separate private key with: aimp backup keygen --output backup.aimp-key
+# Set AIMP_BACKUP_KEY_FILE in the Kernel environment. Keep the key outside backups.
+# Managed workers use a per-node AIMP_NODE_TOKEN, a pinned public key and a signed
+# release directory. See docs/DEPLOYMENT.md sections 6.6–6.8.
 # Optional Web Console Admin Password & Multi-Role RBAC Tokens protecting /api/v1/* and /ws/node:
 # - admin_password: Web Console full-screen login password (HttpOnly Cookie session) AND Admin Bearer Token
 # - auth_token:     Alias for admin_password (backward-compatible)

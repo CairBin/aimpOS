@@ -554,6 +554,7 @@ async fn audit_center_filters_categories_and_aggregates_resource_consumption() {
             action: "update".into(),
             enabled: true,
             revision: Uuid::new_v4(),
+            changes: None,
         },
     );
     let _ = engine.audit().append(
@@ -621,4 +622,556 @@ async fn audit_center_filters_categories_and_aggregates_resource_consumption() {
     assert_eq!(alice["storage_limit_bytes"], 1024 * 1024);
     assert_eq!(alice["total_tokens"], 1500);
     assert_eq!(alice["model_calls"], 1);
+}
+
+#[tokio::test]
+async fn split_web_and_ws_ports_isolate_routes_and_share_auth() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let store = SqliteStateStore::in_memory().unwrap();
+    let engine = KernelEngine::from_store(store, AuditLedger::in_memory(), None, "mock").unwrap();
+    let policy = AuthPolicy::new(Some("split-admin".into()), Some("split-ro".into()));
+    let (web_app, ws_app) =
+        crate::try_build_split_routers_with_rbac(engine.clone(), policy).unwrap();
+
+    let web_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web_listener.local_addr().unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    engine.set_runtime_endpoint_info(web_addr.to_string(), true);
+    engine.set_runtime_ws_endpoint(Some(ws_addr.to_string()));
+
+    tokio::spawn(async move { axum::serve(web_listener, web_app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(ws_listener, ws_app).await.unwrap() });
+
+    let http = Client::new();
+
+    // 1. Web port reports separated WS port in /api/v1/auth/status and /api/v1/nodes/join-command
+    let status: Value = http
+        .get(format!("http://{web_addr}/api/v1/auth/status"))
+        .bearer_auth("split-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["ws_separated"], true);
+    assert_eq!(status["ws_port"], ws_addr.port());
+
+    let join: Value = http
+        .get(format!("http://{web_addr}/api/v1/nodes/join-command"))
+        .bearer_auth("split-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(join["kernel_ws_url"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!(":{}/ws/node", ws_addr.port())));
+
+    // 2. Web port does NOT serve /ws/node or /ws/logs (404), while WS port does NOT serve /api/v1/overview (404)
+    let web_ws_resp = http
+        .get(format!("http://{web_addr}/ws/logs"))
+        .bearer_auth("split-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_ws_resp.status(), StatusCode::NOT_FOUND);
+
+    let ws_api_resp = http
+        .get(format!("http://{ws_addr}/api/v1/overview"))
+        .bearer_auth("split-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_api_resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. Dedicated WS port accepts authenticated WebSocket on /ws/logs using the shared AuthPolicy
+    let mut req = format!("ws://{ws_addr}/ws/logs")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Authorization", HeaderValue::from_static("Bearer split-ro"));
+    let (_socket, resp) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("dedicated WS port must accept authenticated /ws/logs connection");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // 4. Unauthenticated connection on dedicated WS port is rejected with 401
+    let bad_req = format!("ws://{ws_addr}/ws/logs")
+        .into_client_request()
+        .unwrap();
+    let err = tokio_tungstenite::connect_async(bad_req)
+        .await
+        .expect_err("unauthenticated WS connection must be rejected");
+    assert!(err.to_string().contains("401"));
+}
+
+fn lab_account(id: &str) -> SupervisorAccount {
+    SupervisorAccount {
+        id: id.into(),
+        token_env: String::new(),
+        allow_execution: false,
+        group_id: None,
+        access: Default::default(),
+        limits: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn inaccessible_workers_do_not_satisfy_reservations_and_flexible_work_uses_spare_worker() {
+    let engine = KernelEngine::new(AuditLedger::in_memory(), None, "mock");
+    let mut vip = lab_account("vip");
+    vip.access.nodes = Some(vec!["one".into()]);
+    vip.limits.reserved_slots = Some(1);
+    let mut low = lab_account("low");
+    low.access.nodes = vip.access.nodes.clone();
+    engine.set_accounts(&[vip, low, lab_account("flex")]);
+    let mut one = register_mock_node(&engine, "one", 1);
+    let mut two = register_mock_node(&engine, "two", 1);
+    for user in ["low", "flex", "vip"] {
+        as_user(&engine, user)
+            .submit_graph(mock_graph(Some(user), &[user]))
+            .unwrap();
+    }
+    assert!(matches!(one.try_recv(), Ok(KernelToNode::DispatchTask {task,..}) if task.id == "vip"));
+    assert!(
+        matches!(two.try_recv(), Ok(KernelToNode::DispatchTask {task,..}) if task.id == "flex")
+    );
+}
+
+struct DelayedStore {
+    local: LocalObjectStore,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    fail_delete: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::ObjectStore for DelayedStore {
+    fn backend_label(&self) -> String {
+        self.local.backend_label()
+    }
+    fn uri_for(&self, key: &str) -> String {
+        self.local.uri_for(key)
+    }
+    fn key_from_uri(&self, uri: &str) -> Option<String> {
+        self.local.key_from_uri(uri)
+    }
+    fn public_url_for(&self, _: &str) -> Option<String> {
+        None
+    }
+    async fn get_object(&self, key: &str) -> Result<Vec<u8>, crate::ObjectStoreError> {
+        self.local.get_object(key).await
+    }
+    async fn put_object(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        kind: &str,
+    ) -> Result<String, crate::ObjectStoreError> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        self.local.put_object(key, bytes, kind).await
+    }
+    async fn delete_object(&self, key: &str) -> Result<(), crate::ObjectStoreError> {
+        if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::ObjectStoreError::RemoteStatus {
+                status: 503,
+                body: "offline".into(),
+            });
+        }
+        self.local.delete_object(key).await
+    }
+    async fn list_objects(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<crate::object_store::StoredObjectInfo>, crate::ObjectStoreError> {
+        self.local.list_objects(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn pending_upload_holds_quota_and_failed_delete_survives_restart_for_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let objects = Arc::new(DelayedStore {
+        local: LocalObjectStore::new(tmp.path()),
+        entered: Default::default(),
+        resume: Default::default(),
+        fail_delete: true.into(),
+    });
+    let db = SqliteStateStore::in_memory().unwrap();
+    let mut account = lab_account("alice");
+    account.limits.max_storage_bytes = Some(1000);
+    let open = || {
+        let engine =
+            KernelEngine::from_store(db.clone(), AuditLedger::in_memory(), None, "mock").unwrap();
+        engine.set_object_store(objects.clone(), 64);
+        engine.set_accounts(std::slice::from_ref(&account));
+        engine
+    };
+    let engine = open();
+    let mut rx = register_mock_node(&engine, "n1", 2);
+    let graph = mock_graph(Some("alice"), &["a", "b"]);
+    let gid = graph.graph_id;
+    as_user(&engine, "alice").submit_graph(graph).unwrap();
+    let mut complete = || {
+        let KernelToNode::DispatchTask { process_id, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let e = engine.clone();
+        tokio::spawn(async move {
+            e.handle_process_update_full(
+                "node-n1",
+                process_id,
+                ProcessState::Completed,
+                None,
+                None,
+                Some("x".repeat(600)),
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .await;
+        })
+    };
+    let first = complete();
+    let timeout = std::time::Duration::from_secs(3);
+    tokio::time::timeout(timeout, objects.entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(timeout, complete())
+        .await
+        .expect("second PUT should be refused before I/O")
+        .unwrap();
+    objects.resume.notify_one();
+    first.await.unwrap();
+    assert_eq!(engine.account_quotas()[0].storage_used_bytes, 600);
+    let report = engine
+        .purge_user_storage("alice", "all", "admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            report.failed_objects,
+            report.deleted_objects,
+            report.reclaimed_bytes,
+            report.remaining_bytes
+        ),
+        (1, 0, 0, 600)
+    );
+    assert!(matches!(
+        engine.audit().records().last().unwrap().event,
+        aimp_proto::AuditEvent::UserStoragePurged {
+            failed_objects: Some(1),
+            reclaimed_bytes: 0,
+            ..
+        }
+    ));
+    let reopened = open();
+    assert_eq!(
+        reopened
+            .graph_processes(gid)
+            .iter()
+            .filter(|p| p.artifact_uri.is_some())
+            .count(),
+        1
+    );
+    assert!(as_user(&reopened, "_system")
+        .purge_user_storage("_system", "all", "_system")
+        .await
+        .is_err());
+    objects
+        .fail_delete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let retry = reopened
+        .purge_user_storage("alice", "all", "admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            retry.failed_objects,
+            retry.deleted_objects,
+            retry.reclaimed_bytes,
+            retry.remaining_bytes
+        ),
+        (0, 1, 600, 0)
+    );
+    assert_eq!(open().account_quotas()[0].storage_used_bytes, 0);
+}
+
+#[test]
+fn durable_audit_replays_once_after_interrupted_ack() {
+    let db = SqliteStateStore::in_memory().unwrap();
+    let event = aimp_proto::AuditEvent::SupervisorAccountChanged {
+        user_id: "alice".into(),
+        action: "update".into(),
+        enabled: true,
+        revision: Uuid::new_v4(),
+        changes: None,
+    };
+    db.save_governance(
+        &[
+            ("supervisor_directory_v1", "{}"),
+            ("supervisor_groups_v1", "{}"),
+        ],
+        &[],
+        "admin",
+        &event,
+    )
+    .unwrap();
+    let ledger = AuditLedger::in_memory();
+    db.flush_governance(&ledger).unwrap();
+    // Simulate a crash between the journal append and acknowledgement.
+    db.save_governance(&[], &[], "admin", &event).unwrap();
+    db.flush_governance(&ledger).unwrap();
+    assert_eq!(ledger.records().len(), 1);
+    assert!(AuditLedger::verify_records(&ledger.records()).is_ok());
+}
+
+#[tokio::test]
+async fn encoded_html_and_zip_bytes_are_billed_and_reclaimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = KernelEngine::new(AuditLedger::in_memory(), None, "mock");
+    e.set_object_store(Arc::new(LocalObjectStore::new(tmp.path())), 64);
+    e.set_accounts(&[lab_account("alice")]);
+    let mut rx = register_mock_node(&e, "n1", 1);
+    let g = mock_graph(Some("alice"), &["page"]);
+    let gid = g.graph_id;
+    as_user(&e, "alice").submit_graph(g).unwrap();
+    let KernelToNode::DispatchTask { process_id, .. } = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    let file = aimp_proto::ArtifactFilePayload {
+        path: "hello.txt".into(),
+        content_base64: aimp_proto::encode_base64(b"hello"),
+        content_type: "text/plain".into(),
+        size_bytes: 5,
+        sha256: String::new(),
+        is_binary: false,
+    };
+    let body = format!(
+        "<!DOCTYPE html><html><body>{}</body></html>",
+        "a".repeat(200)
+    );
+    e.handle_process_update_full(
+        "node-n1",
+        process_id,
+        ProcessState::Completed,
+        None,
+        None,
+        Some(body),
+        None,
+        None,
+        None,
+        vec![file],
+    )
+    .await;
+    let p = e.graph_processes(gid).remove(0);
+    assert!(p.artifact_bundle_bytes > 0 && p.html_artifact_bytes > 0);
+    let mut actual = 0;
+    for uri in [
+        p.artifact_uri,
+        p.html_artifact_uri,
+        p.artifact_bundle_uri,
+        p.artifact_files[0].uri.clone(),
+    ] {
+        let key = e.object_store().key_from_uri(&uri.unwrap()).unwrap();
+        actual += std::fs::metadata(tmp.path().join(key)).unwrap().len();
+    }
+    assert_eq!(e.account_quotas()[0].storage_used_bytes, actual);
+    let report = e
+        .purge_user_storage("alice", "deliverables", "admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            report.deleted_objects,
+            report.reclaimed_bytes,
+            report.remaining_bytes
+        ),
+        (4, actual, 0)
+    );
+}
+
+#[test]
+fn audit_file_outage_is_visible_and_recoverable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("audit.jsonl");
+    let ledger = AuditLedger::open_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let db = SqliteStateStore::in_memory().unwrap();
+    let engine = KernelEngine::from_store(db.clone(), ledger, None, "mock").unwrap();
+    let event = aimp_proto::AuditEvent::NodePolicyChanged {
+        name: "n".into(),
+        action: "set_mode".into(),
+        mode: "active".into(),
+        revision: Uuid::new_v4(),
+    };
+    db.save_governance(&[], &[], "admin", &event).unwrap();
+    assert!(engine.audit_center_summary().audit_pending);
+    std::fs::remove_dir(&path).unwrap();
+    assert!(!engine.audit_center_summary().audit_pending);
+    assert_eq!(AuditLedger::verify_file(&path).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn migration_while_uploading_cannot_publish_or_overwrite_the_retry() {
+    use crate::ObjectStore;
+    let tmp = tempfile::tempdir().unwrap();
+    let slow = Arc::new(DelayedStore {
+        local: LocalObjectStore::new(tmp.path()),
+        entered: Default::default(),
+        resume: Default::default(),
+        fail_delete: false.into(),
+    });
+    let engine = KernelEngine::from_store(
+        SqliteStateStore::in_memory().unwrap(),
+        AuditLedger::in_memory(),
+        None,
+        "mock",
+    )
+    .unwrap();
+    engine.set_accounts(&[lab_account("alice")]);
+    engine.set_object_store(slow.clone(), 64);
+    let mut first = register_mock_node(&engine, "first", 1);
+    let graph = mock_graph(Some("alice"), &["upload"]);
+    let gid = graph.graph_id;
+    as_user(&engine, "alice").submit_graph(graph).unwrap();
+    let KernelToNode::DispatchTask { process_id, .. } = first.try_recv().unwrap() else {
+        panic!()
+    };
+    let old = engine.clone();
+    let pending = tokio::spawn(async move {
+        old.handle_process_update_full(
+            "node-first",
+            process_id,
+            ProcessState::Completed,
+            None,
+            None,
+            Some("a".repeat(200)),
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .await;
+    });
+    let timeout = std::time::Duration::from_secs(3);
+    tokio::time::timeout(timeout, slow.entered.notified())
+        .await
+        .unwrap();
+    let mut second = register_mock_node(&engine, "second", 1);
+    engine.mark_node_offline("node-first");
+    let KernelToNode::DispatchTask {
+        process_id: retry, ..
+    } = tokio::time::timeout(timeout, second.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(process_id, retry);
+    engine.set_object_store(Arc::new(LocalObjectStore::new(tmp.path())), 64);
+    engine
+        .handle_process_update_full(
+            "node-second",
+            retry,
+            ProcessState::Completed,
+            None,
+            None,
+            Some("b".repeat(300)),
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .await;
+    slow.resume.notify_one();
+    pending.await.unwrap();
+    let result = engine.graph_processes(gid).pop().unwrap();
+    assert_eq!(result.output_bytes, Some(300));
+    let key = slow.key_from_uri(&result.artifact_uri.unwrap()).unwrap();
+    assert_eq!(slow.get_object(&key).await.unwrap(), vec![b'b'; 300]);
+    assert_eq!(engine.account_quotas()[0].storage_used_bytes, 300);
+}
+
+#[tokio::test]
+async fn resources_scope_live_assignments_usage_and_task_totals_to_the_signed_in_user() {
+    let db = SqliteStateStore::in_memory().unwrap();
+    let engine = KernelEngine::from_store(db, AuditLedger::in_memory(), None, "mock").unwrap();
+    let base = crate::account_tests::server(&engine).await;
+    let mut alice = lab_account("alice");
+    alice.limits.monthly_tokens = Some(2000);
+    engine.set_accounts(&[alice, lab_account("bob")]);
+    let mut rx = register_mock_node(&engine, "n1", 2);
+    let g = mock_graph(Some("alice"), &["a"]);
+    let gid = g.graph_id;
+    as_user(&engine, "alice").submit_graph(g).unwrap();
+    let KernelToNode::DispatchTask { process_id, .. } = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    engine.record_model_usage(
+        Some(gid),
+        Some("a".into()),
+        "mock".into(),
+        "mock".into(),
+        ModelTier::Weak,
+        100,
+        20,
+        1,
+    );
+    let http = Client::new();
+    let get = |token: &str| {
+        http.get(format!("{base}/api/v1/resources/users"))
+            .bearer_auth(token)
+    };
+    let rows: Vec<serde_json::Value> = get("test-a").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["user_id"], "alice");
+    assert_eq!(row["total_tokens"], 120);
+    assert_eq!(row["monthly_tokens"], 2000);
+    assert_eq!(row["active_processes"], 1);
+    assert_eq!(row["nodes_in_use"], 1);
+    engine.handle_process_update(
+        "node-n1",
+        process_id,
+        ProcessState::Completed,
+        None,
+        None,
+        None,
+        None,
+    );
+    let admin: Vec<serde_json::Value> = get("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        admin.iter().find(|r| r["user_id"] == "alice").unwrap()["completed_tasks"],
+        1
+    );
+    let bob: Vec<serde_json::Value> = get("test-b").send().await.unwrap().json().await.unwrap();
+    assert_eq!(bob.len(), 1);
+    assert_eq!(bob[0]["total_tokens"], 0);
+    assert_eq!(bob[0]["completed_tasks"], 0);
+    for token in ["test-a", "test-observer"] {
+        let r = http
+            .get(format!("{base}/api/v1/admin/operations"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
 }

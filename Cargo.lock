@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-kernel",
  "aimp-mcp",
@@ -39,7 +39,11 @@ dependencies = [
  "axum",
  "clap",
  "reqwest",
+ "ring",
+ "semver",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",
@@ -49,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-model",
  "aimp-proto",
@@ -60,8 +64,11 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "quick-xml",
  "reqwest",
+ "ring",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -75,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-kernel",
  "aimp-proto",
@@ -93,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-proto",
  "async-trait",
@@ -113,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-kernel",
  "aimp-model",
@@ -140,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -151,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-proto",
  "async-trait",
@@ -164,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-supervisor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-model",
  "aimp-proto",
@@ -183,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "aimp-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aimp-proto",
  "chrono",
@@ -1225,6 +1232,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1511,6 +1528,12 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"

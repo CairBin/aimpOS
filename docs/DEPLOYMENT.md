@@ -1,13 +1,13 @@
-# AIMP 多机与容器部署实战手册（v0.1.0）
+# AIMP 多机与容器部署实战手册
 
-本手册指导你把 AIMP 从 GitHub 拉取并部署到 **主控机 + 多台物理机 / WSL2 / 局域网 NAS Docker / 云主机**，同时配置 **RBAC 多角色鉴权、NAS Silo / OSS 对象存储、7×24 定时自治与 Webhook 通知**。
+本手册指导你把 AIMP 部署到 **树莓派 / 群晖 NAS 控制面 + 多台物理机 / WSL2 / Linux Docker / 云主机**，同时配置 **集群部署向导、托管 Worker 自动升级、Web/WS 双端口分离、多用户与用户组、优先级与算力预留、Supervisor 用户资源看板、独立 NAS 存储配额与自动对账、定时加密备份轮换、集群监控大盘与系统管理审计中心**。
 
 ---
 
 ## 1. 部署拓扑总览
 
-- **1 台主控机（Kernel）**：运行 `aimp kernel serve`，负责 DAG 调度、SQLite 状态机、Web 工作台、Silo/OSS 归档与监管审计，监听 `0.0.0.0:7070`。
-- **N 台计算节点（Node）**：运行 `aimp node join`，通过 **反向 WebSocket（`ws://<Kernel_IP>:7070/ws/node`）** 主动连回主控机。**子节点无需公网 IP，无需配置入站端口映射。**
+- **1 台主控机（Kernel）**：运行 `aimp kernel serve`，负责 DAG 调度、SQLite 状态机、Web 11 页控制台、Silo/OSS 归档与监管审计，默认监听 `0.0.0.0:7070`（推荐通过 `ws_bind` 将 WebSocket 独立到 `0.0.0.0:7071`）。
+- **N 台计算节点（Node）**：运行 `aimp node join`（手动更新）或 `aimp node managed`（签名托管升级），通过 **反向 WebSocket（`ws://<Kernel_IP>:<WS端口>/ws/node`）** 主动连回主控机。**子节点无需公网 IP，无需配置入站端口映射。**
 
 ### 1.1 各类计算节点的区别与 Docker 的两种用法
 
@@ -135,16 +135,34 @@ path_style = true
 ```
 
 ### 2.4 防火墙放行与启动主控机
-Windows 管理员 PowerShell 放行局域网 `7070` 端口（只需执行一次）：
+Windows 管理员 PowerShell 放行局域网 `7070`（Web/API）与 `7071`（可选独立 WS）端口（只需执行一次）：
 ```powershell
-New-NetFirewallRule -DisplayName "AIMP Kernel 7070" -Direction Inbound -Protocol TCP -LocalPort 7070 -Action Allow
+New-NetFirewallRule -DisplayName "AIMP Kernel 7070-7071" -Direction Inbound -Protocol TCP -LocalPort 7070,7071 -Action Allow
 ```
 体检并启动：
 ```powershell
 aimp doctor --config aimp.toml
+# 单端口模式
 aimp kernel serve --config aimp.toml --bind 0.0.0.0:7070 --with-local-node
+
+# 或开启 Web / WS 双端口分离模式（推荐生产环境）
+aimp kernel serve --config aimp.toml --bind 0.0.0.0:7070 --ws-bind 0.0.0.0:7071 --with-local-node
 ```
-打开 `http://127.0.0.1:7070/` → `内核运维页` → 点击 **「一键加入子节点命令」**，即可直接复制当前局域网接入命令。
+打开 `http://127.0.0.1:7070/` → `节点运维` → 点击 **「查看节点接入命令」**，即可直接复制当前局域网接入命令（已自动填充独立 WS 端口）。
+
+### 2.5 Web 端口与 WS 端口分离部署
+
+生产环境可将 **Web 控制台 / REST API**（如 `:7070`）与 **WebSocket 通道**（`/ws/node` 节点中继 + `/ws/logs` 实时日志流，如 `:7071`）拆分到两个独立端口，方便反向代理、TLS 卸载或防火墙按网段隔离：
+
+- **配置方式（优先级由高到低）**：
+  1. CLI 参数：`--ws-bind 0.0.0.0:7071`
+  2. 环境变量：`AIMP_WS_BIND=0.0.0.0:7071`
+  3. `aimp.toml` `[kernel]` 段：`ws_bind = "0.0.0.0:7071"`
+- **行为与安全约定**：
+  - 未配置 `ws_bind`（或与 `bind` 相同）时保持单端口向后兼容；
+  - 分离后，Web 端口访问 `/ws/node` 或 `/ws/logs` 返回 `404`，WS 端口访问 `/api/v1/*` 返回 `404`；
+  - 两个端口共享同一份 `AuthPolicy`、动态用户/节点目录与登录会话（同主机名下的 `aimp_session` Cookie 自动跨端口携带）；未配置密码保护时，两个端口均拒绝非回环监听；
+  - Web 前端日志流、`GET /api/v1/nodes/join-command`、节点运维页接入示例及 `--with-local-node` 均通过 `/api/v1/auth/status` 中的 `ws_port` / `ws_separated` 自动指向独立 WS 端口。
 
 ---
 
@@ -181,16 +199,49 @@ aimp node join --config aimp.toml \
 仓库根目录已内置 [Dockerfile](../Dockerfile) 与 [docker-compose.yml](../docker-compose.yml)：
 
 1. 在 Linux Worker 主机上准备只含 `[models]` 的 `aimp-worker.toml`，可用 `AIMP_WORKER_CONFIG` 指定其他路径。通过环境变量或本机未入库的 `.env` 提供 `AIMP_NODE_TOKEN` 和各模型的密钥。
-2. 一行命令横向拉起 **4 个独立资源配额（每容器 2 核 / 2GB）的常驻 Worker 容器** 连回你的主控机：
-   ```bash
-   KERNEL_WS_URL="ws://<主控机局域网IP>:7070/ws/node" \
-   WORKER_ROLE="nas" \
-   docker compose up -d --build --scale worker=4 worker
-   ```
-3. 如果想把 **Kernel 主控面本身也部署在 NAS 上** 7×24 常驻开机：
-   ```bash
-   docker compose --profile kernel up -d --build kernel
-   ```
+2. 单容器使用仓库 Compose，指定与令牌匹配的 `WORKER_NAME`。多容器请从集群部署向导生成 `docker-compose.worker.yml`，按清单分别注册节点。例如 `docker-worker-1` 与 `docker-worker-2` 分别使用 `AIMP_NODE_TOKEN_1` 与 `AIMP_NODE_TOKEN_2`。从生成目录执行 `docker compose -f docker-compose.worker.yml up -d`。不要用 `--scale` 复制同一身份。
+3. 如果想把 **Kernel 主控面本身也部署在树莓派 / 群晖 NAS 上** 7×24 常驻开机，请直接参考下方专属指南。
+
+### 树莓派与群晖 NAS Docker 部署
+
+GitHub Actions（`.github/workflows/docker-publish.yml`）会自动并行构建 `linux/amd64`（群晖 x86_64）与 `linux/arm64`（树莓派 4/5 64 位 / ARM64 群晖）双架构镜像至 `ghcr.io/cairbin/aimpos:latest`，并同步产出离线导入包 `aimp-linux-amd64.tar.gz` 与 `aimp-linux-arm64.tar.gz`。如需在自己的 Linux/macOS 机器本地离线打包，直接执行 `./scripts/build-docker-images.sh` 即可输出到 `target/docker-images/`。
+
+> **关键注意点**：必须在启动容器前先创建好宿主机 `./aimp.toml` 文件（`bind = "0.0.0.0:7070"`，NAS OSS 地址填局域网 IP 而非 `127.0.0.1`），`kernel` 容器以可写模式挂载该文件以支持 Web 端「模型管理」持久化回写。
+
+**免 `git clone` 精简 `docker-compose.yml`（直接粘贴至群晖 Container Manager「项目」或树莓派目录）：**
+```yaml
+services:
+  aimp-kernel:
+    image: ghcr.io/cairbin/aimpos:latest
+    container_name: aimp-kernel
+    restart: unless-stopped
+    mem_limit: "512m"
+    ports:
+      - "7070:7070"   # Web 控制台与 REST API
+      - "7071:7071"   # 可选：独立 WS 端口（节点中继 + 实时日志）
+    volumes:
+      - ./aimp.toml:/data/aimp.toml
+      - ./data:/data
+    environment:
+      - RUST_LOG=info
+      - AIMP_WS_BIND=0.0.0.0:7071
+    command:
+      - kernel
+      - serve
+      - --config
+      - /data/aimp.toml
+      - --bind
+      - 0.0.0.0:7070
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:7070/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+```
+- **群晖离线导入**：Container Manager → 映像 → 操作 → 导入 → 从文件添加 `aimp-linux-amd64.tar.gz`，导入后标签即为 `ghcr.io/cairbin/aimpos:latest`。
+- **树莓派 64 位离线导入**：`docker load -i aimp-linux-arm64.tar.gz && docker compose up -d`。
+- **在源码仓库内仅启动纯控制面**：务必带上末尾服务名 `docker compose --profile kernel up -d --build kernel`（避免误拉起 `worker` 容器）。
 
 ### 方式 D：跨公网 / 云服务器（VPS / 算力平台）
 - **最推荐（零暴露公网端口）**：在主控机与云主机安装 **Tailscale / ZeroTier**，云主机节点直接连接主控机的虚拟内网 IP（`ws://100.x.x.x:7070/ws/node`）。
@@ -253,14 +304,23 @@ allow_execution = false
 
 默认只允许模型任务。只有完全可信的指挥端才能设置 `allow_execution = true`，该权限可运行 Shell、CLI、CodingAgent 和验证命令。使用外部工作区、Git 工作树或自定义挂载还需要单独授权。代码可以接触执行用户可访问的宿主机文件和进程环境。需要运行不受信任代码时应另建隔离执行环境。节点也属于受信任基础设施，能接收调度给它的内容。模型密钥只同步给显式获准接收对应档位的节点。
 
-### 用控制台管理 Supervisor
+### 用控制台管理 Supervisor 与用户组模板
 
-Kernel 使用 SQLite 并配置管理员凭据后，管理员登录 Web，打开 **集群与治理 → 用户与节点**（`#/accounts`）。开放模式、全局只读观察者、Supervisor 和计算节点均无法管理用户。支持按名称分配 TOML 独立节点和控制台注册的节点。
+Kernel 使用 SQLite 并配置管理员凭据后，管理员登录 Web，打开 **集群与治理 → 用户与用户组**（`#/accounts`）。开放模式下进入该页会展示开启 `admin_password` 的配置提示；全局只读观察者、Supervisor 和计算节点均无法管理用户或用户组。支持按名称分配 TOML 独立节点和控制台注册的节点。
 
 1. 为每个指挥端新建独立用户。例如在 Windows 主力机上给 Gemini 和 Codex 分别分配 `gemini-win` 和 `codex-win`，给 Mac 上的 Codex 分配 `codex-mac`。ID 创建后固定，停用时保留历史和队列。
-2. 选择已绑定的计算节点，配置运行环境、模型层级和资源配额。新用户默认只允许模型任务，初始节点集合为空。请勾选节点，或显式选择“不限”。“指定范围”留空会拒绝此类资源，“不限”也包含未来接入的资源。数值配额留空为不限，填 0 为零额度。
-3. 把仅在签发时显示的令牌保存到该客户端的 `AIMP_SUPERVISOR_TOKEN`，重启对应的 MCP 客户端，调用 `aimp_whoami` 确认 ID 和授权。登录 Web 也使用此令牌。控制台签发的令牌丢失后请重置，旧令牌随即失效。SQLite 只保留签发令牌的摘要。
-4. 保存修改后，该用户原有 Web 登录失效，其他用户不受影响。排队任务按最新权限重新匹配节点。停用会拒绝新登录和新派发，恢复账号后符合条件的任务继续。运行中的进程不会被强制终止，需要立即停止时请在任务详情中终止。已下发任务可能继续使用原工作区和执行权限。
+2. 在 **「用户组与权限模板」** Tab 中，可基于 3 套内置预设（`模型调研组` / `受控研发组` / `核心主力组`）一键建组或自定义模板，将节点范围、运行环境、调度优先级、算力预留与 NAS 空间限额打包复用。
+3. 回到 **「Supervisor 账号」** Tab，通过左侧多选复选框勾选多个账号，即可一键 **批量套用权限模板**、**批量启用** 或 **批量停用**；修改权限模板时勾选「立即批量同步到全部组成员」可一次更新整组权限。
+4. 把仅在签发时显示的令牌保存到该客户端的 `AIMP_SUPERVISOR_TOKEN`，重启对应的 MCP 客户端，调用 `aimp_whoami` 确认 ID 和授权。登录 Web 也使用此令牌。控制台签发的令牌丢失后请重置，旧令牌随即失效。SQLite 只保留签发令牌的摘要。
+5. 保存修改或批量套用模板后，受影响用户原有 Web 登录立即失效，其他用户不受影响。排队任务按最新权限、优先级与预留规则重新匹配节点。停用会拒绝新登录和新派发，运行中的进程不会被强制终止。
+
+- 权限模板组持久化在 SQLite `meta.supervisor_groups_v1` 中，由 `GET/POST /api/v1/admin/groups` 管理（支持 `create` / `update` / `delete` / `apply` / `batch_status`），每次变更写入审计事件 `permission_group_changed`。删除组时仅解除成员的 `group_id` 关联，不破坏成员当前权限。
+
+**待复核与升级**
+
+- 组和成员授权在同一 SQLite 事务内保存。批量启停、下发或同步只要包含待复核账号就整体拒绝。管理台的批量勾选会跳过这些账号。删除组只解除成员关系，账号仍需单独复核或恢复配置。
+- `_system` 和 `_batch` 为保留名称，大小写不敏感。若旧配置或已保存目录存在同名 Supervisor，启动校验将失败。升级前请先在副本上核对账号、历史任务归属与存储前缀。请勿直接改写数据库键、覆盖或合并历史对象。
+- 恢复备份时让 SQLite、对象存储和审计文件对应同一时间点。积压的审计事件会在服务启动、下一次治理变更或刷新审计中心时补写。
 
 **配置来源和恢复**
 
@@ -301,20 +361,41 @@ aimp node join --config aimp-worker.toml --kernel ws://192.168.1.10:7070/ws/node
 - 意外离线时，非审批进程重新寻找符合条件的节点，断线审批仍需人工处理。切换维护模式不会迁移运行中的进程。重新派发可能重复执行已有外部副作用的任务，执行端应支持幂等。
 - 仅受保护的管理员可读写 `/api/v1/admin/nodes`。POST 提交 GET 返回的 `revision`、节点 `name` 和 `action`（`register`、`rotate`、`set_mode`）。切换模式时提供 `mode`（`active`、`maintenance`、`disabled`）。并发修改冲突返回 HTTP 409。SQLite 的 `meta.node_registry_v1` 存储策略与令牌摘要，操作写入 `node_policy_changed` 审计记录。迁移 Kernel 时应同时迁移一致的状态库，恢复旧备份后复核授权并轮换凭据。
 
-### 按账号分配计算资源
+### 按账号分配计算资源、优先级与算力预留
 
-调度器在各个 Supervisor 和系统队列之间轮转。每轮每个账号最多成功派发一个进程，同一账号的多个客户端、多个任务图共享队列。账号内优先派发较早提交的就绪进程。缺少匹配节点、依赖尚未完成或租约被占用的进程可以暂时跳过。只有一个账号有可运行的任务时，它可以连续获得空位。新接入的账号从下一个可用空位参与轮转，运行中的任务不会被抢占。公平性按派发机会计算，长任务和短任务各占一次机会。
+调度器按优先级从高到低派发，同级账号与系统队列轮转。系统任务优先级为 0，也受预留约束。调度器按在线节点、授权范围、运行时、工作区和 Worker 限额能力计算可用容量，分别检查槽位、Docker CPU 和内存。仅能使用 Windows A 的用户，其预留不能由无权访问的 Linux B 抵扣。没有符合条件的节点时，任务仍要排队。预留不会抢占运行中的任务，也无法保证未来任务的特殊标签、显卡或多项资源一定能同时满足。
 
-在对应的 `[[kernel.supervisors]]` 内添加 `limits`。以下四项均可单独省略，省略表示不限制。数值为 0 表示该项没有可用额度。直接修改 TOML 后需重启 Kernel，通过控制台保存则即时生效。
+在对应的 `[[kernel.supervisors]]` 内添加 `limits`（或在 Web **用户与用户组** 页可视化配置）。以下字段均可单独省略，省略表示不限制：
 
-| 字段 | 统计范围 | 达到上限后的行为 |
-|---|---|---|
-| `max_concurrent` | 全集群的已派发、运行、迁移和仍连接节点的等待审批进程 | 新任务可以提交，释放槽位后按轮次派发 |
+| 字段 | 统计范围 / 取值 | 行为说明 |
+| :--- | :--- | :--- |
+| `priority` | `-100..=100`（默认 `0`） | 数值越高越先获得派发；推荐档位：低 `-10` / 普通 `0` / 高 `50` / 核心 `100` |
+| `reserved_slots` | 非负整数（不得超过 `max_concurrent`） | 为该启用且未超限的用户预留的集群最小并发槽位数；其他用户不能抢占这部分余量 |
+| `reserved_docker_cpu_millis` | 毫核（不得超过 `worker.docker_cpu_millis`） | 为该用户预留的 Docker CPU 算力余量 |
+| `reserved_docker_memory_mb` | MiB（不得超过 `worker.docker_memory_mb`） | 为该用户预留的 Docker 内存余量 |
+| `max_concurrent` | 全集群已派发、运行、迁移和在线等待审批进程 | 新任务可以提交，释放槽位后按优先级与轮次派发 |
 | `monthly_tokens` | UTC 自然月内上报的输入和输出 Token 之和 | 暂停后续派发，月初自动重新检查 |
-| `monthly_cost_usd` | UTC 自然月按内置模型单价估算的费用，单位为美元 | 同上，值必须有限且非负 |
-| `max_output_bytes` | 历史结果正文 UTF-8 字节数和交付文件清单的字节数之和，含归档任务 | 暂停后续派发，需提高或取消容量限制 |
+| `monthly_cost_usd` | UTC 自然月按内置模型单价估算的费用（美元） | 同上，值必须有限且非负 |
+| `max_output_bytes` | 历史结果正文 UTF-8 字节数与交付文件清单字节数之和 | 暂停后续派发，需提高或取消容量限制 |
+| `max_storage_bytes` | 单个 Kernel 管理的每用户对象字节上限 | 达到上限后拒绝新提交。上传前预留容量，并发上传共享余额，超额写入会记录 `storage_quota_exceeded`。 |
 
-Token、费用和容量按已入账数据控制新工作。达到其中任一上限后，新提交和新规划返回 HTTP 429，响应的 `blocked_by` 指明字段。之前提交的进程保留在队列里。已开始的规划、执行和审校可以继续消耗额度，实际用量可能超出设定值。模型调用未上报的用量和外部 CLI 订阅费用无法计入。容量统计不重复计算预览、压缩包和提取的 HTML，也不包含数据库、日志和备份。NAS 物理空间仍需由存储端管理。
+### 独立 NAS 存储空间管理与系统审计中心
+
+- **用户独立命名空间与一键清理**：
+  - Supervisor 的交付物与工作区快照分别隔离存放于 `users/<user_id>/deliverables/` 与 `users/<user_id>/workspaces/v1/`；
+  - 在 Web **存储与备份**（`#/storage`）下方可实时查看每个用户的交付物占用、工作区快照占用、上限水位条，并可一键清理终态交付物或全部历史快照（对应 API：`GET /api/v1/storage/users` 与 `POST /api/v1/storage/users/:user_id/purge`，操作写入 `user_storage_purged` 审计事件）。
+- **系统管理审计中心（`#/audit`）**：
+  - 内置 3 个视图：**系统管理审计**（按 `权限与配置` / `节点操作` / `资源消耗` / `存储治理` / `任务调度` 分类过滤，支持按用户 ID、操作者与关键词筛选并一键导出 **CSV / JSON**）、**用户资源消耗账单**（按月汇总各用户调用次数、Token、估算费用、优先级/预留与 NAS 空间进度条）、**实时集群日志流**（自动连接独立 WS 端口）。
+  - 对应 REST API：`GET /api/v1/audit?category=&actor=&user_id=&kind=&q=&since=&until=&limit=` 与 `GET /api/v1/audit/summary`。
+
+**配额与清理的边界**
+
+- Token 和费用按上报数据控制新工作。达到上限后新提交和新规划返回 HTTP 429，原有任务留在队列。已开始的模型调用可能超支，外部 CLI 订阅费用及模型未上报的消耗无法计入。
+- 对新对象按 Markdown、提取的 HTML、实际文件、ZIP 和序列化快照的字节数计量。同步工作区发布新版本时，需要同时容纳新旧两份快照。新版本提交后，旧快照删除成功才释放相应空间。大段正文无法上传时仍可能保留在 SQLite。实际文件未能归档时，任务标记失败。
+- 旧版记录没有完整的 HTML、ZIP 和序列化快照大小，升级不会自动扫描或重写 NAS。数据库、日志、镜像副本、备份、NAS 历史版本和崩溃后无引用对象不在账内。同一个前缀仅由一个 Kernel 写入，物理容量另在 NAS 侧设置上限。
+- 清理请求须明确提交 JSON，例如 `{"scope":"deliverables"}`。`workspaces` 与 `all` 会删除已完成项目的最新快照，存在非终态工作区引用时会拒绝。清理后该项目从空工作区重新开始。请先确认快照已有备份。
+- 核对 `deleted_objects`、`failed_objects`、`reclaimed_bytes` 和 `remaining_bytes`。删除失败的对象保留引用和配额，恢复原存储连接后对同一范围重试。Hybrid 必须两端都确认删除。数据库提交失败时刷新页面并重试。
+- 审计页预览最近 200 条。CSV 和 JSON 导出会重新查询所有匹配记录，大规模账本可用 API 的 `since`、`until` 缩小范围。`audit_pending=true` 时请检查磁盘空间与审计文件权限，刷新并等待补记后再导出。
 
 上游模型限流产生的 `PausedQuota` 会释放并发槽位。手动唤醒和自动重试都需要重新通过账号配额检查。停用账号后，该账号的待派发进程保留，恢复同一 ID 后可以继续。取消代码执行权限也会阻止重启后派发旧的代码任务。中断会话的审批也会释放并发槽位，恢复方式见下文。
 
@@ -442,7 +523,7 @@ nodes = ["win-main", "mac", "docker-worker", "win-wsl"]
 runtimes = ["host_process", "docker", "wsl"]
 ```
 
-**六机部署建议**。树莓派或群晖上的 Kernel 独自连接 NAS 的私有对象存储。沿用 `[storage]` 的 `local`、`oss` 或 `hybrid`。使用 `local` 时，可把 NAS 共享目录挂载到 Kernel 的 `local_dir`。使用 Silo OSS 时，工作区对象位于原 prefix 下的 `_aimp_workspaces/v1/`。Worker 通过已认证的 WebSocket 传输文件，无需 NAS 凭据。开启前确认整个前缀没有公开读权限，并通过可信网络或 WSS 传输。切换存储后端或前缀前，需同时迁移工作区对象与 SQLite，交付物迁移功能不会单独搬运这些快照。
+**六机部署建议**。树莓派或群晖上的 Kernel 独自连接 NAS 的私有对象存储。沿用 `[storage]` 的 `local`、`oss` 或 `hybrid`。使用 `local` 时，可把 NAS 共享目录挂载到 Kernel 的 `local_dir`。使用 Silo OSS 时，Supervisor 工作区对象自动隔离位于原 prefix 下的 `users/<user_id>/workspaces/v1/`（同时兼容读取历史 `_aimp_workspaces/v1/` 路径）。Worker 通过已认证的 WebSocket 传输文件，无需 NAS 凭据。开启前确认整个前缀没有公开读权限，并通过可信网络或 WSS 传输。切换存储后端或前缀前，需同时迁移工作区对象与 SQLite，交付物迁移功能不会单独搬运这些快照。
 
 **使用与验证**
 
@@ -466,23 +547,155 @@ runtimes = ["host_process", "docker", "wsl"]
 
 ---
 
-## 6. 通用产物在 NAS Silo OSS / 本地目录的存放结构
+## 6. 集群部署、托管升级、对账、加密备份与资源监控
+
+### 6.1 集群部署向导（自动生成多机配置与启动命令）
+
+在 Web 控制台进入 **集群与治理 → 节点运维**（`#/cluster`），点击 **「集群部署向导」** 即可免手写生成全部 6 机拓扑的节点配置与启动命令：
+1. 选择目标机器预设：
+   - **Windows 主力机**（`win_main`：`Host` + Codex CLI + Antigravity）
+   - **macOS 主力机**（`macos`：`Host` + Codex + DeepSeek Harness）
+   - **Linux Docker 算力池**（`linux_docker_pool`：生成 `aimp-worker.toml` 与每个容器使用独立名称和令牌的 Compose）
+   - **Windows WSL2 / WSLC 节点**（`win_wsl`：`host,wsl` 双运行时与 `env=wsl` 标签）
+   - **树莓派 / 群晖 Kernel 容器**（`pi_synology_kernel`：免 `git clone` Compose 与双架构拉取/离线导入命令）
+2. 填写内核局域网主机 IP、节点名、副本数与可选标签；若内核已启用 `--ws-bind` 双端口分离，向导会自动将 Web 与 WS 端口分别填入生成产物。勾选 **「托管更新模式」（`managed_updates`）** 时，向导自动切换为 `aimp node managed` 命令并为 Docker 容器池追加逐容器独立状态目录（`./managed/worker-{index}:/data/.aimp-managed`）与只读发布目录挂载。
+3. 树莓派和 NAS 分机部署时，向导中的 NAS 端点应填写存储机地址，例如 `http://nas.lan:9000`。留空使用本地存储。启用 OSS 时还须核对 bucket、前缀和凭据。Web 与 WS 同端口只映射一次，TLS 地址需要自行配置反向代理。
+4. 复制生成的配置文件与 OS 启动命令（全程使用环境变量占位符，不含真实密钥）；对应 REST 接口为 `GET /api/v1/cluster/deploy-wizard/presets` 与 `POST /api/v1/cluster/deploy-wizard`。
+
+### 6.2 节点断线与跨机任务迁移要点
+
+- 当持有受管工作区任务的节点（如 `node-a`）意外断线超过 `heartbeat_timeout_secs` 后，内核自动跳过 `maintenance` / `disabled` 节点，将任务重新派发至具备同步能力的健康节点（如 `node-b`），从对象存储还原最新已提交快照并核验 SHA-256。
+- 若原失联节点恢复连接并延迟上报旧会话的结果或进度，内核会按会话代次围栏（fencing）直接拒收，避免脏数据覆盖新节点状态。
+- 断线时若进程处于人工审批状态，审批项会标记 `detached: true` 并释放并发槽位；管理员在核对副作用后批准重试，任务自动迁移至健康节点重新执行（不会发往维护态节点）。
+
+### 6.3 NAS 自动对账与孤立文件清理
+
+内核后台每 **15 分钟** 自动执行一次只读对账（也可随时在 Web **存储与备份 → NAS 自动对账与孤立文件清理** 面板手动触发）：
+- **发现三类异常**：
+  1. **孤立对象（`orphaned_objects`）**：存在于本地/NAS 对象存储中、但 SQLite 中已无任何进程或工作区引用的历史遗留文件；
+  2. **缺失引用（`missing_references`）**：SQLite 中仍登记了 URI，但物理存储侧已被误删的对象；
+  3. **容量漂移（`user_drifts`）**：按用户对比物理存储字节数与 SQLite 账面计量字节数的偏差（`physical - tracked`）。
+- **清理前先预览**。用 `GET /api/v1/storage/reconcile?refresh=true` 查看 `prunable` 和 `scan_id`。只有开启鉴权的管理员可以删除。向 `POST /api/v1/storage/reconcile` 发送 `{"prune_orphans":true,"scan_id":"<本次预览 UUID>","user_id":"alice"}`。省略 `user_id` 会处理预览里的全部用户。仅最新预览有效，15 分钟过期，换存储后需要重扫。
+- **删除范围**。系统重新列举并核对引用，按路径、URI 和字节数匹配已预览的 AIMP 用户交付物和工作区。跳过活跃用户、在途上传、备份、探针、旧版无作用域路径和普通文件。请给每个 Kernel 使用独立存储前缀，避免其他程序写入同名同大小文件。对账无法检测这种替换。
+- **异常处理**。Hybrid 两侧都须列举成功。列表不完整时取消本轮并使旧预览失效。检查 `failed_deletions` 和剩余对象，异常对账和清理会写入 `storage_reconciled` 审计事件。
+
+### 6.4 控制面一致性备份与故障恢复
+
+**在线备份**可在已启用鉴权的管理员控制台进入 **「存储与备份」**（`#/storage`）。默认只写到 SQLite 所在目录的 `backups/`；勾选另存后，系统也会尝试写入当前存储的 `_aimp_backups/`，核对返回的 URI（`local://` 表示本地副本）。创建、列表、下载、校验分别使用 `POST/GET /api/v1/admin/backups`、`GET /api/v1/admin/backups/:filename/download` 和 `POST /api/v1/admin/backups/:filename/verify`。创建请求体可用 `{}`（也可传 `{"encrypt": true}` 生成加密归档）。
+
+归档包含数据库事务快照、审计链、定时任务和可选的 `aimp.overrides.json`，不包含外部交付物、工作区对象、`aimp.toml` 和环境变量（请分别备份）。明文 `.zip` 未加密，任务内容和通知地址可能包含敏感数据，**生产环境建议按 6.7 节启用 AES-256-GCM 加密（`.aimpbak`）与定时轮换**。明文归档请控制访问权限并另存可信摘要；多个文件之间没有跨文件事务，重要升级建议先暂停派发、等在途任务结束后做离线备份。
+
+**CLI 备份和恢复**要求停止 Kernel，在其工作目录执行。数据库文件旁的 `.aimp-lock` 用于阻止新版 Kernel 并发打开，旧版进程和外部 SQLite 客户端仍须单独停止。配置中的相对路径、定时任务和覆盖文件均相对于工作目录。
+
+```bash
+# 创建到默认目录，并输出到不存在的指定文件。需上传时另加 --upload-to-oss
+aimp backup create --config aimp.toml --output pre-upgrade.zip
+aimp backup verify --archive pre-upgrade.zip
+
+# 仅在确认需要恢复时执行。先核验来源及从可信途径保存的 SHA-256
+aimp backup restore --archive pre-upgrade.zip --config aimp.toml
+```
+
+默认拒绝覆盖已有文件。确认需要覆盖时才加 `--force`。恢复会先校验和暂存所有文件，把旧数据库、审计、计划、覆盖和 SQLite 旁路文件改名为 `*.pre-restore.<时间戳>-<UUID>`。恢复失败时会尝试回滚。若遇断电或报告回滚失败，先检查保护副本再启动。恢复后核对账号权限、节点令牌与存储配置，执行 `aimp doctor --config aimp.toml` 后再恢复派发。
+
+### 6.5 集群监控大盘与异常告警（`#/monitor`）
+
+打开 Web 左侧导航 **集群与治理 → 集群监控**（对应 API `GET /api/v1/monitor/summary`），集中掌握整套 6 机集群运行态势：
+- **全局健康度与核心指标**：实时呈现 `healthy / degraded / critical` 状态、在线/维护/离线节点数、总并发槽位占用、最近一次 NAS 对账漂移与最近一次控制面备份状态。
+- **分级异常告警中心**：按 `critical / warning / info` 自动聚合离线节点、高 CPU/内存负载（≥85%）、用户配额或 NAS 空间超限、`PausedQuota` 休眠任务、挂起/断线审批、审计链异常、存储对账失败或漂移、**自动加密备份失败**及上游模型低余额/欠费，并支持一键跳转对应治理页面处置。
+- **机器状态矩阵与用户资源水位**：并排展示每台计算节点的在线会话、CPU/内存/GPU 采样、标签与运行时能力，以及各 Supervisor 的并发槽位、月度 Token/费用与 NAS 存储配额使用率。
+
+### 6.6 托管 Worker 安装和升级
+
+需要支持 `node managed` 的启动器、每台机器独立的节点令牌和只读发布目录。现有 `node join` 继续使用手动更新。控制面只保存目标版本，不接受远程脚本或可执行文件地址。仓库中的通用 Worker Compose 保留手动模式，部署向导能生成托管模式的多容器配置。
+
+**在可信发布机上**生成一次 Ed25519 签名密钥。私钥放在受限的本地目录，不能上传到共享目录或 Worker。将公钥通过可信途径分发给 Worker，并核对生成时显示的 SHA-256。每次发布请使用新的正式版本号，已有版本目录会拒绝覆盖。
+
+```bash
+aimp node keygen --private release.aimp-signing-key --public worker.pub
+# 发布当前 aimp 二进制。命令自动识别平台和版本
+aimp node publish --repository ./releases --private release.aimp-signing-key
+
+# 可在同一发布机签发其他平台已构建的可信二进制
+aimp node publish --repository ./releases --private release.aimp-signing-key \
+  --binary ./dist/linux-arm64/aimp --platform linux-aarch64 --release-version 0.2.0
+```
+
+发布目录结构为 `<系统>-<架构>/<版本>/aimp[.exe]` 和 `worker.sig`。系统可用 `windows`、`linux`、`macos`，架构可用 `x86_64` 或 `aarch64`。发布机需要写权限，Worker 只需读取。签名覆盖平台、版本及二进制 SHA-256。
+
+**在每台 Worker 上**将共享目录挂载到 `./releases`，将公钥单独存为 `worker.pub`，配置 `aimp-worker.toml` 和该节点的 `AIMP_NODE_TOKEN`。用受信任的网络或 HTTPS/WSS，控制面地址填写 Web 端口。启动器在前台运行，可交给现有服务管理器托管。
+
+```bash
+# 可选的离线预装，完成后退出
+aimp node managed --repository ./releases --public worker.pub --install-only 0.2.0
+
+# 启动并跟随控制台目标版本
+aimp node managed --config aimp-worker.toml --repository ./releases \
+  --public worker.pub --control-url https://kernel.lan:7070
+```
+
+- 首次启动需能访问控制面。没有指定目标时，安装与启动器同版的签名包。多个本机实例应分别配置 `--state-dir` 和工作区。托管 Docker 模板为每个容器分别挂载状态目录，启动镜像必须包含新版启动器。
+- 在「节点运维 → Worker 版本管理」输入目标版本并保存。托管进程每 15 秒检查一次。候选文件通过签名、平台和 `--version` 检查后，内核暂停给对应会话派发任务，已有任务和审批处理完毕才允许切换。若启动器失联，暂停派发的临时许可会在 90 秒内失效。
+- 新进程注册成功后写入版本指针。启动失败或在确认注册前退出时，会尝试退回上一版本。旧版可执行文件保留在本机。首次安装没有可回退版本。若进程仍运行但始终无法注册，请核对令牌、网络和启动器日志。清空目标暂停新升级，低版本目标不会触发降级。
+- 启动器自身和 Docker 基础镜像由运维人员部署。各平台的正式发布包、密钥和 Worker 令牌需由部署方准备。本项目不会将签名私钥或访问令牌下发给控制面。
+
+### 6.7 加密备份与保留策略
+
+在控制面生成一次专用的 256 位备份密钥，另存一份离线副本。它与 Worker 发布私钥用途不同。不要将密钥放进备份目录。设置 Kernel 和离线恢复命令的 `AIMP_BACKUP_KEY_FILE` 为密钥文件的绝对路径，也支持 `AIMP_BACKUP_KEY` 提供 64 位十六进制密钥。两者都存在时优先读取文件。Docker 需额外挂载密钥文件，并配置容器内部路径。
+
+```bash
+aimp backup keygen --output backup.aimp-key
+export AIMP_BACKUP_KEY_FILE="$PWD/backup.aimp-key"
+# PowerShell 请用 $env:AIMP_BACKUP_KEY_FILE = (Resolve-Path ./backup.aimp-key).Path
+```
+
+设置环境变量后启动 Kernel，进入「存储与备份 → 定时加密备份」。定时任务默认关闭，间隔可选 1–720 小时，保留最近 1–365 份。首次启用且没有成功记录时会尽快备份。调度器每 15 秒检查，失败后 5 分钟重试。手动点击「立即执行」也会应用当前轮换策略。
+
+- 自动备份始终加密为 `.aimpbak`。使用 AES-256-GCM、随机 96 位 nonce 和认证头 `AIMPBK01`。未配置有效密钥时拒绝启用，运行时读取失败不会回退到明文。
+- 新文件读回校验后，只对本控制面登记的自动副本执行轮换。手动归档、陌生文件、被修改的副本和旧密钥无法解开的文件保留在磁盘，须另行核查。自动轮换范围限 SQLite 旁的 `backups/`，不删除远端对象。需要异机容灾时请独立同步密文，并单独保管密钥。
+- 手动 Web 备份可勾选加密。CLI 离线备份使用下列命令。恢复环境要有对应的旧密钥。恢复会还原快照时的策略，重新上线前请复核版本目标和保留数量。
+
+```bash
+aimp backup create --config aimp.toml --encrypt --output before-change.aimpbak
+aimp backup verify --archive before-change.aimpbak
+# 确认目的地为空且 Kernel 已停止之后
+aimp backup restore --archive before-change.aimpbak --config aimp.toml
+```
+
+### 6.8 用户资源看板
+
+`#/resources` 每 15 秒刷新。管理员和集群观察者可筛选用户或组，Supervisor 只能查看自己的记录。`GET /api/v1/resources/users` 由服务端执行相同的账号过滤。页面汇总只计入当前筛选的 Supervisor，系统任务另见审计中心。
+
+- 实时数据包括分配槽位、预留槽位、节点数、排队、待批、配额暂停、Docker 资源分配和存储字节数。Docker 显示分配量，整机 CPU 和内存采样留在集群监控。
+- UTC 自然月数据包括模型调用、输入与输出 Token、估算费用和按进程最后更新时间统计的完成、失败、终止数量。外部 CLI 未回传的计费数据不会计入。
+
+---
+
+## 7. 通用产物在 NAS Silo OSS / 本地目录的存放结构
 
 当任务生成真实文件（`.rs`、`.toml`、`.py`、`.json`、`.png`、`.exe` 等）或总结报告时，内核自动按以下结构归档到你配置的 ObjectStore（如 `oss://testaimp/aimp/deliverables`）：
 ```text
-<prefix>/<完整graph UUID>_<项目名>/
+# Supervisor 任务自动按用户独立命名空间隔离（管理员/系统任务直接落在 <prefix>/ 下）
+<prefix>/users/<user_id>/deliverables/<完整graph UUID>_<项目名>/
   ├── 01_<task_id>.md                # 任务总结文档
   ├── 01_<task_id>_bundle.zip        # 该小组完整 UTF-8 ZIP 产物包
   └── 01_<task_id>/files/            # 真实目录树（保持原相对路径）
       ├── Cargo.toml
       ├── src/lib.rs
       └── assets/sprite.bin
+
+# 同账号跨节点工作区快照同样按用户独立隔离并计入 max_storage_bytes 配额
+<prefix>/users/<user_id>/workspaces/v1/<snapshot_uuid>.json
+
+# 控制面一致性备份镜像（对账清理跳过该前缀；加密备份扩展名为 .aimpbak）
+<prefix>/_aimp_backups/aimp-backup-<时间戳>.zip
+<prefix>/_aimp_backups/aimp-backup-<时间戳>.aimpbak
 ```
-除了直接从 NAS 对象存储浏览器或 `rclone`/`mc` 拉取外，也可随时通过 Web **产物中心** 或 `GET /api/v1/graphs/{graph_id}/bundle.zip` 一键打包下载整张任务图。
+除了直接从 NAS 对象存储浏览器或 `rclone`/`mc` 拉取外，也可随时通过 Web **产物中心** 或 `GET /api/v1/graphs/{graph_id}/bundle.zip` 一键打包下载整张任务图，或在 **存储与备份** 页一键清理释放单用户空间、执行 NAS 对账与管理定时加密备份。
 
 ---
 
-## 6. 上线验收清单
+## 8. 上线验收清单
 
 在每台新部署的机器上依次执行：
 ```bash
@@ -491,5 +704,9 @@ aimp doctor --config aimp.toml
 
 # 2. 真实隔离容器并发压测（可换 --runtime wsl / docker / host）
 aimp bench --runtime wsl --concurrency 4 --iterations 6 --memory-mb 256
+
+# 3. 仅在已停止的控制面工作目录中演练备份与校验（启用加密时附带 --encrypt 与 AIMP_BACKUP_KEY_FILE）
+aimp backup create --config aimp.toml --encrypt --output init-check.aimpbak
+aimp backup verify --archive init-check.aimpbak
 ```
-全部 `PASS` 且在 Web 控制台 `内核运维页` 看到所有节点在线及标签正确显示，即表示集群就绪。
+全部 `PASS` 且在 Web 控制台 **集群监控**、**用户资源** 与 **节点运维** 看到所有节点在线、版本与标签正确显示，即表示集群就绪。

@@ -54,6 +54,7 @@ fn connect(
         },
         tx,
         Admission {
+            worker_version: None,
             tiers: vec![],
             generation,
             bound: true,
@@ -276,6 +277,83 @@ fn shared_credentials_and_bad_state_fail_closed() {
         Err(Failure::Conflict(_))
     ));
     assert!(store.node_registry().unwrap().is_none());
-    store.save_node_registry("not-json").unwrap();
+    store
+        .save_governance(
+            &[("node_registry_v1", "not-json")],
+            &[],
+            "admin",
+            &aimp_proto::AuditEvent::ConfigChanged {
+                section: "test".into(),
+                summary: "test".into(),
+            },
+        )
+        .unwrap();
     assert!(KernelEngine::from_store(store, AuditLedger::in_memory(), None, "mock").is_err());
+}
+
+#[tokio::test]
+async fn managed_updates_drain_the_right_session_and_survive_kernel_restart() {
+    use crate::engine::operations::{WorkerPoll, Change};
+    let store = SqliteStateStore::in_memory().unwrap();
+    let engine = open(&store);
+    configured(&engine);
+    let id = Uuid::new_v4();
+    let session = format!("alpha:managed-{id}@test");
+    let mut rx = connect(&engine, "alpha", &session, None).unwrap();
+    engine
+        .inner
+        .nodes
+        .write()
+        .unwrap()
+        .get_mut(&session)
+        .unwrap()
+        .info
+        .worker_version = Some("0.1.0".into());
+    let policy = |version: &str| Change::Workers {
+        version: version.into(),
+        revision: Uuid::nil(),
+    };
+    assert!(engine.change_operations(policy("../bad"), "admin").is_err());
+    engine.change_operations(policy("0.2.0"), "admin").unwrap();
+    assert!(engine.change_operations(policy("0.3.0"), "admin").is_err());
+    let pid = engine.submit_graph(graph("running")).unwrap()[0].process_id;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(KernelToNode::DispatchTask { .. })
+    ));
+    let ask = |name: &str, id, ready: Option<&str>| {
+        engine
+            .worker_poll(
+                name,
+                WorkerPoll {
+                    id,
+                    ready: ready.map(str::to_string),
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(ask("beta", id, Some("0.2.0"))["registered"], false);
+    assert_eq!(
+        ask("alpha", Uuid::new_v4(), Some("0.2.0"))["registered"],
+        false
+    );
+    assert_eq!(ask("alpha", id, Some("0.3.0"))["restart"], false);
+    assert_eq!(ask("alpha", id, Some("0.2.0"))["restart"], false);
+    assert_eq!(ask("alpha", id, None)["registered"], true);
+    let queued = graph("queued");
+    let gid = queued.graph_id;
+    engine.submit_graph(queued).unwrap();
+    engine.handle_process_update(
+        &session,
+        pid,
+        ProcessState::Completed,
+        None,
+        None,
+        None,
+        None,
+    );
+    engine.heartbeat(&session, NodeMetrics::default());
+    assert_eq!(engine.graph_processes(gid)[0].state, ProcessState::Pending);
+    assert_eq!(ask("alpha", id, Some("0.2.0"))["restart"], true);
+    assert_eq!(open(&store).operations_view()["worker_version"], "0.2.0");
 }

@@ -376,6 +376,7 @@ async fn silent_websocket_times_out_and_releases_the_assigned_process() {
         .insert("authorization", "Bearer test-admin".parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let send = NodeToKernel::Register {
+        worker_version: None,
         node_id: "stale".into(),
         name: "stale".into(),
         capabilities: capabilities(),
