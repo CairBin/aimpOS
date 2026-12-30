@@ -103,7 +103,7 @@ docker pull ghcr.io/cairbin/aimpos:latest
 AIMP_WS_BIND=0.0.0.0:7071 docker compose --profile kernel up -d kernel
 ```
 
-> 离线环境可从 GitHub Releases 下载 `aimp-linux-amd64.tar.gz` / `aimp-linux-arm64.tar.gz`，或用 [scripts/build-docker-images.sh](scripts/build-docker-images.sh) 本地打包；完整群晖 Container Manager 配置见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#树莓派与群晖-nas-docker-部署)。
+> 离线环境可从 GitHub Releases 下载 `aimp-linux-amd64.tar.gz` / `aimp-linux-arm64.tar.gz`，或用 [scripts/build-docker-images.sh](scripts/build-docker-images.sh) 本地打包；完整容器控制面与各平台节点部署见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#23-docker-部署纯控制面-kernel推荐生产)。
 
 ### 方式 B：源码一键编译安装（Windows / Linux / macOS / WSL2）
 

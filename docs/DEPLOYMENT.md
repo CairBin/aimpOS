@@ -1,214 +1,183 @@
 # AIMP 多机与容器部署实战手册
 
-本手册指导你把 AIMP 部署到 **树莓派 / 群晖 NAS 控制面 + 多台物理机 / WSL2 / Linux Docker / 云主机**，同时配置 **集群部署向导、托管 Worker 自动升级、Web/WS 双端口分离、多用户与用户组、优先级与算力预留、Supervisor 用户资源看板、独立 NAS 存储配额与自动对账、定时加密备份轮换、集群监控大盘与系统管理审计中心**。
+本手册以**通用多机异构集群**视角，说明如何将 AIMP 部署到任意 **Linux / Windows / macOS 物理机、ARM64 单板机、家用 NAS 或云服务器**，并覆盖 **Kernel 控制面部署、各平台 Worker 原生/容器部署、`runtimes` 与 `labels` 差异、代理分流、多用户治理、托管自动升级、NAS 对账与定时加密备份**。
 
 ---
 
-## 1. 部署拓扑总览
+## 1. 集群拓扑与接入节点角色总览
 
-- **1 台主控机（Kernel）**：运行 `aimp kernel serve`，负责 DAG 调度、SQLite 状态机、Web 11 页控制台、Silo/OSS 归档与监管审计，默认监听 `0.0.0.0:7070`（推荐通过 `ws_bind` 将 WebSocket 独立到 `0.0.0.0:7071`）。
-- **N 台计算节点（Node）**：运行 `aimp node join`（手动更新）或 `aimp node managed`（签名托管升级），通过 **反向 WebSocket（`ws://<Kernel_IP>:<WS端口>/ws/node`）** 主动连回主控机。**子节点无需公网 IP，无需配置入站端口映射。**
+### 1.1 控制面、数据面与算力面分工
+- **1 台控制面主机（Kernel）**：运行 `aimp kernel serve`，负责 DAG 调度、SQLite 状态机、Web 11 页控制台、权限与配额治理、对象存储归档与防篡改审计。常驻内存仅约 **20–40 MB**，可跑在任意轻量 Linux 主机、ARM64 单板机、NAS Docker 或 VPS 上。
+  - 默认监听 Web/API 端口 `0.0.0.0:7070`，强烈建议开启双端口分离将 WebSocket（`/ws/node` + `/ws/logs`）独立到 `0.0.0.0:7071`。
+- **1 套对象存储（可选本地目录 / S3 兼容 OSS / Hybrid 双写）**：存放完整交付物、多文件 `.zip`、跨节点工作区快照与备份镜像，仅控制面持有存储凭据，Worker 无需访问 OSS 密钥。
+- **N 台计算节点（Worker）**：运行 `aimp node join`（手动更新）或 `aimp node managed`（Ed25519 签名托管升级），通过**反向 WebSocket（`ws://<Kernel_IP>:7071/ws/node`）**主动连回控制面。**子节点无需公网 IP，也无需配置入站端口映射。**
 
-### 1.1 各类计算节点的区别与 Docker 的两种用法
+### 1.2 网络接入机器与节点分工总表
 
-**所有计算节点运行的都是同一个 `aimp node join` 程序，没有主次等级之分**；区别仅在于它们各自所处的隔离环境、硬件能力、代码同步方式与 `--label` 标签：
+下表给出一套典型的异构多机集群接入规划（按需增减，任意子集均可独立运行，单机也可跑通全部功能）：
 
-| 节点类型 | 隔离强度 | 代码同步方式 | 最适合承担的任务 |
-| :--- | :--- | :--- | :--- |
-| **主力机 Host 节点**（含 `--with-local-node`） | 较弱（靠目录边界 + 监管者 + Worktree） | 本地 `git worktree` 零拷贝（最快） | 调用本机已装的 **Codex CLI**、IDE 工具链与本地项目直接开发 |
-| **WSL2 节点** | 中（独立 Linux 内核 + `ulimit` 内存限额，温启动 ~330ms） | 本地挂载目录或独立克隆 | Linux 工具链构建、Python/Rust 测试、防污染 Windows 宿主机 |
-| **Docker 容器节点** | **最强**（独立文件系统 + CPU/内存/GPU 硬配额） | 挂载 Worktree 或远程 `repo_url` 克隆 | 固定镜像环境（`rust:1.85`/`node:22`/`python:3.12`）、隔离压测、NAS 并发扩容 |
-| **局域网 NAS / 云主机远程节点** | 物理级隔离（独立机器） | 克隆 `repo_url` → WS Relay 回传 `git diff` Patch 合流 | 7×24 夜跑 Cron、独立 GPU 跑本地 Ollama、海外机直连外网依赖 |
+| 接入机器 / 角色 | 系统与架构 | 推荐部署方式 | 开放 `runtimes` | 推荐 `labels` | 网络接入方式 | 主要负责的工作 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **控制面主机（Kernel）** | Linux (`x86_64` / `arm64`) | Docker 纯控制面（无本地 Worker） | 无（纯调度） | 无 | 暴露 `:7070`（Web/API/升级轮询）与 `:7071`（WS 中继） | 7×24 DAG 调度、SQLite 状态机、11 页控制台、对象归档、定时加密备份与审计 |
+| **对象存储节点（OSS）** | 局域网存储机 / S3 服务 / 云 OSS | MinIO / Garage / Silo / 阿里云 OSS | 无 | 无 | 仅控制面经 HTTP(S) 内网/专网读写 | 按 `users/<id>/` 隔离保存交付物、工作区快照与 `_aimp_backups/` 镜像 |
+| **Windows 主力开发机** | Windows (`x86_64`) | 宿主机原生进程 + MCP 客户端 | `host_process`（可选 `wsl`） | `os=windows`, `role=primary`, `cli=codex` | 主动连 `ws://<Kernel>:7071/ws/node` + MCP 连 `http://<Kernel>:7070` | 上层 Agent 指挥（Antigravity MCP）、本机 Codex CLI 编码、本地 Git Worktree 零拷贝开发 |
+| **Windows 隔离算力机** | Windows + WSL2 (`x86_64`) | 宿主机原生 + 任务计划程序自启 | `host_process`, `wsl` | `os=windows`, `env=wsl`, `harness=deepseek`, `wslc=true` | 主动连 `ws://<Kernel>:7071/ws/node` | DeepSeek Harness 并发编码、WSL2 / `wslc` Linux 沙箱构建测试、可选 Codex CLI 接力 |
+| **macOS 开发/算力机** | macOS (`arm64` / `x86_64`) | 宿主机原生 + `launchd` 自启 | `host_process` | `os=macos`, `arch=arm64`, `cli=codex`, `harness=deepseek` | 主动连 `ws://<Kernel>:7071/ws/node` | Apple 生态（Swift/Xcode/iOS）构建、Codex CLI 与 DeepSeek Harness 并发开发 |
+| **Linux 宿主机（Docker Runtime / GPU）** | Linux (`x86_64` / `arm64`) | 宿主机原生 + `systemd` 自启 | `docker`, `host_process` | `os=linux`, `env=docker-host`, `gpu=rtx`（如有） | 主动连 `ws://<Kernel>:7071/ws/node` | 按任务动态 `docker run --rm` 切换任意构建镜像（Rust/Python/Node/CUDA）、GPU 推理与隔离压测 |
+| **Linux 常驻容器算力池** | Linux (`x86_64` / `arm64`) | Docker Compose 多副本独立容器 | `host_process` | `os=linux`, `env=docker`, `role=pool` | 各容器持独立令牌连 `ws://<Kernel>:7071/ws/node` | 弹性水平扩容并发沙箱、多租户隔离执行、免暴露宿主机 `docker.sock` |
+| **轻量 ARM64 / 同机辅助节点** | Linux (`arm64`) | Docker 限额容器（或原生 `systemd`） | `host_process` | `os=linux`, `arch=arm64`, `role=light` | 同机走 `ws://aimp-kernel:7071/ws/node`；跨机走局域网 IP | 7×24 定时巡检、文档整理、轻量调研与脚本任务（严格限制内存避免拖慢控制面） |
+| **公网 / 海外 VPS 节点** | Linux (`x86_64` / `arm64`) | Docker 或原生 `systemd` | `host_process` / `docker` | `env=vps`, `net=global` | 经 Tailscale/ZeroTier 虚拟内网或 `wss://` 反代回连 | 需要海外直连依赖/API 的构建、下载与远端探测任务 |
 
-> **Docker 的两种对等用法（和 WSL2 一样灵活）**：
-> 1. **宿主机托管模式**：在装有 Docker 的机器上跑 `aimp node join --runtime docker,host`，每个 `runtime_kind: "docker"` 任务自动 `docker run` 现拉现跑，完工即毁（适合按任务切不同镜像）。
-> 2. **容器常驻节点模式（推荐用于 NAS）**：直接用仓库里的 `docker-compose.yml` 把 `aimp node join --runtime host` 跑进常驻容器内部——**零冷启动、无需 Docker 套娃**，容器本身就提供独立环境与 CPU/内存上限。
-
-> **关于模型协同与容器部署的关系**：如果你只想先在一台电脑上跑「Gemini 指挥 + Codex 写核心 + DeepSeek 并发写测试」，**无需安装 Docker 或部署多台机器**，直接单机 `Host` 模式即可上手；后续需要更强隔离或借用 NAS/闲置机算力时，再按本文第 3 节随时把新节点加入同一个集群。
+> **极简起步原则**：所有节点跑的都是同一个 `aimp` 二进制，**没有强制的最小机器数**。你可以先只在一台电脑上运行 `aimp kernel serve --with-local-node` 跑通单机流程，后续随时按需把其他机器接入同一集群。
 
 ---
 
-## 2. 主控机（Kernel）部署步骤
+### 1.3 `runtimes` 差异与两种 Docker 执行模式
 
-### 2.1 一键编译安装
-```powershell
-# Windows (PowerShell)
-git clone <你的 GitHub 仓库地址> all_in_my_power
-cd all_in_my_power
-.\scripts\install.ps1 -AddToPath
-```
-```bash
-# Linux / macOS / WSL2
-git clone <你的 GitHub 仓库地址> all_in_my_power
-cd all_in_my_power
-chmod +x ./scripts/install.sh && ./scripts/install.sh
-```
+收到任务后，Worker **是在当前容器内部直接跑，还是另外新起一个容器跑**，完全取决于该节点声明的 `runtimes` 以及任务指定的 `runtime_kind`：
 
-### 2.2 填写主控机 `aimp.toml`（已被 `.gitignore` 忽略，绝不提交到 Git）
+| `runtime` 类型 | 执行机制（是否新起容器） | 隔离强度 | 代码/工作区方式 | 典型适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`host_process`** | **直接在 Worker 进程所在环境运行**（不新起容器）。若 Worker 本身跑在 Docker 容器里，则**该容器本身就是沙箱** | 宿主机原生较弱（靠独立目录 + Worktree + 监管者）；**跑在常驻 Docker 容器内则具备容器级 CPU/内存硬隔离** | 本地 `git worktree` 零拷贝、受管项目目录或跨节点快照 | 调用本机 Codex/Claude CLI、Git Worktree 编码、DeepSeek Harness、常驻容器池零冷启动执行 |
+| **`wsl`** | 在 Windows 节点上**按任务拉起 WSL2 发行版（或 `wslc` 封装容器）执行**，跑完退出回收 | 中（独立 Linux 内核 + `ulimit -v` 内存限额，温启动 ~330ms） | Windows 宿主机独立工作区映射进 Linux，`WSLENV` 自动透传环境变量 | Windows 算力机跑 Linux 工具链（`cargo`/`pytest`/`make`）、防污染宿主机环境 |
+| **`docker`** | 在装有 Docker 引擎的**宿主机 Worker** 上**按任务执行 `docker run --rm` 临时起一个全新容器**，跑完即毁 | **最强**（独立根文件系统 + 逐任务 `--cpus` / `--memory` / `--gpus` 硬配额） | 将受管工作区挂载为容器内 `/workspace` | 每个任务需动态切换不同镜像（`rust:1.87` / `python:3.12` / `ubuntu:24.04`）、运行隔离压测 |
+| **`mock`** | 内存模拟执行，不启动真实子进程或容器 | 无外部副作用 | 无 | 联调测试、调度压测与 CI 验证 |
 
-先明确 `aimp.toml` 中 **4 类密钥各自的作用**（与 Antigravity 登录账号、Codex CLI 订阅账号完全独立）：
-- **`[supervisor]` 密钥**：给 AIMP 的 `00` 总控规划器、`v2` 迭代规划、**自动审批监管者（替你审核 Codex 弹窗与代码合并）** 以及实时余额查询使用；
-- **`[models.weak / medium / strong]` 密钥**：给 AIMP 内置的并发 AI 工人（如 DeepSeek `CodingAgent` / `LlmApi`）使用；与 `[supervisor]` 同厂商同 BaseURL 时自动继承，不必重复填写；
-- **`[storage]` 密钥**：给局域网 NAS Silo / MinIO / 阿里云 OSS 做签名读写使用，用于大体积成品落盘与资产库 Diff；
-- **`[kernel]` `auth_token` / `readonly_token` 与 `[notifications]` `webhook_url`（可选）**：分别用于多机集群全局角色鉴权（Supervisor 与节点的独立配置见第 5 节）与飞书/钉钉/企微推送通知。
+> **两种 Docker 用法切勿混淆**：
+> 1. **模式一：常驻容器节点（`runtimes = ["host_process"]`，不挂 `/var/run/docker.sock`）**——用 Docker Compose 起 1~N 个 `aimp` 容器，任务**直接在容器内跑**，不套娃起新容器。优点是零冷启动、安全不暴露宿主机 Docker 权限、资源上限由 Compose 控制。
+> 2. **模式二：宿主机 Docker Runtime 节点（宿主机直装 `aimp` + `runtimes = ["docker", "host_process"]`）**——任务指定 `runtime_kind = "docker"` 和 `image` 时，Worker 调用宿主机 Docker 引擎**临时拉起指定镜像的新容器，完工即销毁**。优点是镜像高度灵活、支持逐任务独立 CPU/内存/GPU 配额。
 
-基于 [aimp.example.toml](../aimp.example.toml) 编辑 `aimp.toml`：
+---
+
+### 1.4 `--label` / `[node.labels]` 标签体系与区别
+
+`runtimes` 决定节点**能不能以某种隔离方式执行任务**（硬能力），而 `labels`（通过 `aimp-worker.toml` 的 `[node.labels]` 或 CLI `--label key=val` 声明）用于在多台同运行时节点之间做**调度亲和路由**（软/硬筛选标签）。
+
+| 常用标签 Key | 推荐取值示例 | 区分用途与路由场景 |
+| :--- | :--- | :--- |
+| `os` | `windows` / `macos` / `linux` | 按操作系统派发（例如 Xcode/Swift 仅路由到 `os=macos`，Win32/DirectX 路由到 `os=windows`） |
+| `arch` | `x86_64` / `arm64` | 区分架构编译与打包（例如 ARM64 原生构建路由到 `arch=arm64`） |
+| `env` | `wsl` / `docker` / `docker-host` / `native` / `vps` | 区分隔离形态（常驻容器 `env=docker` vs 宿主机 Docker 引擎 `env=docker-host` vs WSL2 `env=wsl`） |
+| `role` | `primary` / `heavy` / `pool` / `light` | 区分硬件档位（重型编译走 `role=heavy`，轻量 7×24 巡检走 `role=light`） |
+| `cli` | `codex` / `gemini` / `claude` | 标记本机已安装并登录的外部 CLI 工具，防止 `CliAgent` 任务被派到未装 CLI 的机器 |
+| `harness` | `deepseek` / `openai` / `ollama` | 标记该节点配置的本地/直连模型代理特长 |
+| `wslc` | `true` | 标记 Windows 节点已安装 `wslc` 容器封装器 |
+| `gpu` | `rtx` / `mps` / `none` | 标记具备独立 GPU 或 Apple Silicon 加速的节点（同时在 `[node]` 设置 `gpu_count`） |
+
+---
+
+## 2. 控制面（Kernel）部署
+
+### 2.1 配置文件 `aimp.toml` 与 4 类密钥分工
+
+先明确控制面 `aimp.toml`（已在 `.gitignore` 中，**严禁提交到 Git**）里 4 类密钥各自的作用（与外部 Antigravity / Codex 订阅账号完全独立）：
+- **`[supervisor]` 密钥**：供 `00` 总控规划器、`v2` 迭代规划、**自动审批监管者**及实时余额探测使用；
+- **`[models.weak / medium / strong]` 密钥**：供内置并发 Worker 使用（与 `[supervisor]` 同 `provider` + `base_url` 时自动继承）；支持多厂商混搭与 `fallbacks` 跨厂商容灾；
+- **`[storage]` 密钥**：供控制面读写 S3 兼容对象存储（MinIO / Silo / Garage / 阿里云 OSS / Hybrid）；
+- **`[kernel]` 鉴权与备份密钥**：管理员登录密码（`AIMP_ADMIN_PASSWORD`）、独立节点令牌（推荐在 Web 注册）、备份加密密钥文件（`AIMP_BACKUP_KEY_FILE`）与通知 Webhook（`AIMP_WEBHOOK_URL`）。
+
+基于 [aimp.example.toml](../aimp.example.toml) 准备控制面 `aimp.toml`（支持单厂商或多厂商混搭，下列模型 ID 按你实际接口或中转站 `/v1/models` 填写）：
 
 ```toml
 [kernel]
-bind = "0.0.0.0:7070"                    # 必须监听 0.0.0.0 才能接受其他机器连接
-db = "aimp-state.db"
-audit = "aimp-audit.jsonl"
-# 下方环境变量由 Kernel 进程读取，账号配置见第 5 节
+bind = "0.0.0.0:7070"                    # 必须监听 0.0.0.0 才能接受其他机器访问
+ws_bind = "0.0.0.0:7071"                 # 推荐开启 Web(:7070) / WS(:7071) 双端口分离
+db = "/data/aimp-state.db"               # 宿主机原生部署可改为 "aimp-state.db"
+audit = "/data/aimp-audit.jsonl"         # 宿主机原生部署可改为 "aimp-audit.jsonl"
 admin_password_env = "AIMP_ADMIN_PASSWORD"
-node_token_env = "AIMP_NODE_TOKEN"
-# readonly_token_env = "AIMP_READONLY_TOKEN"
+heartbeat_timeout_secs = 30
+# 节点令牌推荐留空并由 Web「节点运维」逐台签发；如需静态绑定见第 5 节 node_tokens
 
+# 00 总控与自动监工（官方 Google AI Studio 用 "gemini"；走 OpenAI 兼容中转用 "openai_compat" + base_url）
 [supervisor]
-# 推荐：有独立 Gemini API Key 且需要关电脑 7×24 后台监工时，可改为：
-# provider = "gemini"
-# model = "gemini-2.5-pro"
-# api_key_env = "GEMINI_API_KEY"
-# 若复用 Antigravity (Gemini) 做总监工 + DeepSeek 做毫秒级一线值班（详见 AGENT_HARNESS.md §1.2）：
-provider = "openai_compat"
-model = "deepseek-chat"
-base_url = "https://api.deepseek.com/v1"
-api_key = "sk-你的DeepSeek密钥"
+provider = "gemini"
+model = "gemini-2.5-pro"                 # 可替换为你的总控模型 ID
+api_key_env = "GEMINI_API_KEY"
 
+# Weak 档（高并发轻量执行）
 [models.weak]
 provider = "openai_compat"
 model = "deepseek-chat"
 base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
 max_rpm = 120
 
+# Medium 档（主力开发，限流自动切备用）
 [models.medium]
+provider = "openai_compat"
+model = "gpt-4o"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+max_rpm = 60
+
+[[models.medium.fallbacks]]
 provider = "openai_compat"
 model = "deepseek-chat"
 base_url = "https://api.deepseek.com/v1"
-max_rpm = 60
+api_key_env = "DEEPSEEK_API_KEY"
+max_rpm = 120
 
+# Strong 档（疑难攻坚与升档兜底）
 [models.strong]
 provider = "openai_compat"
 model = "deepseek-reasoner"
 base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
 max_rpm = 30
 
-[node]
-name = "main-pc"
-runtimes = ["host_process", "wsl", "docker", "mock"]
-max_processes = 8
-[node.labels]
-role = "primary"
-```
-
-> **提示**：当 `[models.*]` 与 `[supervisor]` 共用相同的 `provider` 和 `base_url` 时，会自动继承 `[supervisor]` 的 `api_key`，无需重复粘贴 4 遍。
-
-### 2.3 配置对象存储（NAS Silo / MinIO / 阿里云 OSS / Hybrid）
-在 `aimp.toml` 中追加 `[storage]`（控制面 SQLite 瘦身，所有完整交付物自动存对象存储）：
-
-```toml
-# 示例 A：局域网 NAS Silo / MinIO（S3 v4 + Path-Style）
+# 对象存储（可选 "local" | "oss" | "hybrid"）
 [storage]
-backend = "oss"                          # 也可设为 "hybrid" 同时双写本地/SMB容灾
-local_dir = "deliverables"
+backend = "oss"                          # 仅用本机磁盘或挂载目录可改为 "local"
+local_dir = "/data/deliverables"
 inline_preview_chars = 240
-endpoint = "http://192.168.x.x:9000"     # 替换为你的 NAS Silo / MinIO 地址
-bucket = "testaimp"
+endpoint = "http://<存储机局域网IP>:9000"  # 容器内部勿写 127.0.0.1；阿里云 OSS 填 https://oss-cn-xxx.aliyuncs.com
+bucket = "aimp-artifacts"
 region = "us-east-1"
 prefix = "aimp/deliverables"
-access_key_id = "你的AccessKey"
-access_key_secret = "你的SecretKey"
-auth_scheme = "s3_v4"
+access_key_id_env = "AIMP_OSS_ACCESS_KEY_ID"
+access_key_secret_env = "AIMP_OSS_ACCESS_KEY_SECRET"
+auth_scheme = "s3_v4"                    # 阿里云 OSS 改为 "oss_v4" 且 path_style = false
 path_style = true
-
-# 示例 B：阿里云 OSS（OSS v4 + Virtual-Hosted）
-# [storage]
-# backend = "oss"
-# endpoint = "https://oss-cn-hangzhou.aliyuncs.com"
-# bucket = "your-bucket"
-# region = "cn-hangzhou"
-# prefix = "aimp/deliverables"
-# access_key_id_env = "AIMP_OSS_ACCESS_KEY_ID"
-# access_key_secret_env = "AIMP_OSS_ACCESS_KEY_SECRET"
-# auth_scheme = "oss_v4"
-# path_style = false
 ```
 
-### 2.4 防火墙放行与启动主控机
-Windows 管理员 PowerShell 放行局域网 `7070`（Web/API）与 `7071`（可选独立 WS）端口（只需执行一次）：
-```powershell
-New-NetFirewallRule -DisplayName "AIMP Kernel 7070-7071" -Direction Inbound -Protocol TCP -LocalPort 7070,7071 -Action Allow
-```
-体检并启动：
-```powershell
-aimp doctor --config aimp.toml
-# 单端口模式
-aimp kernel serve --config aimp.toml --bind 0.0.0.0:7070 --with-local-node
-
-# 或开启 Web / WS 双端口分离模式（推荐生产环境）
-aimp kernel serve --config aimp.toml --bind 0.0.0.0:7070 --ws-bind 0.0.0.0:7071 --with-local-node
-```
-打开 `http://127.0.0.1:7070/` → `节点运维` → 点击 **「查看节点接入命令」**，即可直接复制当前局域网接入命令（已自动填充独立 WS 端口）。
-
-### 2.5 Web 端口与 WS 端口分离部署
-
-生产环境可将 **Web 控制台 / REST API**（如 `:7070`）与 **WebSocket 通道**（`/ws/node` 节点中继 + `/ws/logs` 实时日志流，如 `:7071`）拆分到两个独立端口，方便反向代理、TLS 卸载或防火墙按网段隔离：
-
-- **配置方式（优先级由高到低）**：
-  1. CLI 参数：`--ws-bind 0.0.0.0:7071`
-  2. 环境变量：`AIMP_WS_BIND=0.0.0.0:7071`
-  3. `aimp.toml` `[kernel]` 段：`ws_bind = "0.0.0.0:7071"`
-- **行为与安全约定**：
-  - 未配置 `ws_bind`（或与 `bind` 相同）时保持单端口向后兼容；
-  - 分离后，Web 端口访问 `/ws/node` 或 `/ws/logs` 返回 `404`，WS 端口访问 `/api/v1/*` 返回 `404`；
-  - 两个端口共享同一份 `AuthPolicy`、动态用户/节点目录与登录会话（同主机名下的 `aimp_session` Cookie 自动跨端口携带）；未配置密码保护时，两个端口均拒绝非回环监听；
-  - Web 前端日志流、`GET /api/v1/nodes/join-command`、节点运维页接入示例及 `--with-local-node` 均通过 `/api/v1/auth/status` 中的 `ws_port` / `ws_separated` 自动指向独立 WS 端口。
+> **提示**：控制面启动后，可随时登录 Web **模型管理（`#/models`）** 直接调整各档模型 ID、`base_url` 与 `fallbacks`，在线点击 **「测试对话」** 验证连通性并一键写回 `aimp.toml`，无需重启容器。
 
 ---
 
-## 3. 多机与容器计算节点（Node）部署方式
+### 2.2 API 调用位置与代理 / 直连分流
 
-> 节点机器只需要模型配置和独立的 `AIMP_NODE_TOKEN`，不要复制控制面的配置文件、OSS 凭据或管理员口令。下文命令假设已在节点进程环境中设置该变量。
+**控制面与 Worker 各自直连上游 API，Kernel 不转发 Worker 的推理流量**：
+- **Kernel 发起**：`[supervisor]` 总控/审批、Web 测试对话、余额探针、Webhook 通知、对象存储读写；
+- **Worker 发起**：`[models.weak/medium/strong]` 实际执行与本机外部 CLI（Codex / Claude / Gemini CLI）。
 
-### 方式 A：局域网 Windows / Linux / macOS 物理机
+若海外模型（Gemini / OpenAI）需要走代理，同时**国内直连模型（如 DeepSeek）和局域网存储必须绕过代理**，在对应机器或容器环境变量中同时配置 `HTTP_PROXY`、`HTTPS_PROXY` 和 **`NO_PROXY`**（AIMP 底层 `reqwest` 自动识别）：
+
 ```bash
-git clone <你的 GitHub 仓库地址> all_in_my_power
-cd all_in_my_power
-./scripts/install.sh   # Windows 用 .\scripts\install.ps1
+HTTP_PROXY=http://<局域网代理IP>:<端口>
+HTTPS_PROXY=http://<局域网代理IP>:<端口>
+NO_PROXY=127.0.0.1,localhost,aimp-kernel,192.168.0.0/16,10.0.0.0/8,api.deepseek.com,.deepseek.com
+no_proxy=127.0.0.1,localhost,aimp-kernel,192.168.0.0/16,10.0.0.0/8,api.deepseek.com,.deepseek.com
+```
+> **关键注意点**：启用代理时**务必**把局域网网段（含对象存储 IP）与 `api.deepseek.com` 放进 `NO_PROXY`，否则容器访问内网 OSS 或 DeepSeek 会被错送到代理而失败。若使用国内可直连的 OpenAI 兼容聚合中转站，所有端均无需配置代理。
 
-# 加入集群（按机器特长打 --label 标签）
-aimp node join --config aimp.toml \
-  --kernel ws://<主控机局域网IP>:7070/ws/node \
-  --name gpu-workstation \
-  --runtime host,docker \
-  --label gpu=rtx --label role=heavy
+---
+
+### 2.3 Docker 部署纯控制面 Kernel（推荐生产）
+
+GitHub Actions（`.github/workflows/docker-publish.yml`）自动构建 `linux/amd64` 与 `linux/arm64` 双架构官方镜像 `ghcr.io/cairbin/aimpos:latest`（常驻内存约 20–40 MB，内嵌全部 11 页前端，适用于任意 Linux 服务器、ARM64 单板机、NAS Docker 或轻型 VPS），并同步产出离线 `.tar.gz` 导入包（本地离线打包可执行 `./scripts/build-docker-images.sh`）。
+
+**步骤 1：先创建宿主机目录、`aimp.toml` 与备份加密密钥**
+```bash
+mkdir -p ~/aimp/data ~/aimp/secrets && cd ~/aimp
+# 1. 把上一步编辑好的 aimp.toml 放到 ~/aimp/aimp.toml（必须先建文件再启动容器！）
+# 2. 拉取镜像（离线环境改用：docker load -i aimp-linux-amd64.tar.gz 或 aimp-linux-arm64.tar.gz）
+docker pull ghcr.io/cairbin/aimpos:latest
+# 3. 生成控制面备份加密密钥（务必在宿主机外另存一份离线备份，勿放入 data/backups/）
+docker run --rm -v "$PWD/secrets:/secrets" ghcr.io/cairbin/aimpos:latest \
+  backup keygen --output /secrets/backup.aimp-key
 ```
 
-### 方式 B：Windows 本机或远程机的 WSL2 节点
-- **Windows 侧托管 WSL2**：
-  ```powershell
-  aimp node join --config aimp.toml \
-    --kernel ws://<主控机IP>:7070/ws/node \
-    --name wsl-sandbox \
-    --runtime wsl,host \
-    --label env=wsl
-  ```
-- **或直接在 WSL2 内部跑原生 Linux 节点**：在 Ubuntu 里执行 `./scripts/install.sh` 后运行 `aimp node join --kernel ws://<Windows宿主机IP>:7070/ws/node --runtime host --label env=linux`。
-
-### 方式 C：局域网 NAS / Linux 服务器用 Docker Compose 一键拉起多容器集群（推荐！）
-仓库根目录已内置 [Dockerfile](../Dockerfile) 与 [docker-compose.yml](../docker-compose.yml)：
-
-1. 在 Linux Worker 主机上准备只含 `[models]` 的 `aimp-worker.toml`，可用 `AIMP_WORKER_CONFIG` 指定其他路径。通过环境变量或本机未入库的 `.env` 提供 `AIMP_NODE_TOKEN` 和各模型的密钥。
-2. 单容器使用仓库 Compose，指定与令牌匹配的 `WORKER_NAME`。多容器请从集群部署向导生成 `docker-compose.worker.yml`，按清单分别注册节点。例如 `docker-worker-1` 与 `docker-worker-2` 分别使用 `AIMP_NODE_TOKEN_1` 与 `AIMP_NODE_TOKEN_2`。从生成目录执行 `docker compose -f docker-compose.worker.yml up -d`。不要用 `--scale` 复制同一身份。
-3. 如果想把 **Kernel 主控面本身也部署在树莓派 / 群晖 NAS 上** 7×24 常驻开机，请直接参考下方专属指南。
-
-### 树莓派与群晖 NAS Docker 部署
-
-GitHub Actions（`.github/workflows/docker-publish.yml`）会自动并行构建 `linux/amd64`（群晖 x86_64）与 `linux/arm64`（树莓派 4/5 64 位 / ARM64 群晖）双架构镜像至 `ghcr.io/cairbin/aimpos:latest`，并同步产出离线导入包 `aimp-linux-amd64.tar.gz` 与 `aimp-linux-arm64.tar.gz`。如需在自己的 Linux/macOS 机器本地离线打包，直接执行 `./scripts/build-docker-images.sh` 即可输出到 `target/docker-images/`。
-
-> **关键注意点**：必须在启动容器前先创建好宿主机 `./aimp.toml` 文件（`bind = "0.0.0.0:7070"`，NAS OSS 地址填局域网 IP 而非 `127.0.0.1`），`kernel` 容器以可写模式挂载该文件以支持 Web 端「模型管理」持久化回写。
-
-**免 `git clone` 精简 `docker-compose.yml`（直接粘贴至群晖 Container Manager「项目」或树莓派目录）：**
+**步骤 2：编写 `~/aimp/docker-compose.yml`**（将配置挂在 `/config/aimp.toml`、数据挂在 `/data`，避免嵌套挂载冲突）：
 ```yaml
 services:
   aimp-kernel:
@@ -217,19 +186,32 @@ services:
     restart: unless-stopped
     mem_limit: "512m"
     ports:
-      - "7070:7070"   # Web 控制台与 REST API
-      - "7071:7071"   # 可选：独立 WS 端口（节点中继 + 实时日志）
+      - "7070:7070"   # Web 11 页控制台 + REST API + 托管升级轮询端口
+      - "7071:7071"   # 独立 WS 端口（节点中继 + 实时日志）
     volumes:
-      - ./aimp.toml:/data/aimp.toml
+      - ./aimp.toml:/config/aimp.toml
       - ./data:/data
+      - ./secrets/backup.aimp-key:/secrets/backup.aimp-key:ro
     environment:
       - RUST_LOG=info
       - AIMP_WS_BIND=0.0.0.0:7071
+      - AIMP_ADMIN_PASSWORD=替换为你自己的Web管理员强密码
+      - AIMP_BACKUP_KEY_FILE=/secrets/backup.aimp-key
+      - AIMP_OSS_ACCESS_KEY_ID=替换为你的OSS_AK
+      - AIMP_OSS_ACCESS_KEY_SECRET=替换为你的OSS_SK
+      - GEMINI_API_KEY=替换为你的Gemini密钥
+      - DEEPSEEK_API_KEY=替换为你的DeepSeek密钥
+      - OPENAI_API_KEY=替换为你的OpenAI或中转密钥
+      # 需要局域网代理时取消下方注释：
+      # - HTTP_PROXY=http://<代理IP>:<端口>
+      # - HTTPS_PROXY=http://<代理IP>:<端口>
+      # - NO_PROXY=127.0.0.1,localhost,aimp-kernel,192.168.0.0/16,api.deepseek.com,.deepseek.com
+      # - no_proxy=127.0.0.1,localhost,aimp-kernel,192.168.0.0/16,api.deepseek.com,.deepseek.com
     command:
       - kernel
       - serve
       - --config
-      - /data/aimp.toml
+      - /config/aimp.toml
       - --bind
       - 0.0.0.0:7070
     healthcheck:
@@ -239,13 +221,409 @@ services:
       retries: 3
       start_period: 10s
 ```
-- **群晖离线导入**：Container Manager → 映像 → 操作 → 导入 → 从文件添加 `aimp-linux-amd64.tar.gz`，导入后标签即为 `ghcr.io/cairbin/aimpos:latest`。
-- **树莓派 64 位离线导入**：`docker load -i aimp-linux-arm64.tar.gz && docker compose up -d`。
-- **在源码仓库内仅启动纯控制面**：务必带上末尾服务名 `docker compose --profile kernel up -d --build kernel`（避免误拉起 `worker` 容器）。
 
-### 方式 D：跨公网 / 云服务器（VPS / 算力平台）
-- **最推荐（零暴露公网端口）**：在主控机与云主机安装 **Tailscale / ZeroTier**，云主机节点直接连接主控机的虚拟内网 IP（`ws://100.x.x.x:7070/ws/node`）。
-- **域名反代**：用 Caddy / Nginx / Cloudflare Tunnel 反代 `7070` 为 `wss://aimp.example.com/ws/node`，务必开启 `auth_token`。
+**步骤 3：启动并体检**
+```bash
+docker compose up -d
+docker exec aimp-kernel aimp doctor --config /config/aimp.toml
+```
+> 在仓库源码目录使用自带 [docker-compose.yml](../docker-compose.yml) 仅启动纯控制面时，请带上末尾服务名：`docker compose --profile kernel up -d --build kernel`。
+
+---
+
+### 2.4 宿主机原生部署 Kernel（无 Docker 环境）
+
+适合直接在 Linux / macOS / Windows 物理机安装运行：
+```bash
+# Linux / macOS / WSL2 一键编译安装（Windows PowerShell 使用 .\scripts\install.ps1 -AddToPath）
+git clone <你的仓库地址> all_in_my_power && cd all_in_my_power
+chmod +x ./scripts/install.sh && ./scripts/install.sh
+
+# 体检并启动（开发单机可附加 --with-local-node；多机生产建议去掉以保持纯控制面）
+aimp doctor --config aimp.toml
+aimp kernel serve --config aimp.toml --bind 0.0.0.0:7070 --ws-bind 0.0.0.0:7071
+```
+Windows 主控机需放行防火墙（管理员 PowerShell）：
+```powershell
+New-NetFirewallRule -DisplayName "AIMP Kernel 7070-7071" -Direction Inbound -Protocol TCP -LocalPort 7070,7071 -Action Allow
+```
+Linux 宿主机可参考第 3.3 节 `systemd` 模板将 `aimp kernel serve` 注册为系统服务开机自启。
+
+---
+
+### 2.5 Web 端口与 WS 端口分离说明
+
+将 **Web 控制台 / REST API**（`:7070`）与 **WebSocket 通道**（`/ws/node` + `/ws/logs`，`:7071`）拆分监听的优先级为：CLI `--ws-bind` > 环境变量 `AIMP_WS_BIND` > `aimp.toml` `[kernel].ws_bind`。
+- 未配置 `ws_bind`（或与 `bind` 相同）时保持单端口兼容；
+- 分离后，Web 端口访问 `/ws/node` 或 `/ws/logs` 刻意返回 **`404`**，WS 端口访问 `/api/v1/*` 返回 **`404`**；
+- 两个端口共享同一份 `AuthPolicy` 与登录会话；Web 日志流、部署向导与 `--with-local-node` 均自动识别 `ws_port`；**托管升级轮询 `--control-url` 始终填 Web 端口（`7070`）**，而 `kernel_ws_url` 填 **WS 端口（`7071`）**。
+
+---
+
+## 3. 各平台计算节点（Worker）部署实战
+
+> **所有 Worker 共通前置步骤（务必遵守）**：
+> 1. **绝不复制控制面 `aimp.toml`、管理员密码或 OSS 密钥到 Worker**——Worker 只需要自己的 `aimp-worker.toml`（仅含 `[models.*]` 和 `[node]`）以及专属的 `AIMP_NODE_TOKEN`。
+> 2. 登录 `http://<Kernel_IP>:7070/#/cluster`（**节点运维**）→ 点 **「注册节点」** 为每台机器创建唯一名称，复制**仅显示一次**的独立令牌；上线核对后手动点 **「开放派发」**（也可在同一页点 **「集群部署向导」** 一键生成全部文件与命令）。
+
+---
+
+### 3.1 Windows 节点部署（主力开发机 / WSL2 + `wslc` + Codex + DeepSeek）
+
+#### 场景 A：Windows 主力开发机（Codex CLI + Antigravity MCP + Git Worktree）
+适合日常主力机：通过 Antigravity MCP 做上层指挥，同时把本机作为 `host_process` 算力节点运行本机 Codex CLI 与本地 Git Worktree 零拷贝开发。
+
+1. 编译安装 `aimp.exe`（`.\scripts\install.ps1 -AddToPath`）或复制已构建好的 `aimp.exe` 到 `D:\aimp-worker\`。
+2. 创建 `D:\aimp-worker\aimp-worker.toml`（配置 DeepSeek / OpenAI 作为 CLI 撞配额墙时的原地交棒兜底模型）：
+   ```toml
+   [models.weak]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 120
+
+   [models.medium]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 60
+
+   [models.strong]
+   provider = "openai_compat"
+   model = "deepseek-reasoner"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 30
+
+   [node]
+   name = "win-main"
+   kernel_ws_url = "ws://<Kernel_IP>:7071/ws/node"
+   runtimes = ["host_process"]
+   max_processes = 6
+   workspace_root = "D:/aimp-worker/workspaces"
+
+   [node.labels]
+   os = "windows"
+   role = "primary"
+   cli = "codex"
+   ```
+3. 启动节点（确保 `codex` 已在本机 `PATH` 中且完成登录）：
+   ```powershell
+   $env:AIMP_NODE_TOKEN  = "在Web为win-main签发的独立令牌"
+   $env:DEEPSEEK_API_KEY = "你的DeepSeek密钥"
+   $env:NO_PROXY         = "127.0.0.1,localhost,192.168.0.0/16,api.deepseek.com,.deepseek.com"
+   .\aimp.exe node join --config .\aimp-worker.toml
+   ```
+
+#### 场景 B：Windows 算力机（DeepSeek Harness + WSL2 / `wslc` 隔离沙箱）
+1. 确认本机 WSL2 发行版与 `wslc` 可用：
+   ```powershell
+   wsl --list --verbose
+   where.exe wslc
+   ```
+   - 当任务指定 `runtime_kind = "wsl"` 且带 `wsl_wrapper = "wslc"` 时，AIMP 自动执行 `wslc exec [--distro <d>] [--workdir <wd>] -- sh -c "<cmd>"`；未指定 `wsl_wrapper` 时走标准 `wsl.exe` 并附带 `ulimit -v` 内存限额与 `WSLENV` 透传。
+   - **安全边界提醒**：普通 Supervisor 账号无法自行注入自定义 `wsl_wrapper`（仅管理员/系统任务可用，防止命令注入），普通账号可按 `access.wsl_distros` 授权使用标准 WSL2 发行版。
+2. 创建 `D:\aimp-worker\aimp-worker.toml`：
+   ```toml
+   [models.weak]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 120
+
+   [models.medium]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 60
+
+   [models.strong]
+   provider = "openai_compat"
+   model = "deepseek-reasoner"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 30
+
+   [node]
+   name = "win-wsl"
+   kernel_ws_url = "ws://<Kernel_IP>:7071/ws/node"
+   runtimes = ["host_process", "wsl"]
+   max_processes = 6
+   workspace_root = "D:/aimp-worker/workspaces"
+   gpu_count = 0
+
+   [node.labels]
+   os = "windows"
+   env = "wsl"
+   harness = "deepseek"
+   wslc = "true"
+   # 若该机同时安装了 Codex CLI，可追加：cli = "codex"
+   ```
+   > 备选：也可以直接在 WSL2 内部（Ubuntu）按第 3.3 节原生 Linux 方式安装运行 `aimp node join --runtime host --label env=linux`。
+
+#### 场景 C：Windows 开机自动启动（任务计划程序，适配 WSL2）
+> **重要**：WSL2 发行版归属于**当前 Windows 用户**，切勿以 `SYSTEM` 系统服务运行，否则找不到 WSL2 发行版；同时必须关闭任务计划程序默认的「72 小时自动终止」限制。
+
+1. 新建 `D:\aimp-worker\start-worker.ps1` 并收紧文件权限：
+   ```powershell
+   $ErrorActionPreference = "Stop"
+   Set-Location "D:\aimp-worker"
+   New-Item -ItemType Directory -Force -Path ".\logs" | Out-Null
+
+   $env:AIMP_NODE_TOKEN  = "该节点的独立令牌"
+   $env:DEEPSEEK_API_KEY = "你的DeepSeek密钥"
+   $env:NO_PROXY         = "127.0.0.1,localhost,192.168.0.0/16,api.deepseek.com,.deepseek.com"
+   $env:no_proxy         = $env:NO_PROXY
+   $env:RUST_LOG         = "info"
+
+   # 手动更新模式（启用托管升级时可替换为 aimp.exe node managed ...，见 §6.6）
+   & ".\aimp.exe" node join --config ".\aimp-worker.toml" *>> ".\logs\worker.log"
+   ```
+   ```powershell
+   icacls "D:\aimp-worker\start-worker.ps1" /inheritance:r /grant:r "${env:USERNAME}:(F)" "Administrators:(F)"
+   ```
+2. 管理员 PowerShell 一键注册开机自启（含崩溃 1 分钟自动拉起、永不超时杀进程）：
+   ```powershell
+   $action = New-ScheduledTaskAction `
+     -Execute "powershell.exe" `
+     -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "D:\aimp-worker\start-worker.ps1"' `
+     -WorkingDirectory "D:\aimp-worker"
+   $trigger = New-ScheduledTaskTrigger -AtStartup
+   $trigger.Delay = "PT20S"
+   $settings = New-ScheduledTaskSettingsSet `
+     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+     -ExecutionTimeLimit ([TimeSpan]::Zero) `
+     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+   $cred = Get-Credential -UserName "$env:USERDOMAIN\$env:USERNAME" -Message "输入 Windows 密码以允许开机未登录时运行 WSL2 Worker"
+
+   Register-ScheduledTask -TaskName "AIMP-Worker-win-wsl" `
+     -Action $action -Trigger $trigger -Settings $settings `
+     -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Highest -Force
+
+   # 立即启动并查看日志
+   Start-ScheduledTask -TaskName "AIMP-Worker-win-wsl"
+   Get-Content "D:\aimp-worker\logs\worker.log" -Tail 50 -Wait
+   ```
+   *(若使用微软账号 PIN 无本地密码，可将触发器改为 `New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME` 并搭配 `New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest`。)*
+
+---
+
+### 3.2 macOS 节点部署（原生推荐 / Docker 备选）
+
+#### 方式 A：宿主机原生部署（Codex CLI + DeepSeek Harness + Apple 工具链）
+1. 一键编译安装：`chmod +x ./scripts/install.sh && ./scripts/install.sh`（确保 `~/.local/bin` 或 `/usr/local/bin` 在 `PATH` 中）。
+2. 创建 `~/aimp-worker/aimp-worker.toml`：
+   ```toml
+   [models.weak]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 120
+
+   [models.medium]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 60
+
+   [models.strong]
+   provider = "openai_compat"
+   model = "deepseek-reasoner"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 30
+
+   [node]
+   name = "mac-studio"
+   kernel_ws_url = "ws://<Kernel_IP>:7071/ws/node"
+   runtimes = ["host_process"]
+   max_processes = 6
+   workspace_root = "/Users/<你的用户名>/aimp-worker/workspaces"
+
+   [node.labels]
+   os = "macos"
+   arch = "arm64"                         # Intel Mac 改为 "x86_64"
+   cli = "codex"
+   harness = "deepseek"
+   ```
+3. 手动验证连通：
+   ```bash
+   export AIMP_NODE_TOKEN="在Web为mac-studio签发的独立令牌"
+   export DEEPSEEK_API_KEY="你的DeepSeek密钥"
+   export NO_PROXY="127.0.0.1,localhost,192.168.0.0/16,api.deepseek.com,.deepseek.com"
+   aimp node join --config ~/aimp-worker/aimp-worker.toml
+   ```
+4. **macOS 开机自启（`launchd` LaunchAgent）**：创建 `~/Library/LaunchAgents/com.aimp.worker.plist`（按实际路径与密钥修改，并用 `chmod 600` 保护）：
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key><string>com.aimp.worker</string>
+     <key>WorkingDirectory</key><string>/Users/<你的用户名>/aimp-worker</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string>/usr/local/bin/aimp</string>
+       <string>node</string>
+       <string>join</string>
+       <string>--config</string>
+       <string>/Users/<你的用户名>/aimp-worker/aimp-worker.toml</string>
+     </array>
+     <key>EnvironmentVariables</key>
+     <dict>
+       <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+       <key>RUST_LOG</key><string>info</string>
+       <key>AIMP_NODE_TOKEN</key><string>你的独立节点令牌</string>
+       <key>DEEPSEEK_API_KEY</key><string>你的DeepSeek密钥</string>
+       <key>NO_PROXY</key><string>127.0.0.1,localhost,192.168.0.0/16,api.deepseek.com,.deepseek.com</string>
+     </dict>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardOutPath</key><string>/Users/<你的用户名>/aimp-worker/worker.log</string>
+     <key>StandardErrorPath</key><string>/Users/<你的用户名>/aimp-worker/worker.log</string>
+   </dict>
+   </plist>
+   ```
+   ```bash
+   chmod 600 ~/Library/LaunchAgents/com.aimp.worker.plist
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.aimp.worker.plist
+   ```
+   > macOS 可用内存按空闲页与非活跃页合计估算；若需启用 Docker 容器任务，也可安装 OrbStack / Docker Desktop 并将 `runtimes` 扩展为 `["host_process", "docker"]`。
+
+#### 方式 B：macOS Docker 容器方式
+如只想在 macOS 上起隔离 Linux 容器节点（不调用 macOS 原生 Xcode/Codex CLI），直接套用下方 **3.3 方式 A** 的 Docker Compose 即可（`ghcr.io/cairbin/aimpos:latest` 自动匹配 Apple Silicon ARM64）。
+
+---
+
+### 3.3 Linux 节点部署（x86_64 & ARM64 通用，支持 3 种模式）
+
+#### 方式 A：Docker Compose 常驻容器算力池（推荐多并发隔离，免暴露 `docker.sock`）
+每个容器本身即独立沙箱（`runtimes = ["host_process"]`，任务直接在容器内跑，不套娃起新容器），**每个容器必须注册独立节点名和独立令牌（切勿用 `--scale` 复制同一身份）**：
+
+1. 准备 `aimp-worker.toml`（所有副本共用模型配置，节点名由启动命令 `--name` 分别覆盖）：
+   ```toml
+   [models.weak]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 120
+
+   [models.medium]
+   provider = "openai_compat"
+   model = "deepseek-chat"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 60
+
+   [models.strong]
+   provider = "openai_compat"
+   model = "deepseek-reasoner"
+   base_url = "https://api.deepseek.com/v1"
+   api_key_env = "DEEPSEEK_API_KEY"
+   max_rpm = 30
+
+   [node]
+   name = "linux-pool"
+   kernel_ws_url = "ws://<Kernel_IP>:7071/ws/node"
+   runtimes = ["host_process"]
+   max_processes = 4
+   workspace_root = "/data/workspaces"
+
+   [node.labels]
+   os = "linux"
+   env = "docker"
+   role = "pool"
+   ```
+2. 编写 `docker-compose.worker.yml`（可通过 Web **集群部署向导** 一键生成任意副本数；下例为 2 副本，把令牌放进本机未入库的 `.env`）：
+   ```yaml
+   services:
+     worker-1:
+       image: ghcr.io/cairbin/aimpos:latest
+       restart: unless-stopped
+       cpus: "2.0"
+       mem_limit: "2g"
+       volumes:
+         - ./aimp-worker.toml:/config/aimp-worker.toml:ro
+       environment:
+         - RUST_LOG=info
+         - AIMP_NODE_TOKEN=${AIMP_NODE_TOKEN_1:?Set AIMP_NODE_TOKEN_1}
+         - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+         - NO_PROXY=127.0.0.1,localhost,192.168.0.0/16,api.deepseek.com,.deepseek.com
+       command: ["node", "join", "--config", "/config/aimp-worker.toml", "--name", "linux-1"]
+
+     worker-2:
+       image: ghcr.io/cairbin/aimpos:latest
+       restart: unless-stopped
+       cpus: "2.0"
+       mem_limit: "2g"
+       volumes:
+         - ./aimp-worker.toml:/config/aimp-worker.toml:ro
+       environment:
+         - RUST_LOG=info
+         - AIMP_NODE_TOKEN=${AIMP_NODE_TOKEN_2:?Set AIMP_NODE_TOKEN_2}
+         - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+         - NO_PROXY=127.0.0.1,localhost,192.168.0.0/16,api.deepseek.com,.deepseek.com
+       command: ["node", "join", "--config", "/config/aimp-worker.toml", "--name", "linux-2"]
+   ```
+   ```bash
+   docker compose -f docker-compose.worker.yml up -d
+   ```
+
+#### 方式 B：Linux 宿主机原生部署 + `systemd`（适合开启 `--runtime docker` 按任务换镜像 / 直通 GPU）
+当你需要节点具备 **`docker` 运行时**（每个任务按镜像临时 `docker run --rm` 跑完即毁）或直通本机 NVIDIA GPU / 系统工具链时，直接装在宿主机：
+
+```bash
+# 获取二进制（方式 1：源码编译安装）
+./scripts/install.sh
+# 获取二进制（方式 2：零编译，直接从官方镜像提取对应架构二进制！）
+docker create --name aimp-tmp ghcr.io/cairbin/aimpos:latest && \
+  sudo docker cp aimp-tmp:/usr/local/bin/aimp /usr/local/bin/aimp && \
+  docker rm aimp-tmp && sudo chmod +x /usr/local/bin/aimp
+```
+配置 `aimp-worker.toml` 开启 `runtimes = ["docker", "host_process"]`（如有 GPU 则设 `gpu_count = 1`，Worker 每 10 秒通过 `nvidia-smi` 上报利用率），将令牌放进受限环境文件 `/etc/aimp-worker.env`（`chmod 600`），并注册 `systemd`：
+```bash
+sudo tee /etc/systemd/system/aimp-worker.service >/dev/null <<'EOF'
+[Unit]
+Description=AIMP Compute Worker
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aimp
+WorkingDirectory=/opt/aimp-worker
+EnvironmentFile=/etc/aimp-worker.env
+ExecStart=/usr/local/bin/aimp node join --config /opt/aimp-worker/aimp-worker.toml --name linux-docker-host
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now aimp-worker
+sudo journalctl -u aimp-worker -f
+```
+> 若启用 `docker` 运行时，请确保运行该服务的 Linux 用户已加入 `docker` 用户组（`sudo usermod -aG docker <user>`）。
+
+#### 方式 C：与 Kernel 部署在同一台 Linux 主机（含 ARM64 单板机 / 小内存设备）
+如果把一个轻量 Worker 和 `aimp-kernel` 跑在同一台主机上，有两个关键要点：
+1. **容器内网直连，避免 Hairpin NAT 丢包**：将 Worker 放进与 `aimp-kernel` 同一个 Docker Compose 网络中，`kernel_ws_url` 直接写容器名 **`ws://aimp-kernel:7071/ws/node`**（不要绕宿主机局域网 IP，否则部分 Linux 防火墙/网桥会静默丢包导致握手一直挂起）。
+2. **严格限制 Worker 内存与并发**：小内存设备务必给 Worker 容器加 `mem_limit: "768m"` 或 `"1g"`、`cpus: "1.5"` 及 `max_processes = 2`，并打上 `role = "light"` 标签，防止编译任务 OOM 把同机控制面拖垮。
+
+---
+
+### 3.4 跨公网 / 云服务器（VPS）节点接入
+- **最推荐（零暴露公网端口）**：在控制面主机与云主机安装 **Tailscale / ZeroTier**，云主机节点直接连接控制面虚拟内网 IP（`ws://100.x.x.x:7071/ws/node`）。
+- **域名反代**：用 Caddy / Nginx / Cloudflare Tunnel 将 `:7070` 与 `:7071` 分别反代为 `https://aimp.example.com` 与 `wss://ws.aimp.example.com/ws/node`，务必开启管理员密码与独立节点令牌。
 
 ---
 
@@ -456,7 +834,7 @@ max_task_output_bytes = 8388608
 
 建议先升级 Worker，再升级 Kernel。新版 Worker 会在注册时上报可用模型，模型热更新后刷新清单。旧 Worker 无法检查账号权限，只接收系统任务。没有匹配节点的账号任务留在队列中。升级前先检查旧任务里的绝对路径、Git 工作树和 Docker 挂载。
 
-下例适合逐步接入六机部署。控制面在树莓派或群晖上运行，NAS 只提供对象存储。为四台计算机各分配独立口令，保留原来的管理员设置。将示例合并到现有配置时替换相应的账号块，避免重复声明同一个 ID。
+下例适合逐步接入多机集群。控制面运行在独立的轻量主机或容器上，对象存储单独部署。为各台算力机分别分配独立口令，保留原来的管理员设置。将示例合并到现有配置时替换相应的账号块，避免重复声明同一个 ID。
 
 ```toml
 [kernel]
@@ -497,7 +875,7 @@ wsl_distros = ["Ubuntu"]
 
 ### 接入与验收
 
-1. 树莓派或群晖只启动 `kernel` 服务，持久化 SQLite、审计文件和配置。NAS 的 `testaimp/aimp/deliverables` 凭据只提供给控制面。未配置任何身份时 CLI 仅允许回环监听。跨机器传输请使用受保护的网络或 HTTPS/WSS 反代。
+1. 控制面主机只启动 `kernel` 服务，持久化 SQLite、审计文件和配置。对象存储（如 S3/MinIO/Silo）凭据只提供给控制面。未配置任何身份时 CLI 仅允许回环监听。跨机器传输请使用受保护的网络或 HTTPS/WSS 反代。
 2. Windows 主力机给 Antigravity 进程设置 `AIMP_SUPERVISOR_TOKEN`，值与 Kernel 的 `AIMP_SUP_GEMINI` 一致。macOS 上的另一个指挥端使用 `AIMP_SUP_CODEX` 对应的值。将插件中的 `--kernel` 指向实际内核地址。仅作为计算节点的客户端不需要 Supervisor 口令。
 3. MCP 解析顺序为显式 `--auth-token`、显式 `--config <文件> --supervisor <id>` 指定的环境变量、未传配置文件时的 `AIMP_SUPERVISOR_TOKEN`。配置文件只有一个账号时可以省略 `--supervisor`。不再从父目录、`AIMP_ADMIN_PASSWORD` 或 `AIMP_AUTH_TOKEN` 自动取管理员口令。
 4. 各客户端调用 `aimp_whoami` 或 `GET /api/v1/auth/whoami` 核对 `user_id`、`role`、`can_execute`，再各自下发一个任务。用另一个账号读取图或下载 ZIP 应得 404，修改全局配置应得 403。管理员可以按账号查找两组任务。Web 使用同一口令登录，随机会话最长 7 天，退出或重启后失效，URL 查询参数不再接受口令。
@@ -523,7 +901,7 @@ nodes = ["win-main", "mac", "docker-worker", "win-wsl"]
 runtimes = ["host_process", "docker", "wsl"]
 ```
 
-**六机部署建议**。树莓派或群晖上的 Kernel 独自连接 NAS 的私有对象存储。沿用 `[storage]` 的 `local`、`oss` 或 `hybrid`。使用 `local` 时，可把 NAS 共享目录挂载到 Kernel 的 `local_dir`。使用 Silo OSS 时，Supervisor 工作区对象自动隔离位于原 prefix 下的 `users/<user_id>/workspaces/v1/`（同时兼容读取历史 `_aimp_workspaces/v1/` 路径）。Worker 通过已认证的 WebSocket 传输文件，无需 NAS 凭据。开启前确认整个前缀没有公开读权限，并通过可信网络或 WSS 传输。切换存储后端或前缀前，需同时迁移工作区对象与 SQLite，交付物迁移功能不会单独搬运这些快照。
+**多机存储建议**。控制面独自连接局域网或云端私有对象存储，沿用 `[storage]` 的 `local`、`oss` 或 `hybrid`。使用 `local` 时，可把网络共享目录挂载到 Kernel 的 `local_dir`。使用 S3 兼容 OSS 时，Supervisor 工作区对象自动隔离位于原 prefix 下的 `users/<user_id>/workspaces/v1/`（同时兼容读取历史 `_aimp_workspaces/v1/` 路径）。Worker 通过已认证的 WebSocket 传输文件，无需对象存储凭据。开启前确认整个前缀没有公开读权限，并通过可信网络或 WSS 传输。切换存储后端或前缀前，需同时迁移工作区对象与 SQLite，交付物迁移功能不会单独搬运这些快照。
 
 **使用与验证**
 
@@ -551,15 +929,15 @@ runtimes = ["host_process", "docker", "wsl"]
 
 ### 6.1 集群部署向导（自动生成多机配置与启动命令）
 
-在 Web 控制台进入 **集群与治理 → 节点运维**（`#/cluster`），点击 **「集群部署向导」** 即可免手写生成全部 6 机拓扑的节点配置与启动命令：
+在 Web 控制台进入 **集群与治理 → 节点运维**（`#/cluster`），点击 **「集群部署向导」** 即可免手写生成各平台节点的配置与启动命令：
 1. 选择目标机器预设：
    - **Windows 主力机**（`win_main`：`Host` + Codex CLI + Antigravity）
    - **macOS 主力机**（`macos`：`Host` + Codex + DeepSeek Harness）
    - **Linux Docker 算力池**（`linux_docker_pool`：生成 `aimp-worker.toml` 与每个容器使用独立名称和令牌的 Compose）
-   - **Windows WSL2 / WSLC 节点**（`win_wsl`：`host,wsl` 双运行时与 `env=wsl` 标签）
-   - **树莓派 / 群晖 Kernel 容器**（`pi_synology_kernel`：免 `git clone` Compose 与双架构拉取/离线导入命令）
+   - **Windows WSL2 / `wslc` 节点**（`win_wsl`：`host,wsl` 双运行时与 `env=wsl` 标签）
+   - **通用轻量控制面容器**（`pi_synology_kernel`：免 `git clone` Compose 与 `amd64`/`arm64` 拉取及离线导入命令）
 2. 填写内核局域网主机 IP、节点名、副本数与可选标签；若内核已启用 `--ws-bind` 双端口分离，向导会自动将 Web 与 WS 端口分别填入生成产物。勾选 **「托管更新模式」（`managed_updates`）** 时，向导自动切换为 `aimp node managed` 命令并为 Docker 容器池追加逐容器独立状态目录（`./managed/worker-{index}:/data/.aimp-managed`）与只读发布目录挂载。
-3. 树莓派和 NAS 分机部署时，向导中的 NAS 端点应填写存储机地址，例如 `http://nas.lan:9000`。留空使用本地存储。启用 OSS 时还须核对 bucket、前缀和凭据。Web 与 WS 同端口只映射一次，TLS 地址需要自行配置反向代理。
+3. 控制面与对象存储分机部署时，向导中的存储端点应填写对象存储机地址，例如 `http://storage.lan:9000`。留空使用本地存储。启用 OSS 时还须核对 bucket、前缀和凭据。Web 与 WS 同端口只映射一次，TLS 地址需要自行配置反向代理。
 4. 复制生成的配置文件与 OS 启动命令（全程使用环境变量占位符，不含真实密钥）；对应 REST 接口为 `GET /api/v1/cluster/deploy-wizard/presets` 与 `POST /api/v1/cluster/deploy-wizard`。
 
 ### 6.2 节点断线与跨机任务迁移要点
@@ -695,7 +1073,7 @@ aimp backup restore --archive before-change.aimpbak --config aimp.toml
 
 ---
 
-## 8. 上线验收清单
+## 8. 上线验收与常见排障清单
 
 在每台新部署的机器上依次执行：
 ```bash
@@ -710,3 +1088,13 @@ aimp backup create --config aimp.toml --encrypt --output init-check.aimpbak
 aimp backup verify --archive init-check.aimpbak
 ```
 全部 `PASS` 且在 Web 控制台 **集群监控**、**用户资源** 与 **节点运维** 看到所有节点在线、版本与标签正确显示，即表示集群就绪。
+
+### 常见排障速查
+
+| 现象 | 常见根因 | 排查与解决 |
+| :--- | :--- | :--- |
+| Worker 日志报 `HTTP error: 404 Not Found` | Kernel 开启了双端口分离（`7070` / `7071`），但 Worker 仍连向 Web 端口 `7070` | 将 `aimp-worker.toml` 的 `kernel_ws_url` 改为 `ws://<Kernel_IP>:7071/ws/node` |
+| 同机 Docker Worker 日志卡在 `Model Tier ...` 无反应，Kernel 无记录 | 同机容器绕宿主机局域网 IP 触发 Hairpin NAT / 防火墙静默丢包 | 将 Worker 放入与 `aimp-kernel` 同一 Docker 网络，改用 `ws://aimp-kernel:7071/ws/node` |
+| 容器内 `curl /ws/node` 返回 `101 Switching Protocols`，但 Kernel 仍未注册节点 | 令牌绑定的节点名与 Worker 的 `--name` / `aimp-worker.toml` `name` 不一致（或节点已停用） | 核对 Web「节点运维」里的精确节点名称与状态，确保逐字一致 |
+| 启用代理后内网 OSS 超时或 DeepSeek 被绕到海外代理 | 未配置 `NO_PROXY` | 在环境变量中设置 `NO_PROXY=127.0.0.1,localhost,aimp-kernel,192.168.0.0/16,api.deepseek.com,.deepseek.com` |
+| Windows 开机自启 Worker 找不到 WSL2 发行版或 3 天后被杀 | 任务以 `SYSTEM` 运行或保留了计划任务默认 72 小时限制 | 改为以当前 Windows 用户身份运行并设 `-ExecutionTimeLimit ([TimeSpan]::Zero)` |
