@@ -359,7 +359,7 @@ impl ModelRouter {
                                     continue;
                                 }
                             }
-                            return Err(ModelError::InjectedFailure(reason));
+                            return Err(ModelError::ValidationFailed(reason));
                         }
                     }
                 }

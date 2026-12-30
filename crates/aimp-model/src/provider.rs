@@ -7,9 +7,54 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if parts.last().is_none_or(|p| p != &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
+fn is_reasoning_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("reasoner")
+        || lower.contains("v4-pro")
+        || lower.contains("thinking")
+        || lower.contains("r1")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+}
+
+fn extract_openai_message_content(body: &serde_json::Value) -> Result<String, ModelError> {
+    let msg = &body["choices"][0]["message"];
+    if msg.is_null() {
+        return Err(ModelError::ParseError(
+            "missing choices[0].message".into(),
+        ));
+    }
+    let content = msg["content"].as_str().unwrap_or("");
+    if !content.trim().is_empty() {
+        return Ok(content.to_string());
+    }
+    if let Some(reasoning) = msg["reasoning_content"]
+        .as_str()
+        .or_else(|| msg["reasoning"].as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Ok(reasoning.to_string());
+    }
+    Ok(content.to_string())
+}
+
 #[derive(Debug, Error)]
 pub enum ModelError {
-    #[error("http error: {0}")]
+    #[error("http error: {}", format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("provider returned error ({status}): {body}")]
     ApiError { status: u16, body: String },
@@ -19,6 +64,8 @@ pub enum ModelError {
     TierUnavailable(ModelTier),
     #[error("rate limit exceeded for tier {0:?}")]
     RateLimited(ModelTier),
+    #[error("model output validation failed: {0}")]
+    ValidationFailed(String),
     #[error("mock injected failure: {0}")]
     InjectedFailure(String),
     #[error("io error: {0}")]
@@ -111,6 +158,7 @@ pub trait LlmProvider: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OpenAiSseEvent {
     pub delta: Option<String>,
+    pub reasoning_delta: Option<String>,
     pub finish_reason: Option<String>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
@@ -128,6 +176,11 @@ pub fn parse_openai_sse_line(line: &str) -> Option<OpenAiSseEvent> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let reasoning_delta = body["choices"][0]["delta"]["reasoning_content"]
+        .as_str()
+        .or_else(|| body["choices"][0]["delta"]["reasoning"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let finish_reason = body["choices"][0]["finish_reason"]
         .as_str()
         .map(ToString::to_string);
@@ -135,6 +188,7 @@ pub fn parse_openai_sse_line(line: &str) -> Option<OpenAiSseEvent> {
     let completion_tokens = body["usage"]["completion_tokens"].as_u64();
     Some(OpenAiSseEvent {
         delta,
+        reasoning_delta,
         finish_reason,
         prompt_tokens,
         completion_tokens,
@@ -173,11 +227,7 @@ impl LlmProvider for OpenAiCompatProvider {
     async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse, ModelError> {
         let start = Instant::now();
         let url = format!("{}/chat/completions", self.base_url);
-        let lower_model = req.model.to_ascii_lowercase();
-        let is_reasoning = lower_model.contains("reasoner")
-            || lower_model.contains("r1")
-            || lower_model.starts_with("o1")
-            || lower_model.starts_with("o3");
+        let is_reasoning = is_reasoning_model(&req.model);
         let requested_max = req.max_tokens.unwrap_or(if is_reasoning { 32_768 } else { 8_192 });
         let effective_max = if is_reasoning {
             requested_max.max(16_384)
@@ -210,10 +260,7 @@ impl LlmProvider for OpenAiCompatProvider {
         }
         let body: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| ModelError::ParseError(e.to_string()))?;
-        let content = body["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| ModelError::ParseError("missing choices[0].message.content".into()))?
-            .to_string();
+        let content = extract_openai_message_content(&body)?;
 
         let finish_reason = body["choices"][0]["finish_reason"]
             .as_str()
@@ -242,11 +289,7 @@ impl LlmProvider for OpenAiCompatProvider {
 
         let start = Instant::now();
         let url = format!("{}/chat/completions", self.base_url);
-        let lower_model = req.model.to_ascii_lowercase();
-        let is_reasoning = lower_model.contains("reasoner")
-            || lower_model.contains("r1")
-            || lower_model.starts_with("o1")
-            || lower_model.starts_with("o3");
+        let is_reasoning = is_reasoning_model(&req.model);
         let requested_max = req.max_tokens.unwrap_or(if is_reasoning { 32_768 } else { 8_192 });
         let effective_max = if is_reasoning {
             requested_max.max(16_384)
@@ -293,10 +336,7 @@ impl LlmProvider for OpenAiCompatProvider {
             let text = resp.text().await?;
             let body: serde_json::Value =
                 serde_json::from_str(&text).map_err(|e| ModelError::ParseError(e.to_string()))?;
-            let content = body["choices"][0]["message"]["content"]
-                .as_str()
-                .ok_or_else(|| ModelError::ParseError("missing choices[0].message.content".into()))?
-                .to_string();
+            let content = extract_openai_message_content(&body)?;
             if !content.is_empty() {
                 cb(&content);
             }
@@ -315,6 +355,7 @@ impl LlmProvider for OpenAiCompatProvider {
         }
 
         let mut assembled = String::new();
+        let mut reasoning_assembled = String::new();
         let mut finish_reason: Option<String> = None;
         let mut prompt_tokens: u64 = 0;
         let mut completion_tokens: u64 = 0;
@@ -330,6 +371,8 @@ impl LlmProvider for OpenAiCompatProvider {
                     if let Some(d) = ev.delta {
                         cb(&d);
                         assembled.push_str(&d);
+                    } else if let Some(r) = ev.reasoning_delta {
+                        reasoning_assembled.push_str(&r);
                     }
                     if ev.finish_reason.is_some() {
                         finish_reason = ev.finish_reason;
@@ -347,6 +390,8 @@ impl LlmProvider for OpenAiCompatProvider {
             if let Some(d) = ev.delta {
                 cb(&d);
                 assembled.push_str(&d);
+            } else if let Some(r) = ev.reasoning_delta {
+                reasoning_assembled.push_str(&r);
             }
             if ev.finish_reason.is_some() {
                 finish_reason = ev.finish_reason;
@@ -357,6 +402,11 @@ impl LlmProvider for OpenAiCompatProvider {
             if let Some(c) = ev.completion_tokens {
                 completion_tokens = c;
             }
+        }
+
+        if assembled.trim().is_empty() && !reasoning_assembled.trim().is_empty() {
+            cb(&reasoning_assembled);
+            assembled = reasoning_assembled;
         }
 
         Ok(LlmResponse {
