@@ -11,7 +11,7 @@
 ![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker)
 ![Web Console](https://img.shields.io/badge/Console-React%2018%20%2B%20Tailwind%20v4-38BDF8?logo=react)
 ![Workspace](https://img.shields.io/badge/Workspace-9%20Crates-6366F1)
-![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-10B981)
+![License](https://img.shields.io/badge/License-MITNC--1.0-10B981)
 
 [快速开始](#快速开始) · [核心能力](#核心能力) · [Web 控制台](#web-管理控制台) · [产物交付](#产物获取方式) · [文档导航](#文档导航)
 
@@ -220,4 +220,4 @@ cargo build --release -p aimp-cli
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0** (see [Cargo.toml](Cargo.toml)).
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** — see [LICENSE](LICENSE) for details.

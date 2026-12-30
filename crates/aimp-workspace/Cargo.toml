@@ -2,7 +2,7 @@
 name = "aimp-workspace"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 aimp-proto.workspace = true

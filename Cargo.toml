@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
 authors = ["AIMP Contributors"]
 repository = "https://github.com/local/all_in_my_power"
 
