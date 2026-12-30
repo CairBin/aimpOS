@@ -66,6 +66,20 @@
 
 ---
 
+### 1.5 不同场景走哪份计费？（`toml` API Key vs 订阅套餐速查）
+
+**`wslc` / WSL2 / Docker / HostProcess 都只是执行沙箱，本身不计费**；真正决定走哪份计费通道的是驱动任务的大脑（详见 [多 Agent 协同实战指南](AGENT_HARNESS.md#11-先分清两件常被混淆的事必读)）：
+
+| 场景 | 实际走的计费通道 | 关键注意点 |
+| :--- | :--- | :--- |
+| **`wslc` / WSL2 / Docker 沙箱编码任务**（`CodingAgent` / `LlmApi`） | **Worker 本机 `aimp-worker.toml` 的 API Key**（如 `DEEPSEEK_API_KEY`） | 由 AIMP 内置 `AgenticCodingWorker` 调模型思考，再把命令放进 `wslc`/Docker 执行 |
+| **Codex CLI 任务**（`CliAgent` 托管 `codex`） | **本机 `codex login` 的 ChatGPT 订阅套餐** | 启动该 Worker 时**不要设置余额为 0 的 `OPENAI_API_KEY`**，避免被覆盖走 API 扣费；撞配额墙时自动原地交棒给 `aimp-worker.toml` 的 DeepSeek API 续跑 |
+| **Antigravity（Gemini）顶层指挥与派单** | **Google AI Pro / Antigravity 订阅套餐** | 通过 MCP 与 Kernel 通信，不消耗 `GEMINI_API_KEY` |
+| **控制面后台 `[supervisor]` 自动拆组与 7×24 审校** | **控制面 `aimp.toml` 的 `[supervisor]` API Key** | Google AI Pro 订阅与 AI Studio API 计费独立、ChatGPT 订阅与 `platform.openai.com` API Credits 独立；后台监工推荐用已充值的直连 API（如 DeepSeek `deepseek-v4-pro` / `deepseek-flash`） |
+| **纯命令行构建/单测**（`ShellCommand`） | **0 模型费用** | 直接在目标运行时执行 |
+
+---
+
 ## 2. 控制面（Kernel）部署
 
 ### 2.1 配置文件 `aimp.toml` 与 4 类密钥分工
@@ -309,7 +323,7 @@ Linux 宿主机可参考第 3.3 节 `systemd` 模板将 `aimp kernel serve` 注�
    role = "primary"
    cli = "codex"
    ```
-3. 启动节点（确保 `codex` 已在本机 `PATH` 中且完成登录）：
+3. 启动节点（确保 `codex` 已在本机 `PATH` 中且完成 `codex login`；**若用 ChatGPT 订阅额度跑 Codex，请勿在此处设置 `OPENAI_API_KEY`**，避免 Codex 子进程优先走 API Credits）：
    ```powershell
    $env:AIMP_NODE_TOKEN  = "在Web为win-main签发的独立令牌"
    $env:DEEPSEEK_API_KEY = "你的DeepSeek密钥"

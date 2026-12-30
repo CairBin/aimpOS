@@ -35,17 +35,30 @@
 | **档位 2：单机安全隔离版** | Codex/DeepSeek 写代码，编译/单测/危险脚本派给本机 **WSL2** 或 **Docker** 沙箱 | 怕 AI 误改宿主机环境，或不同项目需要独立 Linux/Python/Rust 镜像 |
 | **档位 3：多机满血集群版** | 主力机跑 Gemini + Codex；局域网 NAS / 闲置机用 Docker Compose 起 4 个容器节点给 DeepSeek 并发跑测试、构建和夜跑，成果统一归档 NAS Silo | 多项目高并发、7×24 无人值守夜跑，随时加减机器而无需改动上层指令 |
 
-#### ② `aimp.toml` 里配的密钥有什么用？各自花哪份额度？
-三方账号/密钥**彼此独立、互不混用**：
+#### ② 执行环境、驱动大脑与计费通道对照（`toml` API Key vs 订阅套餐，必读！）
 
-| 密钥 / 账号来源 | 具体用途 | 计费归属 |
-| :--- | :--- | :--- |
-| **Gemini Antigravity 登录账号** | 担任总架构师、生成 `SPEC.md`、调用 MCP 编排与终审 | 走 Antigravity 客户端自身配额，**不花 `aimp.toml` 的密钥** |
-| **Codex CLI（`codex login`）** | 被 AIMP 在 ConPTY 中托管执行核心编码任务 | 走 OpenAI / ChatGPT 订阅（或单独 `OPENAI_API_KEY`），**不花 `aimp.toml` 里的 DeepSeek 密钥** |
-| **`aimp.toml` → `[supervisor]`** | 驱动 AIMP `00` 总控拆组、`v2` 迭代规划、**24 小时自动审核 Codex 弹窗与 Git 合并代码**、查询真实账户余额 | 走 `aimp.toml` 中配置的 API Key（如 DeepSeek） |
-| **`aimp.toml` → `[models.*]`** | 驱动 AIMP 内置的 DeepSeek 并发工人（`CodingAgent` / `LlmApi`）写单测、文档、原型与自动升级 | 走 `aimp.toml` 中配置的 API Key（同厂商自动继承 `[supervisor]`） |
-| **`aimp.toml` → `[storage]`** | 向局域网 NAS Silo / MinIO / 阿里云 OSS 签名存取大体积成品（给 SQLite 瘦身 + 资产库 Diff） | 私有 NAS 免费 / 公有云按对象存储计费 |
-| **`aimp.toml` → `[kernel]` / `[notifications]`** | `auth_token`（管理员/节点接入密码）、`readonly_token`（只读观察者密码）、`webhook_url`（飞书/钉钉/企微推送） | 本地安全门禁与免费机器人 Webhook |
+先记住一条核心原则：**`wslc` / `WSL2` / `Docker` / `HostProcess` 都只是“执行环境（沙箱）”，本身不计费**；真正决定花哪份额度的，是**驱动该任务的“大脑”（上层指挥端或 `WorkerKind`）**：
+
+| 使用场景 / 环节 | 实际驱动大脑 | 计费与额度归属 | 是否消耗 `toml` 里的 API Key？ |
+| :--- | :--- | :--- | :--- |
+| **Antigravity（Gemini）做总指挥 / 拆解 `SPEC.md` / MCP 派单** | Antigravity 客户端 | **Google AI Pro / Antigravity 订阅套餐** | **不消耗** |
+| **Codex CLI 子任务**（`WorkerKind::CliAgent`，`codex login` 账号登录） | 宿主机 PTY 托管的 `codex` 进程 | **ChatGPT Plus / Pro 订阅额度**（5h / 周配额） | **不消耗**（除非环境里强行配了 `OPENAI_API_KEY`） |
+| **Gemini CLI / Claude Code 子任务**（`WorkerKind::CliAgent`） | 宿主机 PTY 托管的对应 CLI | **对应 CLI 账号订阅额度** | **不消耗** |
+| **`wslc` / WSL2 / Docker / Host 沙箱编码与推理**（`CodingAgent` / `LlmApi`） | AIMP 内置 `AgenticCodingWorker` / `LlmApiWorker` | **该 Worker 本机 `aimp-worker.toml` 的 API Key**（如 DeepSeek `deepseek-flash` / `deepseek-v4-pro`） | **是（消耗 Worker 的 `toml` API Key）** |
+| **Codex CLI 撞 5h/周配额墙后的自动交棒续跑** | 原地保留 Worktree 切换为 `AgenticCodingWorker` | **自动从 ChatGPT 订阅切为 Worker `toml` 的 API Key**（如 DeepSeek） | **交棒后消耗 Worker 的 `toml` API Key** |
+| **Kernel 后台 `00` 总控规划 & 7×24 自动审校监工** | 控制面 `aimp.toml` → `[supervisor]` | **控制面 `aimp.toml` 的 `[supervisor]` API Key** | **是（消耗 Kernel 的 `toml` API Key）** |
+| **纯 Shell 构建 / 单测任务**（`ShellCommand` 跑在 `wslc` / Docker / Host） | 无模型调用，直接执行命令 | **0 模型费用** | **不消耗** |
+| **NAS / S3 对象存储归档**（`[storage]`）与 **Webhook 通知** | 控制面存储/通知模块 | 私有 NAS 免费 / 公有云按对象存储计费 | 仅控制面持有存储凭据，Worker 无需配置 |
+
+> **两个最常踩的实战大坑（务必注意）**：
+> 1. **客户端订阅套餐 ≠ 开发者 API Key 额度**：
+>    - 开通 **Google AI Pro** 套餐只能用于 Antigravity / 网页版 Gemini / Gemini CLI，**不能**让 AI Studio 的 `GEMINI_API_KEY` 免费调用 `gemini-4-neon` 等付费 API 模型（未在 GCP 绑卡升级 Paid Tier 仍会报 `Free Tier limit: 0`）；
+>    - 同理，开通 **ChatGPT Plus / Pro** 套餐只能用于网页版与登录态 **Codex CLI**，**不能**替代 `platform.openai.com` 的按量 API Credits（未单独充值仍会报 `credit_balance_exhausted`）。
+>    - **最划算搭配**：顶层指挥用 **Antigravity（Google Pro 订阅）**，核心编码用主力机 **Codex CLI（ChatGPT 订阅）**，`wslc` / WSL2 / Docker 并发沙箱与树莓派 7×24 `[supervisor]` 后台监工用已充值的 **DeepSeek API（`deepseek-flash` / `deepseek-v4-pro`）**。
+> 2. **主力机跑 Codex 走订阅时，切勿设置 `OPENAI_API_KEY`**：
+>    - 若你的 `platform.openai.com` 没有 API 余额、想让主力机 `Codex CLI` 走 ChatGPT 订阅额度，**请不要在主力机 Worker 的启动环境里设置 `OPENAI_API_KEY`**（只留 `AIMP_NODE_TOKEN` 与 `DEEPSEEK_API_KEY`），避免 `codex` 子进程继承该变量后切去扣 API 余额导致 `credit_balance_exhausted`。
+> 3. **Codex 与 `wslc` 怎么协同？**
+>    - AIMP 的 `WslRuntime`（`wslc`）直接由 `CodingAgent`（`toml` API Key 模型）驱动执行；`CliAgent`（Codex 交互终端）跑在宿主机 `host_process` 下，既可以在 DAG 中与 `CodingAgent + wslc` 拆成上下游子任务分工，也可以由 Codex 自己在终端里调用 `wslc exec ...` 跑 Linux 编译单测（此时思考仍走 Codex 订阅额度）。
 
 ### 1.2 让 Gemini 当监工的 3 种模式（无人值守细节对比）
 
@@ -100,7 +113,7 @@ aimp kernel serve --config aimp.toml --bind 127.0.0.1:7070 --with-local-node
 
 ---
 
-## 3. 15 个 MCP 工具与实时侧边栏
+## 3. 17 个 MCP 工具与实时侧边栏
 
 插件启用后，Antigravity 自动获得以下核心工具与侧边栏能力：
 
@@ -207,7 +220,7 @@ aimp kernel serve --config aimp.toml --bind 127.0.0.1:7070 --with-local-node
 
 ## 8. 与 Swarm、工作流（Workflow）和子代理（Subagents）的结合方式
 
-一句话定位：**Antigravity 的 Swarm / Workflow / Subagent 是上层的「大脑与编译器」，AIMP 是下层的「分布式算力操作系统」**——两者通过 AIMP 插件暴露的 **15 个标准 MCP 工具**（`crates/aimp-mcp/src/server.rs`）和 HTTP/WebSocket 协议打通。
+一句话定位：**Antigravity 的 Swarm / Workflow / Subagent 是上层的「大脑与编译器」，AIMP 是下层的「分布式算力操作系统」**——两者通过 AIMP 插件暴露的 **17 个标准 MCP 工具**（`crates/aimp-mcp/src/server.rs`）和 HTTP/WebSocket 协议打通。
 
 ```mermaid
 flowchart LR
@@ -217,7 +230,7 @@ flowchart LR
     SA["Subagents 子代理\n(research · browser · 自定义)"]
   end
 
-  Top -->|"MCP 15 工具\n(compile_and_submit · goal_plan_and_run · get_graph_status)"| K["AIMP Kernel 操作系统内核\nDAG 调度 · 分布式锁 · 监管审计 · 额度自愈"]
+  Top -->|"MCP 17 工具\n(compile_and_submit · goal_plan_and_run · get_graph_status)"| K["AIMP Kernel 操作系统内核\nDAG 调度 · 分布式锁 · 监管审计 · 额度自愈"]
 
   subgraph Bottom["下层：多机/容器执行集群（真正干活）"]
     W1["CodingAgent / CliAgent\n(Codex CLI → 撞墙自动交棒 DeepSeek)"]
