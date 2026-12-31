@@ -170,7 +170,7 @@ aimp backup verify --archive before-upgrade.aimpbak
 | | 用户与用户组 | `#/accounts` | Supervisor 账号/令牌签发、用户组权限模板批量下发、优先级/预留/NAS 配额 |
 | | 模型管理 | `#/models` | 4 档位模型热配置、8 厂商预设、Fallback 容灾链、实时对话测速与写回 TOML |
 | | 节点运维 | `#/cluster` | **集群部署向导**（支持托管模式）、**Worker 版本管理**、节点维护/停用/轮换、负载趋势与压测 |
-| | 定时与通知 | `#/automation` | 7×24 周期 Cron 任务管理与飞书/钉钉/企微/Discord/Telegram Webhook |
+| | 策略与定时 | `#/automation` | **任务执行护栏与防卡死策略**（超时/Token/轮次/熔断均支持无上限 `0`）、7×24 周期 Cron 与多渠道 Webhook |
 | | 存储与备份 | `#/storage` | Local/OSS/Hybrid 热切换、NAS 空间清理、**NAS 自动对账**、**定时加密备份与轮换**、在线 Doctor |
 | | 审计中心 | `#/audit` | 权限/节点/资源/存储/备份分类审计时间线、CSV/JSON 导出、用户资源消耗账单、实时日志流 |
 

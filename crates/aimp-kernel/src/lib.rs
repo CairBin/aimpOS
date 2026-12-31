@@ -51,7 +51,8 @@ pub use engine::{
     MonitorAlert, NodeJoinCommandInfo, NotificationHotUpdateRequest, OrphanedObjectInfo,
     PendingHumanApproval, ProcessFilesResponse, ProcessOutputResponse, RuntimeConfigView,
     StorageHotUpdateRequest, StorageHotUpdateResponse, StorageMigrationReport,
-    StorageReconcileReport, SupervisorHotUpdateRequest, TaskUnitSummary, UserResourceConsumption,
+    StorageReconcileReport, SupervisorHotUpdateRequest, TaskExecutionPolicy, TaskUnitSummary,
+    UserResourceConsumption,
     UserStorageDrift, UserStoragePurgeReport, UserStorageUsage,
 };
 pub use milestone::{MilestoneProject, MilestoneStage, MilestoneStartRequest, MilestoneStatus};

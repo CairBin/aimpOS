@@ -177,8 +177,10 @@ pub struct BudgetLimit {
 impl Default for BudgetLimit {
     fn default() -> Self {
         Self {
-            max_tokens: 64_000,
-            max_duration_secs: 600,
+            // 0 = unlimited per-task token cap; loop safety relies on behavior-based stall /
+            // repeated-action / turn-limit guards, while account monthly limits govern spend.
+            max_tokens: 0,
+            max_duration_secs: 1800,
             max_retries: 3,
             max_rejections: 3,
             max_repeated_actions: 3,

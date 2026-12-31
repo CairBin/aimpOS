@@ -236,6 +236,14 @@ impl LlmApiWorker {
                         if cont_resp.content.is_empty() {
                             break;
                         }
+                        let trimmed_chunk = cont_resp.content.trim();
+                        let recent_window = tail_utf8_chars(&assembled, 4000);
+                        if trimmed_chunk.len() >= 64 && recent_window.contains(trimmed_chunk) {
+                            transcript.push(format!(
+                                "continuation halted: repeated tail detected at hop {cont_hops}"
+                            ));
+                            break;
+                        }
                         assembled.push_str(&cont_resp.content);
                         truncated = cont_resp.is_truncated();
                     }
@@ -1053,5 +1061,47 @@ mod tests {
         assert_eq!(q3.retry_after_secs, 45 * 60);
 
         assert!(detect_quota_exhaustion("cargo test: 61 passed; 0 failed").is_none());
+    }
+
+    #[tokio::test]
+    async fn llm_worker_halts_repetitive_continuation_loop_and_keeps_valid_output() {
+        let call_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let repeated_chunk =
+            "Section 1: valid architecture details that should not be repeated verbatim over and over.";
+        let c = call_n.clone();
+        let mock = Arc::new(crate::MockLlmProvider::new("mock-repeat", move |_req| {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(format!("{repeated_chunk}<<AIMP_TRUNCATED>>"))
+            } else {
+                // Model stuck repeating the exact same segment forever.
+                Ok(format!("{repeated_chunk}<<AIMP_TRUNCATED>>"))
+            }
+        }));
+
+        let router = ModelRouter::new();
+        router.register(crate::TierEndpoint {
+            tier: ModelTier::Weak,
+            model_name: "deepseek-flash".into(),
+            provider: mock,
+            max_rpm: 60,
+        });
+        let worker = LlmApiWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-repeat".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Weak,
+            allow_escalation: false,
+            workdir: None,
+            max_tokens_budget: 0,
+        };
+        let out = worker.run(&ctx, "sys", "prompt", None).await.unwrap();
+        assert_eq!(out.content, repeated_chunk);
+        assert!(out
+            .transcript
+            .iter()
+            .any(|l| l.contains("repeated tail detected")));
+        assert_eq!(call_n.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

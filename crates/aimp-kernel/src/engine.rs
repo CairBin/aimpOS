@@ -4,6 +4,7 @@ pub(crate) mod fleet;
 mod governance;
 mod monitor;
 pub(crate) mod operations;
+pub use operations::TaskExecutionPolicy;
 mod vault;
 pub use vault::generate_backup_key;
 mod quota;
@@ -46,7 +47,7 @@ use crate::object_store::{
     build_object_store, probe_object_store, LocalObjectStore, ObjectStore, StorageProbeReport,
 };
 use crate::planner::{
-    plan_goal_into_graph, GoalPlanRequest, GoalPlanResponse, PlannedSquadSummary,
+    plan_goal_into_graph_with_defaults, GoalPlanRequest, GoalPlanResponse, PlannedSquadSummary,
 };
 use crate::scheduler::{CreateScheduleRequest, ScheduleRegistry, ScheduledJob};
 use crate::store::{SqliteStateStore, StoreError, UsageRecord};
@@ -1860,7 +1861,40 @@ impl KernelEngine {
             (proc.clone(), was_terminal)
         };
 
-        if needs_supervisor {
+        let exec_policy = self.task_execution_policy();
+        let refreshed_unit = if exec_policy.customized {
+            let mut units = self.inner.task_units.write().unwrap();
+            if let Some(unit) = units.get_mut(&process_id) {
+                unit.budget = exec_policy.to_budget_limit();
+                if let WorkerKind::CodingAgent { max_turns, .. } = &mut unit.worker {
+                    *max_turns = exec_policy.max_turns;
+                }
+                Some(unit.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(unit) = refreshed_unit {
+            let sup_key = format!("{}:{}", updated.graph_id, unit.id);
+            let policy_cfg = PolicyConfig {
+                budget: unit.budget.clone(),
+                ..PolicyConfig::default()
+            };
+            if let Ok(sup) = TaskSupervisor::new(
+                unit.id.clone(),
+                unit.description.clone(),
+                unit.acceptance.clone(),
+                policy_cfg,
+                self.current_strong_provider(),
+                self.current_supervisor_model(),
+                self.inner.audit.clone(),
+            ) {
+                self.inner.supervisors.write().unwrap().insert(sup_key, sup);
+            }
+        } else if needs_supervisor {
             if let Some(unit) = self.inner.task_units.read().unwrap().get(&process_id).cloned() {
                 let sup_key = format!("{}:{}", updated.graph_id, unit.id);
                 if !self.inner.supervisors.read().unwrap().contains_key(&sup_key) {
@@ -3710,7 +3744,10 @@ impl KernelEngine {
                     request.task_id.clone(),
                     "Ad-hoc supervised task",
                     Default::default(),
-                    PolicyConfig::default(),
+                    PolicyConfig {
+                        budget: self.task_execution_policy().to_budget_limit(),
+                        ..PolicyConfig::default()
+                    },
                     self.current_strong_provider(),
                     self.current_supervisor_model(),
                     self.inner.audit.clone(),
@@ -4239,9 +4276,16 @@ impl KernelEngine {
         }
         self.check_budget()?;
         let sup_model = self.current_supervisor_model();
-        let mut planned = plan_goal_into_graph(&req, self.current_strong_provider(), &sup_model)
-            .await
-            .map_err(KernelError::PlanningFailed)?;
+        let exec_policy = self.task_execution_policy();
+        let mut planned = plan_goal_into_graph_with_defaults(
+            &req,
+            self.current_strong_provider(),
+            &sup_model,
+            &exec_policy.to_budget_limit(),
+            exec_policy.max_turns,
+        )
+        .await
+        .map_err(KernelError::PlanningFailed)?;
 
         if self.restricted_execution() {
             // Generated plans cannot introduce shell verification or host resource locks.

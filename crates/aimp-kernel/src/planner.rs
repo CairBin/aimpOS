@@ -1,6 +1,8 @@
-use crate::swarm::{compile_swarm_request, SwarmCompileRequest, SwarmTaskDraft};
+use crate::swarm::{
+    compile_swarm_request_with_defaults, SwarmCompileRequest, SwarmTaskDraft,
+};
 use aimp_model::{ChatMessage, LlmProvider, LlmRequest};
-use aimp_proto::{AutonomyMode, ModelTier, ProcessRecord, RuntimeKind, TaskGraph};
+use aimp_proto::{AutonomyMode, BudgetLimit, ModelTier, ProcessRecord, RuntimeKind, TaskGraph};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -348,7 +350,7 @@ fn normalize_planned_tasks(
             runtime_kind: RuntimeKind::HostProcess,
             workdir: workspace.map(ToString::to_string),
             coding_agent: file_split,
-            max_turns: if file_split { Some(12) } else { None },
+            max_turns: None,
             system_prompt: rt.system_prompt.or_else(|| {
                 Some(if zh {
                     "你是 AIMP 多智能体工作室的专业执行小组，请直接输出精炼、高质量、可交付的成果。".into()
@@ -463,6 +465,25 @@ pub async fn plan_goal_into_graph(
     strong_provider: Option<Arc<dyn LlmProvider>>,
     planner_model: &str,
 ) -> Result<PlannedGoalArtifact, String> {
+    plan_goal_into_graph_with_defaults(
+        req,
+        strong_provider,
+        planner_model,
+        &BudgetLimit::default(),
+        12,
+    )
+    .await
+}
+
+/// Same as [`plan_goal_into_graph`], injecting Kernel-configured default task budgets and
+/// `CodingAgent` turn limits into every generated squad unit.
+pub async fn plan_goal_into_graph_with_defaults(
+    req: &GoalPlanRequest,
+    strong_provider: Option<Arc<dyn LlmProvider>>,
+    planner_model: &str,
+    default_budget: &BudgetLimit,
+    default_max_turns: u32,
+) -> Result<PlannedGoalArtifact, String> {
     if req.goal.trim().is_empty() {
         return Err("goal must not be empty".into());
     }
@@ -557,7 +578,11 @@ pub async fn plan_goal_into_graph(
                         autonomy: req.autonomy,
                         tasks: drafts,
                     };
-                    if let Ok(graph) = compile_swarm_request(swarm_req) {
+                    if let Ok(graph) = compile_swarm_request_with_defaults(
+                        swarm_req,
+                        default_budget,
+                        default_max_turns,
+                    ) {
                         return Ok(PlannedGoalArtifact {
                             graph,
                             planner_mode: format!("live_llm:{}", resp.model),
@@ -576,7 +601,8 @@ pub async fn plan_goal_into_graph(
         autonomy: req.autonomy,
         tasks: drafts,
     };
-    let graph = compile_swarm_request(swarm_req).map_err(|e| e.to_string())?;
+    let graph = compile_swarm_request_with_defaults(swarm_req, default_budget, default_max_turns)
+        .map_err(|e| e.to_string())?;
     Ok(PlannedGoalArtifact {
         graph,
         planner_mode: "deterministic_fallback".into(),

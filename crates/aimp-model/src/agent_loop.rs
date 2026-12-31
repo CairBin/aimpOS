@@ -140,12 +140,20 @@ impl AgenticCodingWorker {
         } else {
             "unix (sh -c)"
         };
-        let limit = max_turns.clamp(1, 20);
+        let limit = if max_turns == 0 {
+            None
+        } else {
+            Some(max_turns.clamp(1, 1_000))
+        };
+        let turn_budget_line = match limit {
+            Some(n) => format!("{n} turns total (you MUST call `finish` before running out of turns)"),
+            None => "unlimited (progress-guarded; call `finish` immediately once verification succeeds)".to_string(),
+        };
         let tool_protocol = format!(
             "{system_prompt}\n\n\
             You are an autonomous AIMP Coding Worker operating inside an isolated workspace.\n\
             Runtime OS/Shell: {host_shell}.\n\
-            Turn Budget: {limit} turns total (you MUST call `finish` before running out of turns).\n\
+            Turn Budget: {turn_budget_line}.\n\
             On EVERY turn, respond ONLY with a single raw JSON object (no extra prose) matching ONE tool:\n\
             1) {{\"tool\":\"list_files\",\"path\":\".\"}}\n\
             2) {{\"tool\":\"read_file\",\"path\":\"relative/file.rs\"}}\n\
@@ -162,7 +170,21 @@ impl AgenticCodingWorker {
             ChatMessage::user(user_prompt),
         ];
 
-        for turn in 1..=limit {
+        let mut stall_turns: u32 = 0;
+        let mut escalated_for_stall = false;
+        let mut last_read_action: Option<String> = None;
+        let mut last_cmd_failure: Option<String> = None;
+
+        let mut turn: u32 = 0;
+        loop {
+            turn = turn.saturating_add(1);
+            if let Some(max_t) = limit {
+                if turn > max_t {
+                    return Err(ModelError::Terminated(format!(
+                        "coding agent reached max_turns ({max_t}) without finishing"
+                    )));
+                }
+            }
             let outcome = self
                 .router
                 .execute_with_escalation(
@@ -198,10 +220,28 @@ impl AgenticCodingWorker {
             messages.push(ChatMessage::assistant(raw_reply.clone()));
 
             let json_str = extract_json_object(&raw_reply);
+            let mut made_progress = false;
             let action: AgentAction = match serde_json::from_str(json_str) {
                 Ok(act) => act,
                 Err(err) => {
                     transcript.push(format!("turn {turn}: malformed JSON ({err})"));
+                    stall_turns += 1;
+                    if stall_turns >= 3 {
+                        if !escalated_for_stall && ctx.allow_escalation {
+                            if let Some(next_tier) = active_tier.escalate() {
+                                active_tier = next_tier;
+                                escalated_for_stall = true;
+                                stall_turns = 0;
+                                messages.push(ChatMessage::user(format!(
+                                    "Escalated to {next_tier:?} after repeated malformed tool responses. Respond ONLY with one valid JSON tool object."
+                                )));
+                                continue;
+                            }
+                        }
+                        return Err(ModelError::Terminated(format!(
+                            "stall detected: {stall_turns} consecutive turns without progress (malformed tool JSON)"
+                        )));
+                    }
                     messages.push(ChatMessage::user(format!(
                         "Tool parse error: {err}. Respond ONLY with a single valid JSON object for one of: list_files, read_file, write_file, delete_file, run_command, finish."
                     )));
@@ -212,6 +252,11 @@ impl AgenticCodingWorker {
             match action {
                 AgentAction::ListFiles { path } => {
                     let rel = path.as_deref().unwrap_or(".");
+                    let read_key = format!("list:{rel}");
+                    if last_read_action.as_deref() != Some(read_key.as_str()) {
+                        made_progress = true;
+                        last_read_action = Some(read_key);
+                    }
                     let obs = match resolve_scoped_path(workdir, rel) {
                         Ok(dir) => match std::fs::read_dir(&dir) {
                             Ok(entries) => {
@@ -233,6 +278,11 @@ impl AgenticCodingWorker {
                     messages.push(ChatMessage::user(obs));
                 }
                 AgentAction::ReadFile { path } => {
+                    let read_key = format!("read:{path}");
+                    if last_read_action.as_deref() != Some(read_key.as_str()) {
+                        made_progress = true;
+                        last_read_action = Some(read_key);
+                    }
                     let obs = match resolve_scoped_path(workdir, &path) {
                         Ok(full) => match tokio::fs::read_to_string(&full).await {
                             Ok(data) => {
@@ -275,12 +325,22 @@ impl AgenticCodingWorker {
 
                     match verdict {
                         SupervisionVerdict::Approve { reason, .. } => {
+                            let unchanged = tokio::fs::read_to_string(&full)
+                                .await
+                                .ok()
+                                .as_deref()
+                                == Some(content.as_str());
                             if let Some(parent) = full.parent() {
                                 tokio::fs::create_dir_all(parent).await?;
                             }
                             tokio::fs::write(&full, &content).await?;
                             if !written_files.contains(&path) {
                                 written_files.push(path.clone());
+                            }
+                            if !unchanged {
+                                made_progress = true;
+                                last_read_action = None;
+                                last_cmd_failure = None;
                             }
                             transcript.push(format!(
                                 "turn {turn}: write_file({path}) APPROVED ({reason})"
@@ -357,6 +417,9 @@ impl AgenticCodingWorker {
                             let obs = match tokio::fs::remove_file(&full).await {
                                 Ok(()) => {
                                     written_files.retain(|f| f != &path);
+                                    made_progress = true;
+                                    last_read_action = None;
+                                    last_cmd_failure = None;
                                     format!("Deleted `{path}` (supervisor approved: {reason}).")
                                 }
                                 Err(e) => format!("Failed to delete `{path}`: {e}"),
@@ -419,6 +482,18 @@ impl AgenticCodingWorker {
                         SupervisionVerdict::Approve { reason, .. } => {
                             let obs = match executor.run_command(&command, workdir).await {
                                 Ok((code, stdout, stderr)) => {
+                                    if code == 0 {
+                                        made_progress = true;
+                                        last_cmd_failure = None;
+                                    } else {
+                                        let err_sig: String =
+                                            stderr.trim().chars().take(240).collect();
+                                        let fp = format!("{command}::{code}::{err_sig}");
+                                        if last_cmd_failure.as_deref() != Some(fp.as_str()) {
+                                            made_progress = true;
+                                            last_cmd_failure = Some(fp);
+                                        }
+                                    }
                                     let out_clip: String = stdout.chars().take(3000).collect();
                                     let err_clip: String = stderr.chars().take(1500).collect();
                                     format!(
@@ -430,10 +505,16 @@ impl AgenticCodingWorker {
                             transcript.push(format!(
                                 "turn {turn}: run_command(`{command}`) APPROVED ({reason})"
                             ));
-                            let remaining = limit.saturating_sub(turn);
-                            messages.push(ChatMessage::user(format!(
-                                "{obs}\n[Turn {turn}/{limit} completed; {remaining} turns remaining. If task is complete, call `finish` next.]"
-                            )));
+                            let turn_note = match limit {
+                                Some(max_t) => {
+                                    let remaining = max_t.saturating_sub(turn);
+                                    format!("[Turn {turn}/{max_t} completed; {remaining} turns remaining. If task is complete, call `finish` next.]")
+                                }
+                                None => format!(
+                                    "[Turn {turn} completed (unlimited turn budget). If task is complete, call `finish` next.]"
+                                ),
+                            };
+                            messages.push(ChatMessage::user(format!("{obs}\n{turn_note}")));
                         }
                         SupervisionVerdict::Reject { reason, feedback } => {
                             transcript.push(format!(
@@ -542,11 +623,32 @@ impl AgenticCodingWorker {
                     }
                 }
             }
-        }
 
-        Err(ModelError::Terminated(format!(
-            "coding agent reached max_turns ({limit}) without finishing"
-        )))
+            if made_progress {
+                stall_turns = 0;
+            } else {
+                stall_turns += 1;
+                if stall_turns >= 3 {
+                    if !escalated_for_stall && ctx.allow_escalation {
+                        if let Some(next_tier) = active_tier.escalate() {
+                            active_tier = next_tier;
+                            escalated_for_stall = true;
+                            stall_turns = 0;
+                            transcript.push(format!(
+                                "turn {turn}: stall detected; escalating to {next_tier:?}"
+                            ));
+                            messages.push(ChatMessage::user(format!(
+                                "Stall detected: 3 consecutive turns without file edits or new test progress. Escalated to {next_tier:?}; change strategy and make concrete progress or call `finish`."
+                            )));
+                            continue;
+                        }
+                    }
+                    return Err(ModelError::Terminated(format!(
+                        "stall detected: {stall_turns} consecutive turns without progress"
+                    )));
+                }
+            }
+        }
     }
 }
 
@@ -657,5 +759,101 @@ mod tests {
         assert!(resolve_scoped_path(root, "src/lib.rs").is_ok());
         assert!(resolve_scoped_path(root, "../secret.txt").is_err());
         assert!(resolve_scoped_path(root, "/etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn coding_worker_terminates_stalled_loop_even_with_zero_token_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockLlmProvider::new("mock-stall", |_req| {
+            // Repeats the exact same list_files call forever without making edits.
+            Ok(r#"{"tool":"list_files","path":"."}"#.into())
+        }));
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Strong,
+            model_name: "deepseek-v4-pro".into(),
+            provider: mock,
+            max_rpm: 60,
+        });
+
+        let worker = AgenticCodingWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-stall".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Strong,
+            allow_escalation: true,
+            workdir: Some(tmp.path().display().to_string()),
+            max_tokens_budget: 0,
+        };
+
+        let err = worker
+            .run(
+                &ctx,
+                tmp.path(),
+                "Write clean Rust.",
+                "Loop forever",
+                &BTreeMap::new(),
+                12,
+                Arc::new(FakeExec),
+                Arc::new(PolicyLikeSupervisor),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stall detected"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_worker_unlimited_turns_exceeds_20_when_making_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_clone = step.clone();
+        let mock = Arc::new(MockLlmProvider::new("mock-unlimited-turns", move |_req| {
+            let n = step_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 22 {
+                Ok(format!(
+                    r#"{{"tool":"write_file","path":"step_{n}.txt","content":"v{n}"}}"#
+                ))
+            } else {
+                Ok(r#"{"tool":"finish","summary":"completed 22 progressive file writes"}"#.into())
+            }
+        }));
+        let router = ModelRouter::new();
+        router.register(TierEndpoint {
+            tier: ModelTier::Strong,
+            model_name: "deepseek-v4-pro".into(),
+            provider: mock,
+            max_rpm: 120,
+        });
+
+        let worker = AgenticCodingWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-unlimited-turns".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Strong,
+            allow_escalation: false,
+            workdir: Some(tmp.path().display().to_string()),
+            max_tokens_budget: 0,
+        };
+
+        let out = worker
+            .run(
+                &ctx,
+                tmp.path(),
+                "Write progressive files.",
+                "Produce 22 files then finish",
+                &BTreeMap::new(),
+                0, // 0 = unlimited turns
+                Arc::new(FakeExec),
+                Arc::new(PolicyLikeSupervisor),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("completed 22 progressive file writes"));
+        assert_eq!(step.load(Ordering::SeqCst), 23);
     }
 }

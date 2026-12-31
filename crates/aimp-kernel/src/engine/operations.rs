@@ -1,6 +1,6 @@
 //! Local operations policies. Persist changes together with their audit outbox entries.
 use super::{vault, ControlPlaneBackupInfo, KernelEngine, KernelError, SqliteStateStore};
-use aimp_proto::AuditEvent;
+use aimp_proto::{AuditEvent, BudgetLimit};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +15,69 @@ struct Receipt {
     at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskExecutionPolicy {
+    /// Max seconds per task before anti-hang termination (`0` = unlimited).
+    pub max_duration_secs: u64,
+    /// Max tokens per task (`0` = unlimited).
+    pub max_tokens: u64,
+    /// Default max turns for `CodingAgent` tasks (`0` = unlimited; Stall Detector remains active).
+    pub max_turns: u32,
+    /// Repeated identical actions before escalation/termination (`0` = disabled).
+    pub max_repeated_actions: u32,
+    /// Consecutive dangerous-command rejections before termination (`0` = block without terminating).
+    pub max_rejections: u32,
+    /// Tracks whether an admin explicitly saved custom task limits (used to refresh retried tasks).
+    #[serde(default)]
+    pub customized: bool,
+}
+
+impl Default for TaskExecutionPolicy {
+    fn default() -> Self {
+        let budget = BudgetLimit::default();
+        Self {
+            max_duration_secs: budget.max_duration_secs,
+            max_tokens: budget.max_tokens,
+            max_turns: 12,
+            max_repeated_actions: budget.max_repeated_actions,
+            max_rejections: budget.max_rejections,
+            customized: false,
+        }
+    }
+}
+
+impl TaskExecutionPolicy {
+    pub fn to_budget_limit(&self) -> BudgetLimit {
+        BudgetLimit {
+            max_tokens: self.max_tokens,
+            max_duration_secs: self.max_duration_secs,
+            max_repeated_actions: self.max_repeated_actions,
+            max_rejections: self.max_rejections,
+            ..BudgetLimit::default()
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.max_duration_secs > 604_800 {
+            return Err("单任务防卡死超时须为 0（无上限）或 1–604800 秒（7 天）".into());
+        }
+        if self.max_tokens > 100_000_000 {
+            return Err("单任务 Token 上限须为 0（无上限）或不超过 100,000,000".into());
+        }
+        if self.max_turns > 1_000 {
+            return Err("CodingAgent 最大轮次须为 0（无上限）或 1–1000 轮".into());
+        }
+        if self.max_repeated_actions > 100 {
+            return Err("重复动作熔断阈值须为 0（关闭）或 1–100 次".into());
+        }
+        if self.max_rejections > 100 {
+            return Err("安全拒绝熔断阈值须为 0（仅拦截）或 1–100 次".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Policy {
     revision: Uuid,
@@ -22,6 +85,8 @@ struct Policy {
     keep_last: usize,
     worker_version: Option<String>,
     history: Vec<Receipt>,
+    #[serde(default)]
+    task_limits: TaskExecutionPolicy,
 }
 
 impl Default for Policy {
@@ -32,6 +97,7 @@ impl Default for Policy {
             keep_last: 7,
             worker_version: None,
             history: vec![],
+            task_limits: TaskExecutionPolicy::default(),
         }
     }
 }
@@ -48,6 +114,7 @@ impl Policy {
                 return Err("仅接受正式发布的三段版本号".into());
             }
         }
+        self.task_limits.validate()?;
         Ok(())
     }
     fn next(&self) -> Option<DateTime<Utc>> {
@@ -96,9 +163,28 @@ pub(crate) enum Change {
         revision: Uuid,
         version: String,
     },
+    TaskLimits {
+        revision: Uuid,
+        max_duration_secs: u64,
+        max_tokens: u64,
+        max_turns: u32,
+        max_repeated_actions: u32,
+        max_rejections: u32,
+    },
 }
 
 impl KernelEngine {
+    pub fn task_execution_policy(&self) -> TaskExecutionPolicy {
+        self.inner
+            .operations
+            .state
+            .lock()
+            .unwrap()
+            .policy
+            .task_limits
+            .clone()
+    }
+
     pub(crate) fn operations_view(&self) -> Value {
         let state = self.inner.operations.state.lock().unwrap();
         let p = &state.policy;
@@ -108,11 +194,29 @@ impl KernelEngine {
                 .as_ref()
                 .map_or(d, |(at, _)| d.max(*at + Duration::minutes(5)))
         });
-        json!({"revision":p.revision,"worker_version":p.worker_version, "kernel_version":env!("CARGO_PKG_VERSION"),
-            "backup":{"enabled":p.interval_hours.is_some(),"interval_hours":p.interval_hours.unwrap_or(24),
-            "keep_last":p.keep_last,"key_ready":vault::key().is_ok(),"retained":p.history.len(),
-            "last_success":p.history.first().map(|r|r.at),"next_run":next,
-            "last_error":state.failure.as_ref().map(|(_,e)|e), "running":self.inner.operations.auto.try_lock().is_err()}})
+        json!({
+            "revision": p.revision,
+            "worker_version": p.worker_version,
+            "kernel_version": env!("CARGO_PKG_VERSION"),
+            "task_limits": {
+                "max_duration_secs": p.task_limits.max_duration_secs,
+                "max_tokens": p.task_limits.max_tokens,
+                "max_turns": p.task_limits.max_turns,
+                "max_repeated_actions": p.task_limits.max_repeated_actions,
+                "max_rejections": p.task_limits.max_rejections,
+            },
+            "backup": {
+                "enabled": p.interval_hours.is_some(),
+                "interval_hours": p.interval_hours.unwrap_or(24),
+                "keep_last": p.keep_last,
+                "key_ready": vault::key().is_ok(),
+                "retained": p.history.len(),
+                "last_success": p.history.first().map(|r| r.at),
+                "next_run": next,
+                "last_error": state.failure.as_ref().map(|(_, e)| e),
+                "running": self.inner.operations.auto.try_lock().is_err()
+            }
+        })
     }
     fn save_policy(&self, p: &Policy, actor: &str, summary: String) -> Result<(), KernelError> {
         let raw = serde_json::to_string(p).map_err(crate::StoreError::from)?;
@@ -157,6 +261,30 @@ impl KernelEngine {
                 let v = version.trim();
                 next.worker_version = (!v.is_empty()).then(|| v.to_owned());
                 (revision, format!("worker version={v}"), false)
+            }
+            Change::TaskLimits {
+                revision,
+                max_duration_secs,
+                max_tokens,
+                max_turns,
+                max_repeated_actions,
+                max_rejections,
+            } => {
+                next.task_limits = TaskExecutionPolicy {
+                    max_duration_secs,
+                    max_tokens,
+                    max_turns,
+                    max_repeated_actions,
+                    max_rejections,
+                    customized: true,
+                };
+                (
+                    revision,
+                    format!(
+                        "task_limits max_duration_secs={max_duration_secs} max_tokens={max_tokens} max_turns={max_turns} max_repeated_actions={max_repeated_actions} max_rejections={max_rejections}"
+                    ),
+                    false,
+                )
             }
         };
         if revision != next.revision {
@@ -403,5 +531,157 @@ mod tests {
             KernelEngine::from_store(db, AuditLedger::in_memory(), None, "mock").unwrap();
         assert_eq!(restored.operations_view()["backup"]["interval_hours"], 2);
         assert!(!restored.automatic_backup_due());
+    }
+
+    #[test]
+    fn task_limits_support_unlimited_zero_and_persist_across_restarts() {
+        let db = SqliteStateStore::in_memory().unwrap();
+        let engine =
+            KernelEngine::from_store(db.clone(), AuditLedger::in_memory(), None, "mock").unwrap();
+
+        let initial = engine.operations_view();
+        assert_eq!(initial["task_limits"]["max_duration_secs"], 1800);
+        assert_eq!(initial["task_limits"]["max_tokens"], 0);
+        assert_eq!(initial["task_limits"]["max_turns"], 12);
+        let rev: Uuid = serde_json::from_value(initial["revision"].clone()).unwrap();
+
+        // Update all guardrails to unlimited (0).
+        engine
+            .change_operations(
+                Change::TaskLimits {
+                    revision: rev,
+                    max_duration_secs: 0,
+                    max_tokens: 0,
+                    max_turns: 0,
+                    max_repeated_actions: 0,
+                    max_rejections: 0,
+                },
+                "admin",
+            )
+            .unwrap();
+
+        let updated = engine.task_execution_policy();
+        assert_eq!(updated.max_duration_secs, 0);
+        assert_eq!(updated.max_tokens, 0);
+        assert_eq!(updated.max_turns, 0);
+        assert_eq!(updated.max_repeated_actions, 0);
+        assert_eq!(updated.max_rejections, 0);
+        assert!(updated.customized);
+
+        // Stale revision must be rejected.
+        assert!(engine
+            .change_operations(
+                Change::TaskLimits {
+                    revision: rev,
+                    max_duration_secs: 600,
+                    max_tokens: 0,
+                    max_turns: 12,
+                    max_repeated_actions: 3,
+                    max_rejections: 3,
+                },
+                "admin",
+            )
+            .is_err());
+
+        // Reloading from SQLite restores persisted unlimited task limits.
+        let restored =
+            KernelEngine::from_store(db, AuditLedger::in_memory(), None, "mock").unwrap();
+        let restored_limits = restored.task_execution_policy();
+        assert_eq!(restored_limits, updated);
+        assert_eq!(restored.operations_view()["task_limits"]["max_duration_secs"], 0);
+        assert_eq!(restored.operations_view()["task_limits"]["max_turns"], 0);
+    }
+
+    #[tokio::test]
+    async fn custom_unlimited_task_limits_flow_into_planned_goals_and_resumed_tasks() {
+        let db = SqliteStateStore::in_memory().unwrap();
+        let engine =
+            KernelEngine::from_store(db, AuditLedger::in_memory(), None, "mock").unwrap();
+
+        // First plan a goal under default limits (1800s, 12 turns).
+        let first = engine
+            .plan_and_run_goal(crate::GoalPlanRequest {
+                goal: "Build modular demo".into(),
+                title: Some("first".into()),
+                autonomy: aimp_proto::AutonomyMode::FullAuto,
+                max_squads: Some(2),
+                workspace_dir: Some("C:/tmp/demo".into()),
+                auto_dispatch: true,
+            })
+            .await
+            .unwrap();
+        let first_pid = first.processes[0].process_id;
+        let orig_unit = engine
+            .inner
+            .task_units
+            .read()
+            .unwrap()
+            .get(&first_pid)
+            .cloned()
+            .unwrap();
+        assert_eq!(orig_unit.budget.max_duration_secs, 1800);
+
+        // Simulate failure then switch policy to unlimited (0).
+        engine
+            .kill_process(first_pid, "duration budget exceeded")
+            .unwrap();
+        let rev: Uuid =
+            serde_json::from_value(engine.operations_view()["revision"].clone()).unwrap();
+        engine
+            .change_operations(
+                Change::TaskLimits {
+                    revision: rev,
+                    max_duration_secs: 0,
+                    max_tokens: 0,
+                    max_turns: 0,
+                    max_repeated_actions: 0,
+                    max_rejections: 0,
+                },
+                "admin",
+            )
+            .unwrap();
+
+        // 1. Retrying the previously killed task inherits unlimited budget & turns.
+        engine.resume_process(first_pid).unwrap();
+        let resumed_unit = engine
+            .inner
+            .task_units
+            .read()
+            .unwrap()
+            .get(&first_pid)
+            .cloned()
+            .unwrap();
+        assert_eq!(resumed_unit.budget.max_duration_secs, 0);
+        assert_eq!(resumed_unit.budget.max_tokens, 0);
+        if let aimp_proto::WorkerKind::CodingAgent { max_turns, .. } = resumed_unit.worker {
+            assert_eq!(max_turns, 0);
+        }
+
+        // 2. Newly planned goals automatically inherit unlimited budget & turns.
+        let second = engine
+            .plan_and_run_goal(crate::GoalPlanRequest {
+                goal: "Build second modular demo".into(),
+                title: Some("second".into()),
+                autonomy: aimp_proto::AutonomyMode::FullAuto,
+                max_squads: Some(2),
+                workspace_dir: Some("C:/tmp/demo2".into()),
+                auto_dispatch: true,
+            })
+            .await
+            .unwrap();
+        let second_unit = engine
+            .inner
+            .task_units
+            .read()
+            .unwrap()
+            .get(&second.processes[0].process_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(second_unit.budget.max_duration_secs, 0);
+        assert_eq!(second_unit.budget.max_repeated_actions, 0);
+        assert_eq!(second_unit.budget.max_rejections, 0);
+        if let aimp_proto::WorkerKind::CodingAgent { max_turns, .. } = second_unit.worker {
+            assert_eq!(max_turns, 0);
+        }
     }
 }

@@ -65,7 +65,7 @@ export const Layout: React.FC = () => {
     ...(auth?.role === 'admin' ? [{ to: '/accounts', label: '用户与用户组', icon: Users }] : []),
     { to: '/models', label: '模型管理', icon: Cpu },
     { to: '/cluster', label: supervisor ? '计算节点' : '节点运维', icon: Boxes, badge: overview?.nodes_online },
-    { to: '/automation', label: '定时与通知', icon: Bell },
+    { to: '/automation', label: '策略与定时', icon: Bell },
     { to: '/storage', label: '存储与备份', icon: Database },
     { to: '/audit', label: '审计中心', icon: ScrollText },
   ];
@@ -84,7 +84,7 @@ export const Layout: React.FC = () => {
     '/accounts': '用户与用户组管理',
     '/models': '模型管理中心',
     '/cluster': supervisor ? '计算节点' : '节点运维与部署向导',
-    '/automation': '7×24 定时自治与通知',
+    '/automation': '执行护栏、定时自治与通知',
     '/storage': '对象存储、NAS 对账与备份',
     '/audit': '系统管理审计中心',
   };

@@ -13,7 +13,7 @@ use crate::engine::{
 use crate::milestone::MilestoneStartRequest;
 use crate::planner::GoalPlanRequest;
 use crate::scheduler::CreateScheduleRequest;
-use crate::swarm::{compile_swarm_request, SwarmCompileRequest};
+use crate::swarm::{compile_swarm_request_with_defaults, SwarmCompileRequest};
 use aimp_proto::{KernelToNode, NodeToKernel, SupervisionVerdict, TaskGraph};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path, Query, Request, State};
@@ -910,7 +910,12 @@ async fn swarm_compile_submit(
     Extension(engine): Extension<KernelEngine>,
     Json(req): Json<SwarmCompileRequest>,
 ) -> impl IntoResponse {
-    let graph = match compile_swarm_request(req) {
+    let exec_policy = engine.task_execution_policy();
+    let graph = match compile_swarm_request_with_defaults(
+        req,
+        &exec_policy.to_budget_limit(),
+        exec_policy.max_turns,
+    ) {
         Ok(g) => g,
         Err(err) => {
             return (

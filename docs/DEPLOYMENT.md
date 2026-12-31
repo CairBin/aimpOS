@@ -752,7 +752,8 @@ aimp node join --config aimp-worker.toml --kernel ws://192.168.1.10:7070/ws/node
 
 - 负载曲线按会话保留最近 60 次采样，每秒最多记录一次。断线或重启后曲线重新开始。槽位以 Worker 上报和 Kernel 已分配数量的较大者为准。图中空位不保证满足特定任务的全部要求。
 - CPU 和内存来自 Worker 所在系统。macOS 可用内存按空闲页与非活跃页合计估算。容器可能看到宿主机级数据。配置 `[node].gpu_count` 大于 0 时，Worker 约每 10 秒尝试调用本地 `nvidia-smi` 读取可见 GPU 平均利用率，超时或不可用时显示未上报。GPU 数量仍需自行配置。
-- 在“定时与通知”启用自动通知和“推送节点离线告警”，或设置 `[notifications].notify_on_node_offline = true` 并配置 Webhook。默认关闭。正常派发的独立节点失去最后一个连接，内核判离线 10 秒后仍未重连才会推送 `node_offline`。短暂重连、维护和停用会静默。发生心跳超时时，10 秒从超时判定后开始计算。
+- 在“策略与定时”启用自动通知和“推送节点离线告警”，或设置 `[notifications].notify_on_node_offline = true` 并配置 Webhook。默认关闭。正常派发的独立节点失去最后一个连接，内核判离线 10 秒后仍未重连才会推送 `node_offline`。短暂重连、维护和停用会静默。发生心跳超时时，10 秒从超时判定后开始计算。
+- **单任务执行护栏与防卡死策略（UI 可配、支持无上限）**：管理员可在 Web **策略与定时**（`#/automation`）顶部直接配置 `单任务防卡死超时`（默认 30 分钟，含 `verify_commands` 超时）、`单任务 Token 上限`（默认无上限 `0`）、`CodingAgent 最大轮次`（默认 12 轮）、`重复动作熔断阈值`（默认 3 次）与 `安全拒绝熔断阈值`（默认 3 次）。所有限额均支持勾选 **无上限（`0`）**，通过 `/api/v1/admin/operations` 持久化到 SQLite `meta.operations_v1` 并写入审计链；保存后无需重启 Kernel，自动作用于后续新派发任务以及失败任务的「重试」。即便设为全无上限，CodingAgent 内部的无进展停滞检测器仍会在连续 3 轮无实质代码或错误推进时自动升级模型或止损。
 - 意外离线时，非审批进程重新寻找符合条件的节点，断线审批仍需人工处理。切换维护模式不会迁移运行中的进程。重新派发可能重复执行已有外部副作用的任务，执行端应支持幂等。
 - 仅受保护的管理员可读写 `/api/v1/admin/nodes`。POST 提交 GET 返回的 `revision`、节点 `name` 和 `action`（`register`、`rotate`、`set_mode`）。切换模式时提供 `mode`（`active`、`maintenance`、`disabled`）。并发修改冲突返回 HTTP 409。SQLite 的 `meta.node_registry_v1` 存储策略与令牌摘要，操作写入 `node_policy_changed` 审计记录。迁移 Kernel 时应同时迁移一致的状态库，恢复旧备份后复核授权并轮换凭据。
 

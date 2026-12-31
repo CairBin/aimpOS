@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bell, CalendarClock, Play, Plus, Send, Trash2 } from 'lucide-react';
 import { apiFetch, apiJson, fmtDateTime } from '../api/client';
+import { TaskLimitsPanel } from '../components/TaskLimitsPanel';
 import { useAimp } from '../context/AimpContext';
 import type { NotificationConfigView, ScheduledJob } from '../types';
 
@@ -107,7 +108,9 @@ export const AutomationPage: React.FC = () => {
   };
 
   return (
-    <div className="grid gap-5 lg:grid-cols-2">
+    <div className="space-y-5">
+      <TaskLimitsPanel />
+      <div className="grid gap-5 lg:grid-cols-2">
       {/* 7x24 Schedules */}
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
         <div>
@@ -305,6 +308,7 @@ export const AutomationPage: React.FC = () => {
           </div>
         </form>
       </section>
+      </div>
     </div>
   );
 };

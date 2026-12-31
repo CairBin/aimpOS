@@ -1432,8 +1432,18 @@ async fn run_worker(
                         workdir: handle.workdir.clone(),
                         env: BTreeMap::new(),
                     };
-                    let timeout = Duration::from_secs(task.budget.max_duration_secs.clamp(15, 300));
-                    match tokio::time::timeout(timeout, rt.exec_thread(&handle, &exec_spec)).await {
+                    let exec_res = match verify_command_timeout(task.budget.max_duration_secs) {
+                        Some(timeout) => {
+                            match tokio::time::timeout(timeout, rt.exec_thread(&handle, &exec_spec))
+                                .await
+                            {
+                                Ok(res) => Ok(res),
+                                Err(_) => Err(timeout.as_secs()),
+                            }
+                        }
+                        None => Ok(rt.exec_thread(&handle, &exec_spec).await),
+                    };
+                    match exec_res {
                         Ok(Ok(out)) if out.exit_code == 0 => {
                             passed_cmds.push(cmd.clone());
                             let _ = tx.send(NodeToKernel::ProcessLog {
@@ -1463,10 +1473,9 @@ async fn run_worker(
                             ));
                             break;
                         }
-                        Err(_) => {
+                        Err(timeout_secs) => {
                             verify_failure = Some(format!(
-                                "Verification command `{cmd}` timed out after {}s",
-                                timeout.as_secs()
+                                "Verification command `{cmd}` timed out after {timeout_secs}s"
                             ));
                             break;
                         }
@@ -1642,6 +1651,14 @@ async fn run_worker(
         };
 
     (final_result, returned_patch, captured_artifact_files)
+}
+
+fn verify_command_timeout(max_duration_secs: u64) -> Option<Duration> {
+    if max_duration_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(max_duration_secs.max(15)))
+    }
 }
 
 #[cfg(test)]
@@ -2955,5 +2972,12 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = nh.await;
+    }
+
+    #[test]
+    fn verify_command_timeout_respects_unlimited_and_long_budgets() {
+        assert_eq!(verify_command_timeout(0), None);
+        assert_eq!(verify_command_timeout(5), Some(Duration::from_secs(15)));
+        assert_eq!(verify_command_timeout(1800), Some(Duration::from_secs(1800)));
     }
 }

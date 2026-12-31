@@ -96,6 +96,16 @@ fn default_runtime() -> RuntimeKind {
 /// Compiles a high-level Swarm / external Agent task specification into a validated
 /// `TaskGraph` IR ready for OS kernel scheduling.
 pub fn compile_swarm_request(req: SwarmCompileRequest) -> Result<TaskGraph, IrValidationError> {
+    compile_swarm_request_with_defaults(req, &BudgetLimit::default(), 12)
+}
+
+/// Compiles a Swarm request using operator-configured default execution budgets and turn limits
+/// whenever individual drafts do not specify explicit overrides.
+pub fn compile_swarm_request_with_defaults(
+    req: SwarmCompileRequest,
+    default_budget: &BudgetLimit,
+    default_max_turns: u32,
+) -> Result<TaskGraph, IrValidationError> {
     let mut units = Vec::with_capacity(req.tasks.len());
 
     for draft in req.tasks {
@@ -137,7 +147,7 @@ pub fn compile_swarm_request(req: SwarmCompileRequest) -> Result<TaskGraph, IrVa
                     .system_prompt
                     .unwrap_or_else(|| "You are an autonomous AIMP coding engineer.".to_string()),
                 prompt: draft.prompt.unwrap_or_else(|| draft.description.clone()),
-                max_turns: draft.max_turns.unwrap_or(8),
+                max_turns: draft.max_turns.unwrap_or(default_max_turns),
             }
         } else if let Some(command) = draft.command {
             WorkerKind::ShellCommand { command }
@@ -181,7 +191,7 @@ pub fn compile_swarm_request(req: SwarmCompileRequest) -> Result<TaskGraph, IrVa
             None
         };
 
-        let mut budget = BudgetLimit::default();
+        let mut budget = default_budget.clone();
         if let Some(mt) = draft.max_tokens {
             budget.max_tokens = mt;
         }
