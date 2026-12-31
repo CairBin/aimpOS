@@ -5,7 +5,10 @@ use aimp_kernel::{
     verify_backup_archive_bytes, AuthPolicy, DoctorCheck, DoctorStatus, KernelEngine,
     RuntimeBenchRequest,
 };
-use aimp_mcp::{HttpKernelClient, McpServer};
+use aimp_mcp::{
+    default_connection_file_path, load_saved_connection, HttpKernelClient, McpServer,
+    DEFAULT_KERNEL_URL,
+};
 use aimp_model::{
     fetch_provider_balances, mask_secret, AimpConfig, BalanceStatus, ChatMessage, CliPtyWorker,
     MockLlmProvider, ModelRouter, TierEndpoint, WorkerContext, EXAMPLE_CONFIG_TOML,
@@ -196,8 +199,9 @@ enum McpAction {
         /// Select one [[kernel.supervisors]] entry from --config (only its token_env is used).
         #[arg(long, requires = "config", conflicts_with = "auth_token")]
         supervisor: Option<String>,
-        #[arg(long, default_value = "http://127.0.0.1:7070")]
-        kernel: String,
+        /// Optional Kernel URL override (otherwise uses AIMP_KERNEL_URL, ~/.aimp/mcp-connection.json, or http://127.0.0.1:7070).
+        #[arg(long)]
+        kernel: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -464,6 +468,22 @@ async fn main() -> Result<()> {
                     supervisor,
                 },
         } => {
+            let conn_path = default_connection_file_path();
+            let saved = conn_path
+                .as_deref()
+                .and_then(load_saved_connection)
+                .unwrap_or_default();
+
+            let effective_kernel = kernel
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("AIMP_KERNEL_URL")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .or(saved.kernel_url)
+                .unwrap_or_else(|| DEFAULT_KERNEL_URL.to_string());
+
             // A plugin must never silently acquire administrator rights from a parent directory.
             let tok = if let Some(token) = auth_token {
                 Some(token)
@@ -481,10 +501,17 @@ async fn main() -> Result<()> {
                         .context("missing supervisor environment credential")?,
                 )
             } else {
-                std::env::var("AIMP_SUPERVISOR_TOKEN").ok()
+                std::env::var("AIMP_SUPERVISOR_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or(saved.auth_token)
             };
             let tok = tok.map(|v| v.trim().to_owned());
-            let client = Arc::new(HttpKernelClient::with_token(kernel, tok));
+            let client = Arc::new(HttpKernelClient::with_persistence(
+                effective_kernel,
+                tok,
+                conn_path,
+            ));
             let server = McpServer::new(client);
             server.serve_stdio().await?;
         }

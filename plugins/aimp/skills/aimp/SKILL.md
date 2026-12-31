@@ -15,12 +15,14 @@ Use the `aimp_kernel` MCP server tools whenever the user wants to delegate
 parallel coding, container-isolated builds, or multi-model work from
 Antigravity (`/swarm`, `/run-workflow`, or subagents) to their AIMP cluster.
 
-## Core Tools (16 MCP Tools)
+## Core Tools (16+ MCP Tools)
 
-- **`aimp_open_monitor`**: Opens the interactive 3-tab SEP-1865 MCP App
+- **`aimp_open_monitor`**: Opens the interactive 4-tab SEP-1865 MCP App
   (`ui://aimp/monitor.html`) in Antigravity's side pane or sidebar (`集群总览` /
-  `审批与休眠` / `快捷下发`), with inline approval decisions, one-click
-  `PausedQuota` wake-up, and direct launch into the multi-page Web Workbench.
+  `审批与休眠` / `快捷下发` / `连接设置`), with inline approval decisions,
+  one-click `PausedQuota` wake-up, runtime Kernel URL & Token configuration
+  (persisted locally to `~/.aimp/mcp-connection.json` via an app-only tool that
+  never exposes secrets to the LLM), and direct launch into the Web Workbench.
   Call with `{}` (or `{"refresh_balances": true}`).
 - **`aimp_goal_plan_and_run`**: Submit a natural-language goal to AIMP's `00`
   Master Planner (`autonomy: "full_auto"` by default, optional `workspace_dir`
@@ -68,8 +70,10 @@ account limits.
 The server no longer discovers administrator passwords. Supervisor access is
 limited to owned tasks. Global provider balances and configuration are restricted.
 
-If MCP tool calls fail with connection refused on `http://127.0.0.1:7070`,
-remind the user to start the kernel or run diagnostics:
+If MCP tool calls fail with connection refused or HTTP 401, open the
+**AIMP 集群监视器 → 连接设置** tab in the side pane to configure your Kernel
+URL (e.g. `http://192.168.13.10:7070`) and access token (hot-reloads immediately
+and persists locally to `~/.aimp/mcp-connection.json`), or start a local Kernel:
 
 ```powershell
 aimp doctor --config aimp.toml

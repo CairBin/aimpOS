@@ -1,4 +1,4 @@
-use crate::backend::KernelBackend;
+use crate::backend::{ConnectionUpdate, KernelBackend, McpBackendError};
 use aimp_kernel::{FollowUpRequest, GoalPlanRequest, MilestoneStartRequest, SwarmCompileRequest};
 use aimp_proto::{SupervisionVerdict, TaskGraph};
 use aimp_supervisor::AuditLedger;
@@ -311,6 +311,36 @@ impl<B: KernelBackend> McpServer<B> {
                     }
                 },
                 {
+                    "name": "aimp_configure_connection",
+                    "description": "App-only connection configuration tool used by the AIMP Cluster Monitor side pane to update Kernel URL and access token at runtime and persist to ~/.aimp/mcp-connection.json.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "kernel_url": {
+                                "type": "string",
+                                "description": "Kernel base URL, e.g. http://192.168.13.10:7070"
+                            },
+                            "auth_token": {
+                                "type": "string",
+                                "description": "Supervisor token or admin password (leave omitted/empty to keep existing token)"
+                            },
+                            "clear_token": {
+                                "type": "boolean",
+                                "description": "Clear saved access token"
+                            },
+                            "test_only": {
+                                "type": "boolean",
+                                "description": "Only probe current connection without modifying saved settings"
+                            }
+                        }
+                    },
+                    "_meta": {
+                        "ui": {
+                            "visibility": ["app"]
+                        }
+                    }
+                },
+                {
                     "name": "aimp_audit_trail",
                     "description": "Retrieve and cryptographically verify SHA-256 hash-chained supervisor & kernel audit records.",
                     "inputSchema": {
@@ -488,39 +518,92 @@ impl<B: KernelBackend> McpServer<B> {
                     .get("refresh_balances")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let overview = self
-                    .backend
-                    .overview()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let nodes = self
-                    .backend
-                    .list_nodes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let graphs = self
-                    .backend
-                    .list_graphs(12)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let balances = self
-                    .backend
-                    .provider_balances(refresh)
-                    .await
-                    .unwrap_or_default();
-                let approvals = self
-                    .backend
-                    .list_approvals()
-                    .await
-                    .unwrap_or_default();
-                Ok(json!({
-                    "kernel_url": self.backend.kernel_url(),
-                    "overview": overview,
-                    "nodes": nodes,
-                    "graphs": graphs,
-                    "balances": balances,
-                    "approvals": approvals
-                }))
+                let connection = self.backend.connection_status();
+                let kernel_url = self.backend.kernel_url();
+                match self.backend.overview().await {
+                    Ok(overview) => {
+                        let identity = self.backend.whoami().await.ok();
+                        let nodes = self.backend.list_nodes().await.unwrap_or_default();
+                        let graphs = self.backend.list_graphs(12).await.unwrap_or_default();
+                        let balances = self
+                            .backend
+                            .provider_balances(refresh)
+                            .await
+                            .unwrap_or_default();
+                        let approvals = self.backend.list_approvals().await.unwrap_or_default();
+                        Ok(json!({
+                            "connected": true,
+                            "connection_error": Value::Null,
+                            "connection": connection,
+                            "identity": identity,
+                            "kernel_url": kernel_url,
+                            "overview": overview,
+                            "nodes": nodes,
+                            "graphs": graphs,
+                            "balances": balances,
+                            "approvals": approvals
+                        }))
+                    }
+                    Err(err) => {
+                        let friendly = format_connection_error(&err);
+                        Ok(json!({
+                            "connected": false,
+                            "connection_error": friendly,
+                            "connection": connection,
+                            "identity": Value::Null,
+                            "kernel_url": kernel_url,
+                            "overview": Value::Null,
+                            "nodes": [],
+                            "graphs": [],
+                            "balances": [],
+                            "approvals": []
+                        }))
+                    }
+                }
+            }
+            "aimp_configure_connection" => {
+                let test_only = args
+                    .get("test_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let connection = if test_only {
+                    self.backend.connection_status()
+                } else {
+                    let update = ConnectionUpdate {
+                        kernel_url: args
+                            .get("kernel_url")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        auth_token: args
+                            .get("auth_token")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        clear_token: args
+                            .get("clear_token")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        persist: true,
+                    };
+                    self.backend.update_connection(update)?
+                };
+                match self.backend.whoami().await {
+                    Ok(identity) => {
+                        let role = identity["role"].as_str().unwrap_or("unknown");
+                        let uid = identity["user_id"].as_str().unwrap_or("anonymous");
+                        Ok(json!({
+                            "ok": true,
+                            "message": format!("连接成功 · 当前身份：{uid} ({role})"),
+                            "connection": connection,
+                            "identity": identity
+                        }))
+                    }
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "message": format_connection_error(&err),
+                        "connection": connection,
+                        "identity": Value::Null
+                    })),
+                }
             }
             "aimp_resume_paused_quota" => {
                 let reason = args
@@ -767,6 +850,21 @@ impl<B: KernelBackend> McpServer<B> {
     }
 }
 
+fn format_connection_error(err: &McpBackendError) -> String {
+    match err {
+        McpBackendError::RemoteStatus { status: 401, .. } => {
+            "认证失败 (HTTP 401)：请在「连接设置」填写有效的访问令牌（Supervisor 令牌或管理员口令）。".into()
+        }
+        McpBackendError::RemoteStatus { status: 403, .. } => {
+            "权限不足 (HTTP 403)：当前令牌无权访问该接口，请检查账号权限。".into()
+        }
+        McpBackendError::Http(e) => {
+            format!("无法连接到 Kernel（请检查地址与网络连通性）：{e}")
+        }
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,7 +921,7 @@ mod tests {
             .await
             .unwrap();
         let r2: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 18);
 
         // 4. tools/call -> aimp_compile_and_submit
         let compile_call = json!({
@@ -938,5 +1036,73 @@ mod tests {
 
         drop(agent_in_w);
         srv_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_only_connection_config_hot_reloads_masks_token_and_handles_offline_monitor() {
+        let cfg_path = std::env::temp_dir().join(format!("aimp-mcp-test-{}.json", Uuid::new_v4()));
+
+        // Spin up a real RBAC-protected aimp-kernel HTTP server.
+        let store = SqliteStateStore::in_memory().unwrap();
+        let engine =
+            KernelEngine::from_store(store, AuditLedger::in_memory(), None, "mock").unwrap();
+        let secret = "super-secret-admin-pass-9876";
+        let app = aimp_kernel::build_router_with_auth(engine, Some(secret.to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Start client pointing at an unreachable port without a token.
+        let client = Arc::new(HttpKernelClient::with_persistence(
+            "http://127.0.0.1:1",
+            None,
+            Some(cfg_path.clone()),
+        ));
+        let server = Arc::new(McpServer::new(client));
+
+        // 1. tools/list must hide aimp_configure_connection from the LLM model (`visibility: ["app"]`).
+        let defs = McpServer::<HttpKernelClient>::tool_definitions();
+        let cfg_tool = defs["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "aimp_configure_connection")
+            .unwrap();
+        assert_eq!(cfg_tool["_meta"]["ui"]["visibility"], json!(["app"]));
+
+        // 2. aimp_open_monitor returns connected=false gracefully even when Kernel is unreachable.
+        let offline = server.call_tool("aimp_open_monitor", json!({})).await.unwrap();
+        assert_eq!(offline["connected"], false);
+        assert!(offline["connection_error"].as_str().unwrap().contains("无法连接"));
+
+        // 3. Hot-update URL + token via app-only tool -> connects immediately & never leaks raw secret.
+        let updated = server
+            .call_tool(
+                "aimp_configure_connection",
+                json!({
+                    "kernel_url": format!("http://{addr}"),
+                    "auth_token": secret
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["ok"], true);
+        assert_eq!(updated["connection"]["token_configured"], true);
+        assert_eq!(updated["connection"]["token_masked"], "****9876");
+        assert!(!updated.to_string().contains(secret));
+
+        // 4. Persisted JSON file holds the new settings for next restart.
+        let saved = crate::backend::load_saved_connection(&cfg_path).unwrap();
+        assert_eq!(saved.kernel_url.as_deref(), Some(format!("http://{addr}").as_str()));
+        assert_eq!(saved.auth_token.as_deref(), Some(secret));
+
+        // 5. Subsequent aimp_open_monitor succeeds without restarting the MCP server.
+        let online = server.call_tool("aimp_open_monitor", json!({})).await.unwrap();
+        assert_eq!(online["connected"], true);
+        assert_eq!(online["connection"]["token_masked"], "****9876");
+
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

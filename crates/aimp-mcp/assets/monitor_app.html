@@ -84,7 +84,7 @@
   button:disabled { opacity: 0.5; cursor: wait; }
   .tabs {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 4px;
     background: var(--bg-sub);
     border: 1px solid var(--border);
@@ -201,6 +201,29 @@
     gap: 8px;
     margin-bottom: 10px;
   }
+  .banner.err {
+    background: rgba(220, 38, 38, 0.1);
+    border-color: var(--err);
+  }
+  .field-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+    display: block;
+  }
+  .hint {
+    font-size: 10.5px;
+    color: var(--text-dim);
+    margin-top: 3px;
+    word-break: break-all;
+  }
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
   .status-bar {
     font-size: 11px;
     color: var(--text-muted);
@@ -234,6 +257,7 @@
     <button class="tab active" data-tab="overview" type="button">集群总览</button>
     <button class="tab" data-tab="ops" type="button" id="tab-ops-btn">审批与休眠</button>
     <button class="tab" data-tab="dispatch" type="button">快捷下发</button>
+    <button class="tab" data-tab="settings" type="button" id="tab-settings-btn">连接设置</button>
   </div>
 
   <div id="content">
@@ -253,6 +277,14 @@
   let lastPayload = null;
   let activeTab = 'overview';
   let dispatchMsg = '';
+  let settingsMsg = '';
+  let settingsOk = null;
+  let autoSwitchedOffline = false;
+
+  function setActiveTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.getAttribute('data-tab') === tab));
+  }
 
   function esc(v) {
     return String(v == null ? '' : v)
@@ -319,6 +351,9 @@
       return;
     }
     if (data.kernel_url) lastKernelUrl = data.kernel_url;
+    const connected = data.connected !== false;
+    const conn = data.connection || {};
+    const identity = data.identity || null;
     const ov = data.overview || {};
     const nodes = Array.isArray(data.nodes) ? data.nodes : [];
     const graphs = Array.isArray(data.graphs) ? data.graphs : [];
@@ -326,17 +361,141 @@
     const approvals = Array.isArray(data.approvals) ? data.approvals : [];
     const pausedCnt = ov.paused_quota_processes || 0;
 
+    if (!connected && !autoSwitchedOffline) {
+      autoSwitchedOffline = true;
+      setActiveTab('settings');
+    }
+
     const opsCount = approvals.length + pausedCnt;
     document.getElementById('tab-ops-btn').textContent = opsCount > 0 ? '审批与休眠 (' + opsCount + ')' : '审批与休眠';
+    document.getElementById('tab-settings-btn').textContent = connected ? '连接设置' : '连接设置 (!)';
 
     const dot = document.getElementById('status-dot');
     const hasLow = balances.some(b => b.status === 'low_balance' || b.status === 'depleted');
-    dot.className = 'dot' + (!ov.audit_verified ? ' err' : (hasLow || ov.nodes_online === 0 || opsCount > 0 ? ' warn' : ''));
+    dot.className = 'dot' + (!connected || ov.audit_verified === false ? ' err' : (hasLow || ov.nodes_online === 0 || opsCount > 0 ? ' warn' : ''));
 
-    document.getElementById('meta-storage').textContent = 'Storage: ' + (ov.storage_backend || 'local');
+    document.getElementById('meta-storage').textContent = connected
+      ? 'Storage: ' + (ov.storage_backend || 'local')
+      : '未连接 · ' + (conn.kernel_url || lastKernelUrl);
     document.getElementById('meta-updated').textContent = '已同步 ' + new Date().toLocaleTimeString();
 
+    if (activeTab === 'settings') {
+      const idLabel = identity
+        ? (identity.user_id || 'anonymous') + ' (' + (identity.role || 'unknown') + ')'
+        : (connected ? '已连接' : '未认证 / 未连接');
+      const tokenLabel = conn.token_configured
+        ? '已配置 (' + (conn.token_masked || '****') + ')'
+        : '未配置';
+      const statusPill = connected
+        ? '<span class="pill ok">已连接</span>'
+        : '<span class="pill err">未连接</span>';
+      const errBanner = !connected && data.connection_error
+        ? '<div class="banner err"><span style="font-size:11.5px;word-break:break-word;">' + esc(data.connection_error) + '</span></div>'
+        : '';
+      const feedbackHtml = settingsMsg
+        ? '<div class="status-bar" style="color:' + (settingsOk === true ? 'var(--ok)' : (settingsOk === false ? 'var(--err)' : 'var(--text-muted)')) + ';">' + esc(settingsMsg) + '</div>'
+        : '';
+
+      root.innerHTML =
+        errBanner
+        + '<div class="card" style="display:flex;flex-direction:column;gap:10px;">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">'
+        + '<span class="row-title">AIMP Kernel 连接配置</span>' + statusPill
+        + '</div>'
+        + '<div class="row-sub">当前身份：' + esc(idLabel) + ' · 令牌：' + esc(tokenLabel) + '</div>'
+        + '<div>'
+        + '<label class="field-label" for="cfg-url">Kernel 地址（HTTP/HTTPS）</label>'
+        + '<input id="cfg-url" type="url" value="' + esc(conn.kernel_url || lastKernelUrl.replace(/\/+$/, '')) + '" placeholder="例如 http://192.168.13.10:7070" />'
+        + '<div class="hint">指向树莓派 / NAS / 本机运行的 aimp-kernel Web 端口。</div>'
+        + '</div>'
+        + '<div>'
+        + '<label class="field-label" for="cfg-token">访问令牌（Supervisor 令牌或管理员口令）</label>'
+        + '<input id="cfg-token" type="password" autocomplete="off" placeholder="留空则保留当前已保存令牌；明文绝不回传给模型" />'
+        + '<div class="hint">可在 Kernel 控制台「用户与用户组」页签发 Supervisor 令牌，或填写管理员口令。</div>'
+        + '</div>'
+        + '<div class="btn-row">'
+        + '<button type="button" class="primary" id="btn-cfg-save"' + (conn.writable === false ? ' disabled' : '') + '>保存并测试连接</button>'
+        + '<button type="button" id="btn-cfg-test">仅测试连接</button>'
+        + '<button type="button" class="danger" id="btn-cfg-clear"' + (!conn.token_configured || conn.writable === false ? ' disabled' : '') + '>清空令牌</button>'
+        + '</div>'
+        + feedbackHtml
+        + (conn.config_path ? '<div class="hint">本机持久化路径：<code>' + esc(conn.config_path) + '</code>（重启 Antigravity 后自动生效）</div>' : '')
+        + '</div>';
+
+      const bindAction = (id, fn) => {
+        const el = document.getElementById(id);
+        if (el) el.onclick = fn;
+      };
+      bindAction('btn-cfg-save', async () => {
+        const urlInput = (document.getElementById('cfg-url').value || '').trim();
+        const tokInput = (document.getElementById('cfg-token').value || '').trim();
+        const btn = document.getElementById('btn-cfg-save');
+        btn.disabled = true;
+        btn.textContent = '保存并测试中…';
+        try {
+          const args = { kernel_url: urlInput };
+          if (tokInput) args.auth_token = tokInput;
+          const res = await callTool('aimp_configure_connection', args);
+          const p = extractResultPayload(res);
+          settingsOk = !!(p && p.ok);
+          settingsMsg = (p && p.message) ? p.message : '已保存，正在刷新…';
+          await refreshMonitor(true);
+          if (settingsOk) {
+            setActiveTab('overview');
+            render();
+          }
+        } catch (e) {
+          settingsOk = false;
+          settingsMsg = '保存失败：' + e.message;
+          render();
+        }
+      });
+      bindAction('btn-cfg-test', async () => {
+        const btn = document.getElementById('btn-cfg-test');
+        btn.disabled = true;
+        btn.textContent = '测试中…';
+        try {
+          const res = await callTool('aimp_configure_connection', { test_only: true });
+          const p = extractResultPayload(res);
+          settingsOk = !!(p && p.ok);
+          settingsMsg = (p && p.message) ? p.message : '测试完成';
+          await refreshMonitor(false);
+        } catch (e) {
+          settingsOk = false;
+          settingsMsg = '测试失败：' + e.message;
+          render();
+        }
+      });
+      bindAction('btn-cfg-clear', async () => {
+        const btn = document.getElementById('btn-cfg-clear');
+        btn.disabled = true;
+        try {
+          const res = await callTool('aimp_configure_connection', { clear_token: true });
+          const p = extractResultPayload(res);
+          settingsOk = !!(p && p.ok);
+          settingsMsg = '已清空令牌。' + ((p && p.message) ? ' ' + p.message : '');
+          await refreshMonitor(false);
+        } catch (e) {
+          settingsOk = false;
+          settingsMsg = '清空失败：' + e.message;
+          render();
+        }
+      });
+      return;
+    }
+
     if (activeTab === 'overview') {
+      if (!connected) {
+        root.innerHTML =
+          '<div class="banner err">'
+          + '<span style="font-size:11.5px;word-break:break-word;">' + esc(data.connection_error || '尚未连接到 AIMP Kernel') + '</span>'
+          + '<button type="button" class="primary" id="btn-go-settings">连接设置</button>'
+          + '</div>'
+          + '<div class="empty">请点击右上角「连接设置」填入树莓派 / NAS 的 Kernel 地址与访问令牌，保存后立即生效。</div>';
+        const goBtn = document.getElementById('btn-go-settings');
+        if (goBtn) goBtn.onclick = () => { setActiveTab('settings'); render(); };
+        return;
+      }
       const balHtml = balances.length
         ? balances.map(b => {
             const cls = b.status === 'available' ? 'ok' : (b.status === 'low_balance' ? 'warn' : (b.status === 'depleted' || b.status === 'error' ? 'err' : ''));
@@ -536,8 +695,7 @@
 
   document.querySelectorAll('.tab').forEach(btn => {
     btn.addEventListener('click', () => {
-      activeTab = btn.getAttribute('data-tab') || 'overview';
-      document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+      setActiveTab(btn.getAttribute('data-tab') || 'overview');
       render();
     });
   });
