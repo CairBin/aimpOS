@@ -9,6 +9,7 @@ type TaskLimits = {
   max_turns: number;
   max_repeated_actions: number;
   max_rejections: number;
+  max_retries: number;
 };
 
 type OperationsView = {
@@ -22,6 +23,7 @@ const DEFAULT_LIMITS: TaskLimits = {
   max_turns: 12,
   max_repeated_actions: 3,
   max_rejections: 3,
+  max_retries: 3,
 };
 
 const endpoint = '/api/v1/admin/operations';
@@ -57,6 +59,8 @@ export function TaskLimitsPanel() {
 
   const [rejectionsUnlimited, setRejectionsUnlimited] = useState(false);
   const [rejectionsVal, setRejectionsVal] = useState('3');
+
+  const [retriesVal, setRetriesVal] = useState('3');
 
   const applyLimits = useCallback((lim: TaskLimits) => {
     if (lim.max_duration_secs === 0) {
@@ -104,6 +108,8 @@ export function TaskLimitsPanel() {
       setRejectionsUnlimited(false);
       setRejectionsVal(String(lim.max_rejections));
     }
+
+    setRetriesVal(String(lim.max_retries ?? 3));
   }, []);
 
   const accept = useCallback((view: OperationsView) => {
@@ -154,6 +160,7 @@ export function TaskLimitsPanel() {
   const computedTurns = turnsUnlimited ? 0 : Math.max(0, Math.round(Number(turnsVal) || 0));
   const computedRepeats = repeatsUnlimited ? 0 : Math.max(0, Math.round(Number(repeatsVal) || 0));
   const computedRejections = rejectionsUnlimited ? 0 : Math.max(0, Math.round(Number(rejectionsVal) || 0));
+  const computedRetries = Math.max(0, Math.round(Number(retriesVal) || 0));
 
   const setDurationPreset = (secs: number) => {
     setDirty(true);
@@ -197,6 +204,10 @@ export function TaskLimitsPanel() {
       setProblem('安全拒绝熔断阈值须为 1 至 100，或勾选「无上限」。');
       return;
     }
+    if (computedRetries < 0 || computedRetries > 20) {
+      setProblem('逻辑失败自动重试次数须为 0 至 20 次。');
+      return;
+    }
 
     setBusy(true);
     setProblem('');
@@ -213,6 +224,7 @@ export function TaskLimitsPanel() {
           max_turns: computedTurns,
           max_repeated_actions: computedRepeats,
           max_rejections: computedRejections,
+          max_retries: computedRetries,
         }),
       });
       accept(updated);
@@ -238,7 +250,7 @@ export function TaskLimitsPanel() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-lg bg-slate-100 px-2.5 py-1 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-            超时 {fmtDuration(computedDurationSecs)} · Token {computedTokens === 0 ? '无上限' : computedTokens.toLocaleString()} · 轮次 {computedTurns === 0 ? '无上限' : computedTurns}
+            超时 {fmtDuration(computedDurationSecs)} · Token {computedTokens === 0 ? '无上限' : computedTokens.toLocaleString()} · 轮次 {computedTurns === 0 ? '无上限' : computedTurns} · 自动重试 {computedRetries} 次
           </span>
           <button
             type="button"
@@ -492,34 +504,57 @@ export function TaskLimitsPanel() {
                 </p>
               </div>
 
-              {/* Summary & actions card */}
-              <div className="flex flex-col justify-between gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-3.5 dark:border-slate-700 dark:bg-slate-950/60">
-                <div className="space-y-1 text-[11px] text-slate-500">
-                  <div className="font-semibold text-slate-700 dark:text-slate-200">生效范围与防呆说明</div>
-                  <p>• 立即作用于新建目标、阶段里程碑、v2 迭代及 Swarm 编译提交。</p>
-                  <p>• 失败任务点击「重试」时也会自动刷新为当前最新策略。</p>
-                  <p>• 即使设为全无上限，行为级停滞检测器仍会阻止真正卡死的空转。</p>
+              {/* 6. Auto-retry on non-fatal logical failures */}
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold">逻辑失败自动重试次数</span>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {computedRetries === 0 ? '已关闭' : `最多 ${computedRetries} 次`}
+                  </span>
                 </div>
-                {canWrite && (
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      className="ui-btn"
-                      onClick={resetToDefaults}
-                    >
-                      <RotateCcw className="size-3.5" />
-                      恢复默认
-                    </button>
-                    <button
-                      type="submit"
-                      className="ui-primary"
-                      disabled={!dirty}
-                    >
-                      保存策略
-                    </button>
-                  </div>
-                )}
+                <input
+                  className="ui-input font-mono"
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={retriesVal}
+                  onChange={(e) => {
+                    setRetriesVal(e.target.value);
+                    setDirty(true);
+                    setMessage('');
+                  }}
+                />
+                <p className="text-[11px] text-slate-500">
+                  非致命逻辑/质检/网络错误会自动升档重做，不会立刻拖垮整个项目；安全违规、鉴权错误、硬超时等致命错误仍直接失败。设为 <code>0</code> 关闭自动重试。
+                </p>
               </div>
+            </div>
+
+            {/* Summary & actions bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-3.5 dark:border-slate-700 dark:bg-slate-950/60">
+              <div className="space-y-0.5 text-[11px] text-slate-500">
+                <div className="font-semibold text-slate-700 dark:text-slate-200">生效范围与防呆说明</div>
+                <p>立即作用于新建目标、阶段里程碑、v2 迭代、Swarm 提交及失败任务的「重试」；即使全设为无上限，停滞检测器仍会拦截真正卡死的空转。</p>
+              </div>
+              {canWrite && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="ui-btn"
+                    onClick={resetToDefaults}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    恢复默认
+                  </button>
+                  <button
+                    type="submit"
+                    className="ui-primary"
+                    disabled={!dirty}
+                  >
+                    保存策略
+                  </button>
+                </div>
+              )}
             </div>
           </fieldset>
         </form>

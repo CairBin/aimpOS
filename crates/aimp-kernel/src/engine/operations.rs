@@ -15,6 +15,10 @@ struct Receipt {
     at: DateTime<Utc>,
 }
 
+fn default_max_retries() -> u32 {
+    BudgetLimit::default().max_retries
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskExecutionPolicy {
@@ -28,6 +32,9 @@ pub struct TaskExecutionPolicy {
     pub max_repeated_actions: u32,
     /// Consecutive dangerous-command rejections before termination (`0` = block without terminating).
     pub max_rejections: u32,
+    /// Automatic retry attempts for non-fatal logical/quality failures (`0` = disabled, default 3).
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
     /// Tracks whether an admin explicitly saved custom task limits (used to refresh retried tasks).
     #[serde(default)]
     pub customized: bool,
@@ -42,6 +49,7 @@ impl Default for TaskExecutionPolicy {
             max_turns: 12,
             max_repeated_actions: budget.max_repeated_actions,
             max_rejections: budget.max_rejections,
+            max_retries: budget.max_retries,
             customized: false,
         }
     }
@@ -54,7 +62,7 @@ impl TaskExecutionPolicy {
             max_duration_secs: self.max_duration_secs,
             max_repeated_actions: self.max_repeated_actions,
             max_rejections: self.max_rejections,
-            ..BudgetLimit::default()
+            max_retries: self.max_retries,
         }
     }
 
@@ -73,6 +81,9 @@ impl TaskExecutionPolicy {
         }
         if self.max_rejections > 100 {
             return Err("安全拒绝熔断阈值须为 0（仅拦截）或 1–100 次".into());
+        }
+        if self.max_retries > 20 {
+            return Err("逻辑失败自动重试次数须为 0–20 次".into());
         }
         Ok(())
     }
@@ -170,6 +181,8 @@ pub(crate) enum Change {
         max_turns: u32,
         max_repeated_actions: u32,
         max_rejections: u32,
+        #[serde(default = "default_max_retries")]
+        max_retries: u32,
     },
 }
 
@@ -204,6 +217,7 @@ impl KernelEngine {
                 "max_turns": p.task_limits.max_turns,
                 "max_repeated_actions": p.task_limits.max_repeated_actions,
                 "max_rejections": p.task_limits.max_rejections,
+                "max_retries": p.task_limits.max_retries,
             },
             "backup": {
                 "enabled": p.interval_hours.is_some(),
@@ -269,6 +283,7 @@ impl KernelEngine {
                 max_turns,
                 max_repeated_actions,
                 max_rejections,
+                max_retries,
             } => {
                 next.task_limits = TaskExecutionPolicy {
                     max_duration_secs,
@@ -276,12 +291,13 @@ impl KernelEngine {
                     max_turns,
                     max_repeated_actions,
                     max_rejections,
+                    max_retries,
                     customized: true,
                 };
                 (
                     revision,
                     format!(
-                        "task_limits max_duration_secs={max_duration_secs} max_tokens={max_tokens} max_turns={max_turns} max_repeated_actions={max_repeated_actions} max_rejections={max_rejections}"
+                        "task_limits max_duration_secs={max_duration_secs} max_tokens={max_tokens} max_turns={max_turns} max_repeated_actions={max_repeated_actions} max_rejections={max_rejections} max_retries={max_retries}"
                     ),
                     false,
                 )
@@ -555,6 +571,7 @@ mod tests {
                     max_turns: 0,
                     max_repeated_actions: 0,
                     max_rejections: 0,
+                    max_retries: 5,
                 },
                 "admin",
             )
@@ -566,6 +583,7 @@ mod tests {
         assert_eq!(updated.max_turns, 0);
         assert_eq!(updated.max_repeated_actions, 0);
         assert_eq!(updated.max_rejections, 0);
+        assert_eq!(updated.max_retries, 5);
         assert!(updated.customized);
 
         // Stale revision must be rejected.
@@ -578,6 +596,7 @@ mod tests {
                     max_turns: 12,
                     max_repeated_actions: 3,
                     max_rejections: 3,
+                    max_retries: 3,
                 },
                 "admin",
             )
@@ -636,6 +655,7 @@ mod tests {
                     max_turns: 0,
                     max_repeated_actions: 0,
                     max_rejections: 0,
+                    max_retries: 4,
                 },
                 "admin",
             )
@@ -683,5 +703,103 @@ mod tests {
         if let aimp_proto::WorkerKind::CodingAgent { max_turns, .. } = second_unit.worker {
             assert_eq!(max_turns, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn non_fatal_failure_auto_retries_and_fatal_error_fails_immediately() {
+        let db = SqliteStateStore::in_memory().unwrap();
+        let engine =
+            KernelEngine::from_store(db, AuditLedger::in_memory(), None, "mock").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine.register_node(
+            "n1".into(),
+            "n1".into(),
+            aimp_proto::NodeCapabilities {
+                supports_workspace_sync: true,
+                supports_worker_limits: true,
+                worker_models: Some(Default::default()),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu_cores: 4,
+                memory_mb: 8192,
+                gpu_count: 0,
+                runtimes: vec![aimp_proto::RuntimeKind::HostProcess],
+                labels: Default::default(),
+            },
+            aimp_proto::NodeMetrics::default(),
+            tx,
+        );
+
+        let rev: Uuid =
+            serde_json::from_value(engine.operations_view()["revision"].clone()).unwrap();
+        engine
+            .change_operations(
+                Change::TaskLimits {
+                    revision: rev,
+                    max_duration_secs: 1800,
+                    max_tokens: 0,
+                    max_turns: 12,
+                    max_repeated_actions: 3,
+                    max_rejections: 3,
+                    max_retries: 2,
+                },
+                "admin",
+            )
+            .unwrap();
+
+        let proj = engine
+            .start_milestone_project(crate::MilestoneStartRequest {
+                goal: "Build pixel pelican demo".into(),
+                title: Some("pelican-retry".into()),
+                milestones_count: Some(2),
+                squads_per_milestone: Some(2),
+                autonomy: aimp_proto::AutonomyMode::FullAuto,
+                workspace_dir: None,
+            })
+            .await
+            .unwrap();
+        let gid = proj.stages[0].graph_id.unwrap();
+        let pid = engine.graph_processes(gid)[0].process_id;
+
+        let get_proc = |id| engine.inner.processes.read().unwrap().get(&id).cloned().unwrap();
+        while rx.try_recv().is_ok() {}
+        assert_eq!(get_proc(pid).attempt, 1);
+
+        // 1. Non-fatal logical failure -> auto-requeued & re-dispatched as attempt 2; milestone stays Running!
+        engine.handle_process_update(
+            "n1",
+            pid,
+            aimp_proto::ProcessState::Failed,
+            None,
+            None,
+            None,
+            Some("worker terminated by supervisor: submission contained only planning text".into()),
+        );
+        let after_retry_1 = get_proc(pid);
+        assert_eq!(after_retry_1.attempt, 2);
+        assert_eq!(after_retry_1.state, aimp_proto::ProcessState::Scheduled);
+        assert_eq!(
+            engine.list_milestone_projects()[0].status,
+            crate::MilestoneStatus::Running
+        );
+
+        // 2. Fatal security error -> fails immediately without wasting remaining retries!
+        engine.handle_process_update(
+            "n1",
+            pid,
+            aimp_proto::ProcessState::Failed,
+            None,
+            None,
+            None,
+            Some("worker terminated by supervisor: blocked by security policy `rm -rf`".into()),
+        );
+        let after_fatal = get_proc(pid);
+        assert_eq!(after_fatal.state, aimp_proto::ProcessState::Failed);
+        assert_eq!(after_fatal.attempt, 2);
+        assert_eq!(
+            engine.list_milestone_projects()[0].status,
+            crate::MilestoneStatus::Failed
+        );
     }
 }

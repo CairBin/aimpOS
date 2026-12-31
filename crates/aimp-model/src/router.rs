@@ -235,11 +235,7 @@ impl ModelRouter {
                 continue;
             }
             permitted = false;
-            let lower_model = ep.model_name.to_ascii_lowercase();
-            let is_reasoning = lower_model.contains("reasoner")
-                || lower_model.contains("r1")
-                || lower_model.starts_with("o1")
-                || lower_model.starts_with("o3");
+            let is_reasoning = crate::provider::is_reasoning_model(&ep.model_name);
             let max_tokens = if is_reasoning {
                 32_768
             } else {

@@ -77,6 +77,46 @@ use uuid::Uuid;
 
 const MAX_BUFFERED_LOGS: usize = 500;
 
+/// Classifies worker failure messages into fatal (never auto-retry) vs retryable logical/transient errors.
+pub(crate) fn is_fatal_non_retryable_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "blocked by security policy",
+        "repeated dangerous action",
+        "out-of-scope path",
+        "killed via operator",
+        "token budget exceeded",
+        "duration budget exceeded",
+        "stall detected",
+        "stuck in infinite loop",
+        "invalid_api_key",
+        "invalid_request_error",
+        "authentication failed",
+        "unauthorized",
+        "(401)",
+        "(403)",
+        "http 401",
+        "http 403",
+        "no endpoint registered",
+        "not found for api version",
+        "oversized",
+        "output exceeds",
+        "exceeds limit",
+        "result exceeds max_task_output_bytes",
+        "invalid result file",
+        "workspace capture failed",
+        "workspace exceeds ",
+        "invalid workspace ",
+        "storage quota exceeded",
+        "workspace snapshot could not be committed",
+        "workspace publication failed",
+        "corrupted snapshot",
+        "permission denied",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 #[derive(Debug, Error)]
 pub enum KernelError {
     #[error("invalid task graph: {0}")]
@@ -2453,6 +2493,30 @@ impl KernelEngine {
             resume_after,
             None,
             None,
+            true,
+        );
+    }
+
+    /// Commits a kernel-originated hard failure (e.g. pre-dispatch workspace restore or
+    /// quota/validation rejection) without triggering worker auto-retry loops.
+    pub(super) fn fail_process_from_kernel(
+        &self,
+        node_id: &str,
+        process_id: ProcessId,
+        error: String,
+    ) {
+        self.commit_process_update(
+            node_id,
+            process_id,
+            ProcessState::Failed,
+            None,
+            None,
+            None,
+            Some(error),
+            None,
+            None,
+            None,
+            false,
         );
     }
 
@@ -2469,11 +2533,13 @@ impl KernelEngine {
         resume_after: Option<DateTime<Utc>>,
         mut staged: Option<StagedSnapshot>,
         uploads: Option<WorkerUploads>,
+        allow_auto_retry: bool,
     ) {
         let schedule = self.inner.schedule_lock.lock().unwrap();
         let mut updated_record = None;
         let mut became_terminal = false;
         let mut became_paused_quota = false;
+        let mut auto_retry_info: Option<(u32, u32, ModelTier, String, Option<TaskUnit>)> = None;
 
         {
             let mut procs = self.inner.processes.write().unwrap();
@@ -2514,88 +2580,199 @@ impl KernelEngine {
                 }
                 let was_terminal = proc.state.is_terminal();
                 let was_paused_quota = proc.state == ProcessState::PausedQuota;
-                proc.state = state;
-                if let Some(cid) = container_id.clone() {
-                    proc.container_id = Some(cid);
-                }
-                if let Some(cp) = checkpoint.clone() {
-                    let _ = self.inner.audit.append(
-                        Some(proc.graph_id),
-                        Some(proc.task_id.clone()),
-                        node_id,
-                        AuditEvent::CheckpointSaved {
-                            process_id,
-                            step_index: cp.step_index,
-                            summary: cp.summary.clone(),
-                        },
-                    );
-                    self.push_log(
-                        Some(process_id),
-                        Some(proc.task_id.clone()),
-                        "checkpoint",
-                        cp.summary.clone(),
-                    );
-                    proc.checkpoint = Some(cp);
-                }
-                if output.is_some() {
-                    proc.output = output.clone();
-                }
-                if error.is_some() {
-                    proc.error = error.clone();
-                }
-                proc.resume_after = if state == ProcessState::PausedQuota {
-                    Some(resume_after.unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(5)))
+
+                // Automatic logical-failure retry: non-fatal worker-reported errors re-queue cleanly
+                // up to `unit.budget.max_retries` instead of stranding the DAG or failing the project.
+                // Kernel-originated hard rejections (`allow_auto_retry == false`) never auto-retry.
+                let retry_candidate =
+                    if allow_auto_retry && state == ProcessState::Failed && !was_terminal {
+                    let unit_opt = self
+                        .inner
+                        .task_units
+                        .read()
+                        .unwrap()
+                        .get(&process_id)
+                        .cloned();
+                    let err_text = error.as_deref().unwrap_or("");
+                    unit_opt.and_then(|unit| {
+                        if unit.budget.max_retries > 0
+                            && proc.attempt >= 1
+                            && proc.attempt <= unit.budget.max_retries
+                            && !is_fatal_non_retryable_error(err_text)
+                        {
+                            Some((unit, err_text.to_string()))
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     None
                 };
-                proc.updated_at = Utc::now();
-                if let Some(prior) = proc.workspace.clone().filter(|_| {
-                    matches!(state, ProcessState::Completed | ProcessState::PausedQuota)
-                }) {
-                    let saved = staged.take().is_some_and(|snapshot| {
-                        let mut next = prior.clone();
-                        snapshot.apply(&mut next, state);
-                        proc.workspace = Some(next);
-                        // Publish the version and state in one SQLite process record.
-                        if let Some(store) = &self.inner.store {
-                            if let Err(err) = store.update_process_record(proc) {
-                                warn!(%process_id, "workspace commit failed: {err}");
-                                return false;
-                            }
+
+                if let Some((unit, err_text)) = retry_candidate {
+                    let max_retries = unit.budget.max_retries;
+                    let retry_num = proc.attempt;
+                    if unit.allow_escalation {
+                        if let Some(next_tier) = proc.active_tier.escalate() {
+                            proc.active_tier = next_tier;
                         }
-                        snapshot.finish(&prior, state == ProcessState::Completed);
-                        true
-                    });
-                    if !saved {
-                        proc.workspace = Some(prior);
-                        state = ProcessState::Failed;
-                        proc.state = state;
-                        proc.error = Some("workspace snapshot could not be committed".into());
-                        proc.resume_after = None;
-                        proc.output = None;
                     }
-                }
-                updated_record = Some(proc.clone());
-                if !was_terminal && state.is_terminal() {
-                    became_terminal = true;
-                }
-                if !was_paused_quota && state == ProcessState::PausedQuota {
-                    became_paused_quota = true;
+                    let short_err: String = err_text.chars().take(180).collect();
+                    proc.state = ProcessState::Pending;
+                    proc.node_id = None;
+                    proc.container_id = None;
+                    proc.output = None;
+                    proc.resume_after = None;
+                    proc.error = Some(format!(
+                        "自动重试 ({retry_num}/{max_retries})：{short_err}"
+                    ));
+                    proc.updated_at = Utc::now();
+                    auto_retry_info = Some((
+                        retry_num,
+                        max_retries,
+                        proc.active_tier,
+                        short_err,
+                        Some(unit),
+                    ));
+                    updated_record = Some(proc.clone());
+                } else {
+                    proc.state = state;
+                    if let Some(cid) = container_id.clone() {
+                        proc.container_id = Some(cid);
+                    }
+                    if let Some(cp) = checkpoint.clone() {
+                        let _ = self.inner.audit.append(
+                            Some(proc.graph_id),
+                            Some(proc.task_id.clone()),
+                            node_id,
+                            AuditEvent::CheckpointSaved {
+                                process_id,
+                                step_index: cp.step_index,
+                                summary: cp.summary.clone(),
+                            },
+                        );
+                        self.push_log(
+                            Some(process_id),
+                            Some(proc.task_id.clone()),
+                            "checkpoint",
+                            cp.summary.clone(),
+                        );
+                        proc.checkpoint = Some(cp);
+                    }
+                    if output.is_some() {
+                        proc.output = output.clone();
+                    }
+                    if error.is_some() {
+                        proc.error = error.clone();
+                    }
+                    proc.resume_after = if state == ProcessState::PausedQuota {
+                        Some(
+                            resume_after
+                                .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(5)),
+                        )
+                    } else {
+                        None
+                    };
+                    proc.updated_at = Utc::now();
+                    if let Some(prior) = proc.workspace.clone().filter(|_| {
+                        matches!(state, ProcessState::Completed | ProcessState::PausedQuota)
+                    }) {
+                        let saved = staged.take().is_some_and(|snapshot| {
+                            let mut next = prior.clone();
+                            snapshot.apply(&mut next, state);
+                            proc.workspace = Some(next);
+                            // Publish the version and state in one SQLite process record.
+                            if let Some(store) = &self.inner.store {
+                                if let Err(err) = store.update_process_record(proc) {
+                                    warn!(%process_id, "workspace commit failed: {err}");
+                                    return false;
+                                }
+                            }
+                            snapshot.finish(&prior, state == ProcessState::Completed);
+                            true
+                        });
+                        if !saved {
+                            proc.workspace = Some(prior);
+                            state = ProcessState::Failed;
+                            proc.state = state;
+                            proc.error = Some("workspace snapshot could not be committed".into());
+                            proc.resume_after = None;
+                            proc.output = None;
+                        }
+                    }
+                    updated_record = Some(proc.clone());
+                    if !was_terminal && state.is_terminal() {
+                        became_terminal = true;
+                    }
+                    if !was_paused_quota && state == ProcessState::PausedQuota {
+                        became_paused_quota = true;
+                    }
                 }
             }
         }
 
         if let Some(rec) = updated_record {
-            if rec.workspace.is_none() || !matches!(state, ProcessState::Completed | ProcessState::PausedQuota) {
+            if auto_retry_info.is_some()
+                || rec.workspace.is_none()
+                || !matches!(state, ProcessState::Completed | ProcessState::PausedQuota)
+            {
                 self.persist_process_update(&rec);
             }
-            if became_terminal || became_paused_quota {
+            if became_terminal || became_paused_quota || auto_retry_info.is_some() {
                 self.inner.pending_approvals.write().unwrap().retain(|_, a| a.process_id != process_id);
             }
             drop(schedule);
             let graph_id = rec.graph_id;
             let task_id = rec.task_id;
             let rec_resume_after = rec.resume_after;
+
+            if let Some((retry_num, max_retries, next_tier, short_err, unit_opt)) = auto_retry_info
+            {
+                if let Some(node) = self.inner.nodes.write().unwrap().get_mut(node_id) {
+                    node.info.metrics.active_processes =
+                        node.info.metrics.active_processes.saturating_sub(1);
+                }
+                let owner = format!("proc:{process_id}");
+                for lease in self.inner.leases.release_owner(&owner) {
+                    let _ = self.inner.audit.append(
+                        Some(graph_id),
+                        Some(task_id.clone()),
+                        "kernel",
+                        AuditEvent::LeaseReleased {
+                            lease_id: lease.lease_id,
+                            owner: lease.owner,
+                        },
+                    );
+                }
+                if let Some(unit) = unit_opt {
+                    let sup_key = format!("{graph_id}:{task_id}");
+                    let policy_cfg = PolicyConfig {
+                        budget: unit.budget.clone(),
+                        ..PolicyConfig::default()
+                    };
+                    if let Ok(sup) = TaskSupervisor::new(
+                        unit.id.clone(),
+                        unit.description.clone(),
+                        unit.acceptance.clone(),
+                        policy_cfg,
+                        self.current_strong_provider(),
+                        self.current_supervisor_model(),
+                        self.inner.audit.clone(),
+                    ) {
+                        self.inner.supervisors.write().unwrap().insert(sup_key, sup);
+                    }
+                }
+                self.push_log(
+                    Some(process_id),
+                    Some(task_id),
+                    "retry",
+                    format!(
+                        "non-fatal failure on attempt {retry_num}; auto-retrying ({retry_num}/{max_retries}, next_tier={next_tier:?}): {short_err}"
+                    ),
+                );
+                self.schedule_ready_tasks();
+                return;
+            }
 
             if let Some(cid) = container_id {
                 if state == ProcessState::Running {
@@ -2856,6 +3033,7 @@ impl KernelEngine {
                         && p.state != ProcessState::Orphaned
                 })
         };
+        let worker_reported_failure = state == ProcessState::Failed;
         let mut uploads = WorkerUploads {
             attempt,
             report: None,
@@ -3059,6 +3237,7 @@ impl KernelEngine {
             resume_after,
             staged,
             Some(uploads),
+            worker_reported_failure,
         );
     }
 

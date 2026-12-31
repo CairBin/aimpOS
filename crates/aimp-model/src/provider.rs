@@ -20,7 +20,7 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
-fn is_reasoning_model(model: &str) -> bool {
+pub fn is_reasoning_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.contains("reasoner")
         || lower.contains("v4-pro")
@@ -31,25 +31,22 @@ fn is_reasoning_model(model: &str) -> bool {
         || lower.starts_with("o4")
 }
 
-fn extract_openai_message_content(body: &serde_json::Value) -> Result<String, ModelError> {
+fn extract_openai_message_parts(
+    body: &serde_json::Value,
+) -> Result<(String, Option<String>), ModelError> {
     let msg = &body["choices"][0]["message"];
     if msg.is_null() {
         return Err(ModelError::ParseError(
             "missing choices[0].message".into(),
         ));
     }
-    let content = msg["content"].as_str().unwrap_or("");
-    if !content.trim().is_empty() {
-        return Ok(content.to_string());
-    }
-    if let Some(reasoning) = msg["reasoning_content"]
+    let content = msg["content"].as_str().unwrap_or("").to_string();
+    let reasoning = msg["reasoning_content"]
         .as_str()
         .or_else(|| msg["reasoning"].as_str())
         .filter(|s| !s.trim().is_empty())
-    {
-        return Ok(reasoning.to_string());
-    }
-    Ok(content.to_string())
+        .map(ToString::to_string);
+    Ok((content, reasoning))
 }
 
 #[derive(Debug, Error)]
@@ -116,6 +113,10 @@ pub struct LlmResponse {
     pub model: String,
     pub tier: ModelTier,
     pub content: String,
+    /// Optional internal chain-of-thought emitted by reasoning models (`reasoning_content`).
+    /// Kept strictly separate from `content` so planning monologue is never mistaken for a deliverable.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub finish_reason: Option<String>,
     pub prompt_tokens: u64,
@@ -260,7 +261,7 @@ impl LlmProvider for OpenAiCompatProvider {
         }
         let body: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| ModelError::ParseError(e.to_string()))?;
-        let content = extract_openai_message_content(&body)?;
+        let (content, reasoning_content) = extract_openai_message_parts(&body)?;
 
         let finish_reason = body["choices"][0]["finish_reason"]
             .as_str()
@@ -271,6 +272,7 @@ impl LlmProvider for OpenAiCompatProvider {
             model: req.model.clone(),
             tier: req.tier,
             content,
+            reasoning_content,
             finish_reason,
             prompt_tokens: body["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
             completion_tokens: body["usage"]["completion_tokens"].as_u64().unwrap_or(0),
@@ -336,7 +338,7 @@ impl LlmProvider for OpenAiCompatProvider {
             let text = resp.text().await?;
             let body: serde_json::Value =
                 serde_json::from_str(&text).map_err(|e| ModelError::ParseError(e.to_string()))?;
-            let content = extract_openai_message_content(&body)?;
+            let (content, reasoning_content) = extract_openai_message_parts(&body)?;
             if !content.is_empty() {
                 cb(&content);
             }
@@ -345,6 +347,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 model: req.model.clone(),
                 tier: req.tier,
                 content,
+                reasoning_content,
                 finish_reason: body["choices"][0]["finish_reason"]
                     .as_str()
                     .map(ToString::to_string),
@@ -404,16 +407,14 @@ impl LlmProvider for OpenAiCompatProvider {
             }
         }
 
-        if assembled.trim().is_empty() && !reasoning_assembled.trim().is_empty() {
-            cb(&reasoning_assembled);
-            assembled = reasoning_assembled;
-        }
+        let reasoning_content = (!reasoning_assembled.trim().is_empty()).then_some(reasoning_assembled);
 
         Ok(LlmResponse {
             provider: self.provider_name.clone(),
             model: req.model.clone(),
             tier: req.tier,
             content: assembled,
+            reasoning_content,
             finish_reason,
             prompt_tokens,
             completion_tokens,
@@ -502,6 +503,7 @@ impl LlmProvider for AnthropicProvider {
             model: req.model.clone(),
             tier: req.tier,
             content,
+            reasoning_content: None,
             finish_reason,
             prompt_tokens: body["usage"]["input_tokens"].as_u64().unwrap_or(0),
             completion_tokens: body["usage"]["output_tokens"].as_u64().unwrap_or(0),
@@ -581,6 +583,7 @@ impl LlmProvider for GeminiProvider {
             model: req.model.clone(),
             tier: req.tier,
             content,
+            reasoning_content: None,
             finish_reason,
             prompt_tokens: body["usageMetadata"]["promptTokenCount"]
                 .as_u64()
@@ -629,23 +632,32 @@ impl LlmProvider for MockLlmProvider {
     async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse, ModelError> {
         *self.call_counts.lock().unwrap().entry(req.tier).or_insert(0) += 1;
         let raw_out = (self.handler.lock().unwrap())(req).map_err(ModelError::InjectedFailure)?;
-        let (out, finish_reason) = if let Some(stripped) = raw_out.strip_suffix("<<AIMP_TRUNCATED>>")
-        {
-            (stripped.to_string(), Some("length".to_string()))
-        } else {
-            (raw_out, Some("stop".to_string()))
-        };
+        let (out, reasoning_content, finish_reason) =
+            if let Some(thinking) = raw_out.strip_prefix("<<AIMP_REASONING_ONLY>>") {
+                (
+                    String::new(),
+                    Some(thinking.to_string()),
+                    Some("length".to_string()),
+                )
+            } else if let Some(stripped) = raw_out.strip_suffix("<<AIMP_TRUNCATED>>") {
+                (stripped.to_string(), None, Some("length".to_string()))
+            } else {
+                (raw_out, None, Some("stop".to_string()))
+            };
         let prompt_tokens = req
             .messages
             .iter()
             .map(|m| (m.content.len() as u64 / 4).max(1))
             .sum();
-        let completion_tokens = (out.len() as u64 / 4).max(1);
+        let completion_tokens = (out.len() as u64 / 4)
+            .max(reasoning_content.as_deref().map_or(0, |r| r.len() as u64 / 4))
+            .max(1);
         Ok(LlmResponse {
             provider: self.name.clone(),
             model: req.model.clone(),
             tier: req.tier,
             content: out,
+            reasoning_content,
             finish_reason,
             prompt_tokens,
             completion_tokens,

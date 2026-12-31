@@ -193,15 +193,7 @@ impl KernelEngine {
                     return;
                 }
             }
-            engine.handle_process_update(
-                node,
-                pid,
-                ProcessState::Failed,
-                None,
-                None,
-                None,
-                Some(image.unwrap_err().to_owned()),
-            );
+            engine.fail_process_from_kernel(node, pid, image.unwrap_err().to_owned());
         });
     }
 

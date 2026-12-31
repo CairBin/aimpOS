@@ -149,7 +149,12 @@ impl LlmApiWorker {
                     messages.clone(),
                     delta_cb.clone(),
                     |resp| {
-                        if resp.content.trim().is_empty() {
+                        let has_content = !resp.content.trim().is_empty();
+                        let has_reasoning = resp
+                            .reasoning_content
+                            .as_deref()
+                            .is_some_and(|r| !r.trim().is_empty());
+                        if !has_content && !has_reasoning {
                             Err("empty model output".into())
                         } else {
                             Ok(())
@@ -187,6 +192,70 @@ impl LlmApiWorker {
             let mut assembled = outcome.response.content;
             let mut worker_model = outcome.response.model;
             let mut cont_hops = 0usize;
+
+            // Reasoning-only recovery: if a reasoning model spent its entire output budget in
+            // `reasoning_content` without emitting final `content`, NEVER submit planning monologue
+            // as the deliverable. Trigger a focused finalize call that outputs ONLY the deliverable.
+            if assembled.trim().is_empty() {
+                if let Some(reasoning) = outcome.response.reasoning_content.as_deref() {
+                    let plan_hint = tail_utf8_chars(reasoning, 1200);
+                    transcript.push(format!(
+                        "round={} reasoning-only output detected; requesting direct final deliverable",
+                        round + 1
+                    ));
+                    let finalize_messages = vec![
+                        ChatMessage::system(system_prompt),
+                        ChatMessage::user(prompt),
+                        ChatMessage::user(format!(
+                            "Your previous attempt spent its token budget on internal reasoning without emitting the final deliverable.\nBrief notes from your plan:\n{plan_hint}\n\nSTOP planning or narrating intent. Immediately output ONLY the complete, ready-to-use final deliverable now (e.g. full <!DOCTYPE html>...</html> code or final Markdown/code)."
+                        )),
+                    ];
+                    if let Ok((fin_resp, _)) = self
+                        .router
+                        .complete_tier_stream(current_tier, finalize_messages, delta_cb.clone())
+                        .await
+                    {
+                        total_tokens += fin_resp.prompt_tokens + fin_resp.completion_tokens;
+                        worker_model = fin_resp.model.clone();
+                        if fin_resp.prompt_tokens > 0 || fin_resp.completion_tokens > 0 {
+                            usage_events.push(ModelUsageEvent {
+                                provider: fin_resp.provider.clone(),
+                                model: fin_resp.model.clone(),
+                                tier: current_tier,
+                                prompt_tokens: fin_resp.prompt_tokens,
+                                completion_tokens: fin_resp.completion_tokens,
+                                latency_ms: fin_resp.latency_ms,
+                            });
+                        }
+                        if !fin_resp.content.trim().is_empty() {
+                            truncated = fin_resp.is_truncated();
+                            assembled = fin_resp.content;
+                        }
+                    }
+                }
+            }
+
+            if assembled.trim().is_empty() {
+                if round < MAX_REWORK_ROUNDS {
+                    transcript.push(format!(
+                        "round={} produced no final deliverable content; retrying with concise output directive",
+                        round + 1
+                    ));
+                    messages.push(ChatMessage::user(
+                        "Your previous turn produced no final deliverable content (only internal reasoning or empty text). Keep thinking minimal and output the complete, concrete final deliverable directly.",
+                    ));
+                    if ctx.allow_escalation {
+                        if let Some(next_tier) = current_tier.escalate() {
+                            current_tier = next_tier;
+                            escalated = true;
+                        }
+                    }
+                    continue;
+                }
+                return Err(ModelError::ValidationFailed(
+                    "model produced only reasoning without final deliverable content".into(),
+                ));
+            }
 
             while truncated && cont_hops < MAX_CONTINUATIONS {
                 if ctx.max_tokens_budget > 0 && total_tokens >= ctx.max_tokens_budget {
@@ -353,6 +422,31 @@ impl LlmApiWorker {
                     messages.push(ChatMessage::user(inject_input));
                 }
                 SupervisionVerdict::Terminate { reason }
+                    if round < MAX_REWORK_ROUNDS && !is_hard_supervisor_termination(&reason) =>
+                {
+                    if ctx.max_tokens_budget > 0 && total_tokens >= ctx.max_tokens_budget {
+                        return Err(ModelError::Terminated(format!(
+                            "hard token budget exhausted ({} >= {}) before rework: {}",
+                            total_tokens, ctx.max_tokens_budget, reason
+                        )));
+                    }
+                    transcript.push(format!(
+                        "supervisor returned quality termination on round {}; converting to rework: {}",
+                        round + 1,
+                        reason
+                    ));
+                    messages.push(ChatMessage::assistant(assembled));
+                    messages.push(ChatMessage::user(format!(
+                        "Supervisor review rejected your previous deliverable.\nReason: {reason}\n\nDo NOT output planning prose or intent statements. Output the complete, concrete final deliverable directly now."
+                    )));
+                    if ctx.allow_escalation {
+                        if let Some(next_tier) = current_tier.escalate() {
+                            current_tier = next_tier;
+                            escalated = true;
+                        }
+                    }
+                }
+                SupervisionVerdict::Terminate { reason }
                 | SupervisionVerdict::Reject { reason, .. }
                 | SupervisionVerdict::EscalateHuman { reason }
                 | SupervisionVerdict::EscalateModel { reason, .. }
@@ -366,6 +460,22 @@ impl LlmApiWorker {
             "exhausted supervisor auto-rework rounds".into(),
         ))
     }
+}
+
+fn is_hard_supervisor_termination(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "security policy",
+        "dangerous action",
+        "out-of-scope path",
+        "token budget exceeded",
+        "duration budget exceeded",
+        "infinite loop",
+        "stall detected",
+        "unauthorized",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 /// Hosts external interactive Coding Agent CLIs (e.g. Codex, Claude Code, Gemini CLI)
@@ -1102,6 +1212,114 @@ mod tests {
             .transcript
             .iter()
             .any(|l| l.contains("repeated tail detected")));
+        assert_eq!(call_n.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn llm_worker_recovers_from_reasoning_only_output_via_finalize_turn() {
+        let call_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_max = Arc::new(std::sync::Mutex::new(Vec::<Option<u32>>::new()));
+        let c = call_n.clone();
+        let m = seen_max.clone();
+        let mock = Arc::new(crate::MockLlmProvider::new("mock-reasoning", move |req| {
+            m.lock().unwrap().push(req.max_tokens);
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok("<<AIMP_REASONING_ONLY>>I need to write out the entire pelican-bike.html file carefully...".into())
+            } else {
+                Ok("<!DOCTYPE html><html><body><svg><text>Pelican</text></svg></body></html>".into())
+            }
+        }));
+
+        let router = ModelRouter::new();
+        router.register(crate::TierEndpoint {
+            tier: ModelTier::Strong,
+            model_name: "deepseek-v4-pro".into(),
+            provider: mock,
+            max_rpm: 60,
+        });
+        let worker = LlmApiWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-pelican".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Strong,
+            allow_escalation: false,
+            workdir: None,
+            max_tokens_budget: 0,
+        };
+        let out = worker.run(&ctx, "sys", "draw pelican", None).await.unwrap();
+        assert!(out.content.contains("<!DOCTYPE html>"));
+        assert!(!out.content.contains("I need to write out"));
+        assert_eq!(seen_max.lock().unwrap()[0], Some(32_768));
+        assert!(out
+            .transcript
+            .iter()
+            .any(|l| l.contains("reasoning-only output detected")));
+    }
+
+    #[tokio::test]
+    async fn llm_worker_reworks_quality_termination_on_task_completion_and_succeeds() {
+        struct QualityTerminator(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl ApprovalHandler for QualityTerminator {
+            async fn evaluate(&self, req: SupervisionRequest) -> SupervisionVerdict {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    SupervisionVerdict::Terminate {
+                        reason: "The submission contains only planning text with no complete HTML.".into(),
+                    }
+                } else if req.payload.contains("<!DOCTYPE html>") {
+                    SupervisionVerdict::Approve {
+                        reason: "complete html delivered".into(),
+                        stdin_response: None,
+                    }
+                } else {
+                    SupervisionVerdict::Reject {
+                        reason: "still missing html".into(),
+                        feedback: "include full html".into(),
+                    }
+                }
+            }
+        }
+
+        let call_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = call_n.clone();
+        let mock = Arc::new(crate::MockLlmProvider::new("mock-rework", move |_req| {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok("I plan to build the HTML next.".into())
+            } else {
+                Ok("<!DOCTYPE html><html><body>Done</body></html>".into())
+            }
+        }));
+        let router = ModelRouter::new();
+        router.register(crate::TierEndpoint {
+            tier: ModelTier::Strong,
+            model_name: "deepseek-v4-pro".into(),
+            provider: mock,
+            max_rpm: 60,
+        });
+        let worker = LlmApiWorker::new(router);
+        let ctx = WorkerContext {
+            graph_id: Uuid::new_v4(),
+            task_id: "t-rework-term".into(),
+            process_id: Uuid::new_v4(),
+            model_tier: ModelTier::Strong,
+            allow_escalation: false,
+            workdir: None,
+            max_tokens_budget: 0,
+        };
+        let out = worker
+            .run(
+                &ctx,
+                "sys",
+                "build page",
+                Some(Arc::new(QualityTerminator(std::sync::atomic::AtomicUsize::new(0)))),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("<!DOCTYPE html>"));
         assert_eq!(call_n.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
